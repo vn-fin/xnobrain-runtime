@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026-11-16.1",
+  "catalog_version": "2026-11-17.2",
   "coverage_reference": {
     "repository": "nightly-labs/openbot",
     "commit": "21369e1eec420772a7db9f6bbfeae2ef9b3ab83a",
@@ -1485,6 +1485,1745 @@
         }
       },
       "recipe_revision": 2
+    },
+    {
+      "id": "asana",
+      "name": "Asana",
+      "publisher": "Asana",
+      "publisher_kind": "official",
+      "category": "project-management",
+      "summary": {
+        "en": "Search projects, tasks and assignments in a connected Asana workspace.",
+        "vi": "Tìm kiếm dự án, công việc và phân công trong workspace Asana đã kết nối.",
+        "zh": "在已连接的 Asana 工作区中搜索项目、任务和分配。",
+        "es": "Busca proyectos, tareas y asignaciones en un espacio de trabajo de Asana conectado.",
+        "fr": "Recherchez des projets, des tâches et des affectations dans un espace de travail Asana connecté.",
+        "de": "Suchen Sie Projekte, Aufgaben und Zuweisungen in einem verbundenen Asana-Arbeitsbereich.",
+        "ja": "接続したAsanaワークスペースのプロジェクト、タスク、割り当てを検索します。"
+      },
+      "examples": {
+        "en": [
+          "Which tasks are assigned to me in Asana this week?",
+          "Find the project plan for the website redesign.",
+          "List the open tasks in the Launch project."
+        ],
+        "vi": [
+          "Tuần này tôi được giao những việc nào trên Asana?",
+          "Tìm kế hoạch dự án cho việc thiết kế lại website.",
+          "Liệt kê các việc còn mở trong dự án Launch."
+        ],
+        "zh": [
+          "本周在 Asana 中分配给我的任务有哪些？",
+          "找到网站改版的项目计划。",
+          "列出 Launch 项目中未完成的任务。"
+        ]
+      },
+      "homepage": "https://asana.com",
+      "documentation": "https://developers.asana.com/docs/using-asanas-mcp-server",
+      "iconUrl": "https://asana.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.asana.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "monday",
+      "name": "monday.com",
+      "publisher": "monday.com",
+      "publisher_kind": "official",
+      "category": "project-management",
+      "summary": {
+        "en": "Find boards, items and updates in a connected monday.com workspace.",
+        "vi": "Tìm bảng, mục và cập nhật trong workspace monday.com đã kết nối.",
+        "zh": "在已连接的 monday.com 工作区中查找看板、条目和更新。",
+        "es": "Busca tableros, elementos y actualizaciones en un espacio de trabajo de monday.com conectado.",
+        "fr": "Recherchez des tableaux, des éléments et des mises à jour dans un espace de travail monday.com connecté.",
+        "de": "Suchen Sie Boards, Einträge und Updates in einem verbundenen monday.com-Arbeitsbereich.",
+        "ja": "接続したmonday.comワークスペースのボード、アイテム、更新を検索します。"
+      },
+      "examples": {
+        "en": [
+          "Which items on the sprint board are due this week?",
+          "Find the latest update on the launch board.",
+          "List the boards I own in monday.com."
+        ],
+        "vi": [
+          "Mục nào trên bảng sprint đến hạn tuần này?",
+          "Tìm cập nhật mới nhất trên bảng ra mắt.",
+          "Liệt kê các bảng tôi sở hữu trên monday.com."
+        ],
+        "zh": [
+          "冲刺看板上哪些条目本周到期？",
+          "找到发布看板上的最新更新。",
+          "列出我在 monday.com 中拥有的看板。"
+        ]
+      },
+      "homepage": "https://monday.com",
+      "documentation": "https://developer.monday.com/api-reference/docs/mondaycom-mcp",
+      "iconUrl": "https://monday.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.monday.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "calendly",
+      "name": "Calendly",
+      "publisher": "Calendly",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Check availability, events and scheduling links in a connected Calendly account.",
+        "vi": "Kiểm tra lịch trống, sự kiện và liên kết đặt lịch trong tài khoản Calendly đã kết nối.",
+        "zh": "在已连接的 Calendly 帐户中查看可用时间、活动和预约链接。",
+        "es": "Consulta disponibilidad, eventos y enlaces de programación en una cuenta de Calendly conectada.",
+        "fr": "Consultez les disponibilités, les événements et les liens de planification d’un compte Calendly connecté.",
+        "de": "Prüfen Sie Verfügbarkeit, Termine und Buchungslinks in einem verbundenen Calendly-Konto.",
+        "ja": "接続したCalendlyアカウントの空き時間、イベント、予約リンクを確認します。"
+      },
+      "examples": {
+        "en": [
+          "What times am I available on Thursday afternoon?",
+          "List the meetings scheduled for next week.",
+          "Show my booking links for a 30-minute call."
+        ],
+        "vi": [
+          "Chiều thứ Năm tôi rảnh những khung giờ nào?",
+          "Liệt kê các cuộc họp đã lên lịch cho tuần sau.",
+          "Hiển thị liên kết đặt lịch cho cuộc gọi 30 phút."
+        ],
+        "zh": [
+          "周四下午我有哪些空闲时间？",
+          "列出下周已安排的会议。",
+          "显示我用于 30 分钟通话的预约链接。"
+        ]
+      },
+      "homepage": "https://calendly.com",
+      "documentation": "https://developer.calendly.com/",
+      "iconUrl": "https://calendly.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.calendly.com",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "miro",
+      "name": "Miro",
+      "publisher": "Miro",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Find and read boards, frames and items in a connected Miro account.",
+        "vi": "Tìm và đọc bảng, khung và mục trong tài khoản Miro đã kết nối.",
+        "zh": "在已连接的 Miro 帐户中查找和读取看板、框架与条目。",
+        "es": "Busca y lee tableros, marcos y elementos en una cuenta de Miro conectada.",
+        "fr": "Recherchez et lisez des tableaux, des cadres et des éléments dans un compte Miro connecté.",
+        "de": "Suchen und lesen Sie Boards, Frames und Elemente in einem verbundenen Miro-Konto.",
+        "ja": "接続したMiroアカウントのボード、フレーム、アイテムを検索して読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the notes on the product roadmap board.",
+          "Find the frame with the onboarding flow.",
+          "List the boards I edited this week."
+        ],
+        "vi": [
+          "Tóm tắt các ghi chú trên bảng lộ trình sản phẩm.",
+          "Tìm khung chứa luồng onboarding.",
+          "Liệt kê các bảng tôi đã chỉnh sửa trong tuần này."
+        ],
+        "zh": [
+          "总结产品路线图看板上的笔记。",
+          "找到包含入职流程的框架。",
+          "列出我本周编辑过的看板。"
+        ]
+      },
+      "homepage": "https://miro.com",
+      "documentation": "https://developers.miro.com/docs/miro-mcp",
+      "iconUrl": "https://miro.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.miro.com/",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "attio",
+      "name": "Attio",
+      "publisher": "Attio",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Search companies, people and deals in a connected Attio CRM workspace.",
+        "vi": "Tìm kiếm công ty, người và giao dịch trong workspace Attio CRM đã kết nối.",
+        "zh": "在已连接的 Attio CRM 工作区中搜索公司、联系人和交易。",
+        "es": "Busca empresas, personas y oportunidades en un espacio de trabajo de Attio CRM conectado.",
+        "fr": "Recherchez des entreprises, des personnes et des opportunités dans un espace de travail Attio CRM connecté.",
+        "de": "Suchen Sie Unternehmen, Personen und Deals in einem verbundenen Attio-CRM-Arbeitsbereich.",
+        "ja": "接続したAttio CRMワークスペースの企業、人物、商談を検索します。"
+      },
+      "examples": {
+        "en": [
+          "Find the company record for Acme in Attio.",
+          "Which deals are closing this month?",
+          "Show the contacts associated with this account."
+        ],
+        "vi": [
+          "Tìm hồ sơ công ty Acme trong Attio.",
+          "Những giao dịch nào sẽ chốt trong tháng này?",
+          "Hiển thị các liên hệ gắn với tài khoản này."
+        ],
+        "zh": [
+          "在 Attio 中查找 Acme 的公司记录。",
+          "哪些交易将在本月完成？",
+          "显示与此帐户关联的联系人。"
+        ]
+      },
+      "homepage": "https://attio.com",
+      "documentation": "https://attio.com/platform/mcp",
+      "iconUrl": "https://attio.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.attio.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "close",
+      "name": "Close",
+      "publisher": "Close",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Search leads, contacts and activities in a connected Close CRM account.",
+        "vi": "Tìm kiếm lead, liên hệ và hoạt động trong tài khoản Close CRM đã kết nối.",
+        "zh": "在已连接的 Close CRM 帐户中搜索潜在客户、联系人和活动。",
+        "es": "Busca clientes potenciales, contactos y actividades en una cuenta de Close CRM conectada.",
+        "fr": "Recherchez des prospects, des contacts et des activités dans un compte Close CRM connecté.",
+        "de": "Suchen Sie Leads, Kontakte und Aktivitäten in einem verbundenen Close-CRM-Konto.",
+        "ja": "接続したClose CRMアカウントのリード、連絡先、アクティビティを検索します。"
+      },
+      "examples": {
+        "en": [
+          "Find the lead record for this company.",
+          "List the calls logged this week.",
+          "Which contacts have no recent activity?"
+        ],
+        "vi": [
+          "Tìm hồ sơ lead của công ty này.",
+          "Liệt kê các cuộc gọi đã ghi trong tuần này.",
+          "Những liên hệ nào không có hoạt động gần đây?"
+        ],
+        "zh": [
+          "找到这家公司的潜在客户记录。",
+          "列出本周记录的通话。",
+          "哪些联系人近期没有活动？"
+        ]
+      },
+      "homepage": "https://close.com",
+      "documentation": "https://developer.close.com/",
+      "iconUrl": "https://close.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.close.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "fathom",
+      "name": "Fathom",
+      "publisher": "Fathom",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting recordings, transcripts and summaries from a connected Fathom account.",
+        "vi": "Đọc bản ghi, bản chép lời và tóm tắt cuộc họp từ tài khoản Fathom đã kết nối.",
+        "zh": "从已连接的 Fathom 帐户读取会议录制、转录和摘要。",
+        "es": "Lee grabaciones, transcripciones y resúmenes de reuniones de una cuenta de Fathom conectada.",
+        "fr": "Lisez les enregistrements, transcriptions et résumés de réunions d’un compte Fathom connecté.",
+        "de": "Lesen Sie Meeting-Aufzeichnungen, Transkripte und Zusammenfassungen aus einem verbundenen Fathom-Konto.",
+        "ja": "接続したFathomアカウントから会議の録画、文字起こし、要約を読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the recording of yesterday's customer call.",
+          "Find the action items from the planning meeting.",
+          "Show the transcript for the latest demo."
+        ],
+        "vi": [
+          "Tóm tắt bản ghi cuộc gọi khách hàng hôm qua.",
+          "Tìm các đầu việc từ cuộc họp lập kế hoạch.",
+          "Hiển thị bản chép lời của buổi demo mới nhất."
+        ],
+        "zh": [
+          "总结昨天客户通话的录制内容。",
+          "找到规划会议中的行动项。",
+          "显示最新演示的转录内容。"
+        ]
+      },
+      "homepage": "https://fathom.video",
+      "documentation": "https://developers.fathom.ai/",
+      "iconUrl": "https://fathom.video/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.fathom.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "fireflies",
+      "name": "Fireflies.ai",
+      "publisher": "Fireflies.ai",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting transcripts, summaries and action items from Fireflies.ai.",
+        "vi": "Đọc bản chép lời, tóm tắt và đầu việc cuộc họp từ Fireflies.ai.",
+        "zh": "从 Fireflies.ai 读取会议转录、摘要和行动项。",
+        "es": "Lee transcripciones, resúmenes y tareas de reuniones de Fireflies.ai.",
+        "fr": "Lisez les transcriptions, résumés et actions de réunions depuis Fireflies.ai.",
+        "de": "Lesen Sie Meeting-Transkripte, Zusammenfassungen und Aufgaben aus Fireflies.ai.",
+        "ja": "Fireflies.aiから会議の文字起こし、要約、アクションアイテムを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the transcript of today's stand-up.",
+          "Find the action items from the client meeting.",
+          "List the meetings recorded this week."
+        ],
+        "vi": [
+          "Tóm tắt bản chép lời cuộc họp stand-up hôm nay.",
+          "Tìm các đầu việc từ cuộc họp khách hàng.",
+          "Liệt kê các cuộc họp đã ghi trong tuần này."
+        ],
+        "zh": [
+          "总结今天站会的转录内容。",
+          "找到客户会议中的行动项。",
+          "列出本周录制的会议。"
+        ]
+      },
+      "homepage": "https://fireflies.ai",
+      "documentation": "https://docs.fireflies.ai/",
+      "iconUrl": "https://fireflies.ai/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.fireflies.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "otter",
+      "name": "Otter.ai",
+      "publisher": "Otter.ai",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting transcripts, summaries and action items from a connected Otter.ai account.",
+        "vi": "Đọc bản chép lời, tóm tắt và đầu việc cuộc họp từ tài khoản Otter.ai đã kết nối.",
+        "zh": "从已连接的 Otter.ai 帐户读取会议转录、摘要和行动项。",
+        "es": "Lee transcripciones, resúmenes y tareas de reuniones de una cuenta de Otter.ai conectada.",
+        "fr": "Lisez les transcriptions, résumés et actions de réunions d’un compte Otter.ai connecté.",
+        "de": "Lesen Sie Meeting-Transkripte, Zusammenfassungen und Aufgaben aus einem verbundenen Otter.ai-Konto.",
+        "ja": "接続したOtter.aiアカウントから会議の文字起こし、要約、アクションアイテムを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the transcript of yesterday's interview.",
+          "Find the action items from the product sync.",
+          "Show the notes from the latest team meeting."
+        ],
+        "vi": [
+          "Tóm tắt bản chép lời buổi phỏng vấn hôm qua.",
+          "Tìm các đầu việc từ buổi đồng bộ sản phẩm.",
+          "Hiển thị ghi chú từ cuộc họp nhóm mới nhất."
+        ],
+        "zh": [
+          "总结昨天访谈的转录内容。",
+          "找到产品同步会中的行动项。",
+          "显示最新团队会议的笔记。"
+        ]
+      },
+      "homepage": "https://otter.ai",
+      "documentation": "https://otter.ai/mcp",
+      "iconUrl": "https://cdn.prod.website-files.com/618e9316785b3582a5178502/618e943a80919a98b5e9bf69_apple-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.otter.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "gamma",
+      "name": "Gamma",
+      "publisher": "Gamma",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Generate presentations and documents from prompts in a connected Gamma account.",
+        "vi": "Tạo bài thuyết trình và tài liệu từ câu lệnh trong tài khoản Gamma đã kết nối.",
+        "zh": "在已连接的 Gamma 帐户中根据提示生成演示文稿和文档。",
+        "es": "Genera presentaciones y documentos a partir de indicaciones en una cuenta de Gamma conectada.",
+        "fr": "Générez des présentations et des documents à partir d’invites dans un compte Gamma connecté.",
+        "de": "Erstellen Sie Präsentationen und Dokumente aus Eingabeaufforderungen in einem verbundenen Gamma-Konto.",
+        "ja": "接続したGammaアカウントでプロンプトからプレゼンテーションやドキュメントを生成します。"
+      },
+      "examples": {
+        "en": [
+          "Create a five-slide overview of our quarterly results.",
+          "Generate a one-page project brief from these notes.",
+          "Make a presentation about the new onboarding flow."
+        ],
+        "vi": [
+          "Tạo bài tổng quan năm slide về kết quả quý.",
+          "Tạo bản tóm tắt dự án một trang từ các ghi chú này.",
+          "Tạo bài thuyết trình về luồng onboarding mới."
+        ],
+        "zh": [
+          "创建一份包含五页的季度业绩概览。",
+          "根据这些笔记生成一页项目简报。",
+          "制作一份关于新入职流程的演示文稿。"
+        ]
+      },
+      "homepage": "https://gamma.app",
+      "documentation": "https://developers.gamma.app/",
+      "iconUrl": "https://gamma.app/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.gamma.app/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "cloudinary",
+      "name": "Cloudinary",
+      "publisher": "Cloudinary",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Search and manage images, videos and other media assets in Cloudinary.",
+        "vi": "Tìm kiếm và quản lý hình ảnh, video và tài nguyên media khác trong Cloudinary.",
+        "zh": "在 Cloudinary 中搜索和管理图片、视频及其他媒体素材。",
+        "es": "Busca y administra imágenes, videos y otros recursos multimedia en Cloudinary.",
+        "fr": "Recherchez et gérez des images, des vidéos et d’autres ressources multimédias dans Cloudinary.",
+        "de": "Suchen und verwalten Sie Bilder, Videos und andere Medienassets in Cloudinary.",
+        "ja": "Cloudinaryの画像、動画、その他のメディアアセットを検索、管理します。"
+      },
+      "examples": {
+        "en": [
+          "Find the images tagged with the summer campaign.",
+          "List the videos uploaded this week.",
+          "Show the details of this image asset."
+        ],
+        "vi": [
+          "Tìm các hình ảnh gắn thẻ chiến dịch mùa hè.",
+          "Liệt kê các video đã tải lên trong tuần này.",
+          "Hiển thị thông tin của tài nguyên hình ảnh này."
+        ],
+        "zh": [
+          "找到标记为夏季活动的图片。",
+          "列出本周上传的视频。",
+          "显示这张图片素材的详细信息。"
+        ]
+      },
+      "homepage": "https://cloudinary.com",
+      "documentation": "https://cloudinary.com/documentation/cloudinary_llm_mcp",
+      "iconUrl": "https://res.cloudinary.com/prod/image/upload/w_180/console/favicon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://asset-management.mcp.cloudinary.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "buildkite",
+      "name": "Buildkite",
+      "publisher": "Buildkite",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Inspect pipelines, builds and agents in a connected Buildkite organization.",
+        "vi": "Kiểm tra pipeline, build và agent trong tổ chức Buildkite đã kết nối.",
+        "zh": "在已连接的 Buildkite 组织中查看流水线、构建和代理。",
+        "es": "Inspecciona canalizaciones, compilaciones y agentes en una organización de Buildkite conectada.",
+        "fr": "Inspectez les pipelines, les builds et les agents d’une organisation Buildkite connectée.",
+        "de": "Untersuchen Sie Pipelines, Builds und Agents in einer verbundenen Buildkite-Organisation.",
+        "ja": "接続したBuildkite組織のパイプライン、ビルド、エージェントを確認します。"
+      },
+      "examples": {
+        "en": [
+          "Why did the latest build on main fail?",
+          "List the running pipelines in my organization.",
+          "Show the builds from the past day."
+        ],
+        "vi": [
+          "Vì sao lần build mới nhất trên main bị lỗi?",
+          "Liệt kê các pipeline đang chạy trong tổ chức của tôi.",
+          "Hiển thị các build trong ngày qua."
+        ],
+        "zh": [
+          "为什么 main 上最新的构建失败了？",
+          "列出我组织中的运行中流水线。",
+          "显示过去一天的构建。"
+        ]
+      },
+      "homepage": "https://buildkite.com",
+      "documentation": "https://buildkite.com/docs/apis/mcp",
+      "iconUrl": "https://buildkite.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.buildkite.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "apify",
+      "name": "Apify",
+      "publisher": "Apify",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Run web scraping Actors and retrieve their datasets in Apify.",
+        "vi": "Chạy Actor thu thập dữ liệu web và lấy dataset của chúng trong Apify.",
+        "zh": "在 Apify 中运行网页抓取 Actor 并获取其数据集。",
+        "es": "Ejecuta Actors de extracción web y recupera sus conjuntos de datos en Apify.",
+        "fr": "Exécutez des Actors de scraping web et récupérez leurs jeux de données dans Apify.",
+        "de": "Führen Sie Web-Scraping-Actors aus und rufen Sie deren Datensätze in Apify ab.",
+        "ja": "ApifyでウェブスクレイピングActorを実行し、そのデータセットを取得します。"
+      },
+      "examples": {
+        "en": [
+          "Run the website content crawler for these pages.",
+          "Show the dataset from the last Actor run.",
+          "List the Actors available in my Apify account."
+        ],
+        "vi": [
+          "Chạy trình thu thập nội dung website cho các trang này.",
+          "Hiển thị dataset từ lần chạy Actor gần nhất.",
+          "Liệt kê các Actor có trong tài khoản Apify của tôi."
+        ],
+        "zh": [
+          "为这些页面运行网站内容抓取器。",
+          "显示上一次 Actor 运行的数据集。",
+          "列出我 Apify 帐户中可用的 Actor。"
+        ]
+      },
+      "homepage": "https://apify.com",
+      "documentation": "https://docs.apify.com/platform/integrations/mcp",
+      "iconUrl": "https://apify.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.apify.com",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "semgrep",
+      "name": "Semgrep",
+      "publisher": "Semgrep",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Run code security scans and review findings in a connected Semgrep account.",
+        "vi": "Chạy quét bảo mật mã nguồn và xem kết quả trong tài khoản Semgrep đã kết nối.",
+        "zh": "在已连接的 Semgrep 帐户中运行代码安全扫描并查看结果。",
+        "es": "Ejecuta escaneos de seguridad de código y revisa los hallazgos en una cuenta de Semgrep conectada.",
+        "fr": "Lancez des analyses de sécurité du code et examinez les résultats dans un compte Semgrep connecté.",
+        "de": "Führen Sie Codesicherheits-Scans aus und prüfen Sie Ergebnisse in einem verbundenen Semgrep-Konto.",
+        "ja": "接続したSemgrepアカウントでコードセキュリティスキャンを実行し、結果を確認します。"
+      },
+      "examples": {
+        "en": [
+          "Scan this repository for security issues.",
+          "Summarize the findings from the latest scan.",
+          "Which rules were triggered in the API project?"
+        ],
+        "vi": [
+          "Quét repository này để tìm vấn đề bảo mật.",
+          "Tóm tắt kết quả từ lần quét mới nhất.",
+          "Những quy tắc nào đã kích hoạt trong dự án API?"
+        ],
+        "zh": [
+          "扫描此仓库以查找安全问题。",
+          "总结最新扫描的结果。",
+          "API 项目中触发了哪些规则？"
+        ]
+      },
+      "homepage": "https://semgrep.dev",
+      "documentation": "https://semgrep.dev/mcp/overview",
+      "iconUrl": "https://semgrep.dev/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.semgrep.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "exa",
+      "name": "Exa",
+      "publisher": "Exa",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Search the web and retrieve page contents with Exa.",
+        "vi": "Tìm kiếm web và lấy nội dung trang bằng Exa.",
+        "zh": "使用 Exa 搜索网页并获取页面内容。",
+        "es": "Busca en la web y recupera el contenido de las páginas con Exa.",
+        "fr": "Recherchez sur le web et récupérez le contenu des pages avec Exa.",
+        "de": "Durchsuchen Sie das Web und rufen Sie Seiteninhalte mit Exa ab.",
+        "ja": "Exaでウェブを検索し、ページ内容を取得します。"
+      },
+      "examples": {
+        "en": [
+          "Search the web for recent articles about this topic.",
+          "Find pages that explain this error message.",
+          "Get the content of this page."
+        ],
+        "vi": [
+          "Tìm trên web các bài viết gần đây về chủ đề này.",
+          "Tìm các trang giải thích thông báo lỗi này.",
+          "Lấy nội dung của trang này."
+        ],
+        "zh": [
+          "在网上搜索关于此主题的近期文章。",
+          "找到解释这条错误信息的页面。",
+          "获取此页面的内容。"
+        ]
+      },
+      "homepage": "https://exa.ai",
+      "documentation": "https://docs.exa.ai/reference/exa-mcp",
+      "iconUrl": "https://exa.ai/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.exa.ai/mcp",
+        "auth": {
+          "kind": "none"
+        }
+      },
+      "recipe_revision": 1
+    },
+    {
+      "id": "deepwiki",
+      "name": "DeepWiki",
+      "publisher": "Cognition",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Ask questions about public GitHub repositories with DeepWiki.",
+        "vi": "Đặt câu hỏi về các repository GitHub công khai với DeepWiki.",
+        "zh": "使用 DeepWiki 询问有关公开 GitHub 仓库的问题。",
+        "es": "Haz preguntas sobre repositorios públicos de GitHub con DeepWiki.",
+        "fr": "Posez des questions sur des dépôts GitHub publics avec DeepWiki.",
+        "de": "Stellen Sie Fragen zu öffentlichen GitHub-Repositories mit DeepWiki.",
+        "ja": "DeepWikiで公開GitHubリポジトリについて質問します。"
+      },
+      "examples": {
+        "en": [
+          "How does authentication work in this repository?",
+          "Explain the architecture of this GitHub project.",
+          "Where is the deployment configuration defined?"
+        ],
+        "vi": [
+          "Cơ chế xác thực trong repository này hoạt động thế nào?",
+          "Giải thích kiến trúc của dự án GitHub này.",
+          "Cấu hình triển khai được định nghĩa ở đâu?"
+        ],
+        "zh": [
+          "这个仓库中的身份验证是如何工作的？",
+          "解释这个 GitHub 项目的架构。",
+          "部署配置定义在哪里？"
+        ]
+      },
+      "homepage": "https://deepwiki.com",
+      "documentation": "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+      "iconUrl": "https://cognition.ai/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.deepwiki.com/mcp",
+        "auth": {
+          "kind": "none"
+        }
+      },
+      "recipe_revision": 1
+    },
+    {
+      "id": "cloudflare-docs",
+      "name": "Cloudflare Docs",
+      "publisher": "Cloudflare",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Search Cloudflare documentation for product and configuration guidance.",
+        "vi": "Tìm kiếm tài liệu Cloudflare để được hướng dẫn về sản phẩm và cấu hình.",
+        "zh": "搜索 Cloudflare 文档以获取产品和配置指导。",
+        "es": "Busca en la documentación de Cloudflare guías de productos y configuración.",
+        "fr": "Recherchez dans la documentation Cloudflare des conseils sur les produits et la configuration.",
+        "de": "Durchsuchen Sie die Cloudflare-Dokumentation nach Produkt- und Konfigurationshinweisen.",
+        "ja": "Cloudflareのドキュメントで製品と設定のガイダンスを検索します。"
+      },
+      "examples": {
+        "en": [
+          "How do I configure a Workers route?",
+          "Find the docs for R2 bucket lifecycle rules.",
+          "What are the current limits for Pages?"
+        ],
+        "vi": [
+          "Làm sao cấu hình route cho Workers?",
+          "Tìm tài liệu về quy tắc vòng đời bucket R2.",
+          "Giới hạn hiện tại của Pages là gì?"
+        ],
+        "zh": [
+          "如何配置 Workers 路由？",
+          "查找 R2 存储桶生命周期规则的文档。",
+          "Pages 目前的限制是什么？"
+        ]
+      },
+      "homepage": "https://www.cloudflare.com",
+      "documentation": "https://developers.cloudflare.com/agents/model-context-protocol/",
+      "iconUrl": "https://www.cloudflare.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://docs.mcp.cloudflare.com/mcp",
+        "auth": {
+          "kind": "none"
+        }
+      },
+      "recipe_revision": 1
+    },
+    {
+      "id": "jotform",
+      "name": "Jotform",
+      "publisher": "Jotform",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Browse forms and read submissions in a connected Jotform account.",
+        "vi": "Xem biểu mẫu và đọc phản hồi trong tài khoản Jotform đã kết nối.",
+        "zh": "在已连接的 Jotform 帐户中浏览表单并读取提交内容。",
+        "es": "Explora formularios y lee envíos en una cuenta de Jotform conectada.",
+        "fr": "Parcourez les formulaires et lisez les réponses dans un compte Jotform connecté.",
+        "de": "Durchsuchen Sie Formulare und lesen Sie Übermittlungen in einem verbundenen Jotform-Konto.",
+        "ja": "接続したJotformアカウントのフォームを閲覧し、送信内容を読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List my Jotform forms from this month.",
+          "Show the latest submissions for the contact form.",
+          "Summarize the responses to the event survey."
+        ],
+        "vi": [
+          "Liệt kê các biểu mẫu Jotform của tôi trong tháng này.",
+          "Hiển thị các phản hồi mới nhất cho biểu mẫu liên hệ.",
+          "Tóm tắt các câu trả lời cho khảo sát sự kiện."
+        ],
+        "zh": [
+          "列出我本月的 Jotform 表单。",
+          "显示联系表单的最新提交内容。",
+          "总结活动调查的回复。"
+        ]
+      },
+      "homepage": "https://jotform.com",
+      "documentation": "https://jotform.com/developers/",
+      "iconUrl": "https://cdn.jotfor.ms/assets/img/favicons/favicon-32x32.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.jotform.com/",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "lucid",
+      "name": "Lucid",
+      "publisher": "Lucid Software",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Find and read Lucidchart diagrams in a connected Lucid account.",
+        "vi": "Tìm và đọc sơ đồ Lucidchart trong tài khoản Lucid đã kết nối.",
+        "zh": "在已连接的 Lucid 帐户中查找和读取 Lucidchart 图表。",
+        "es": "Busca y lee diagramas de Lucidchart en una cuenta de Lucid conectada.",
+        "fr": "Recherchez et lisez des diagrammes Lucidchart dans un compte Lucid connecté.",
+        "de": "Suchen und lesen Sie Lucidchart-Diagramme in einem verbundenen Lucid-Konto.",
+        "ja": "接続したLucidアカウントのLucidchart図を検索して読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List my Lucidchart diagrams.",
+          "Summarize the diagram for the onboarding flow.",
+          "Find the architecture diagram for this service."
+        ],
+        "vi": [
+          "Liệt kê các sơ đồ Lucidchart của tôi.",
+          "Tóm tắt sơ đồ của luồng onboarding.",
+          "Tìm sơ đồ kiến trúc cho dịch vụ này."
+        ],
+        "zh": [
+          "列出我的 Lucidchart 图表。",
+          "总结入职流程的图表。",
+          "找到此服务的架构图。"
+        ]
+      },
+      "homepage": "https://lucid.co",
+      "documentation": "https://developer.lucid.co/",
+      "iconUrl": "https://lucid.co/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.lucid.app/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "whimsical",
+      "name": "Whimsical",
+      "publisher": "Whimsical",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Find and read diagrams and wireframes in a connected Whimsical workspace.",
+        "vi": "Tìm và đọc sơ đồ, wireframe trong workspace Whimsical đã kết nối.",
+        "zh": "在已连接的 Whimsical 工作区中查找和读取图表与线框图。",
+        "es": "Busca y lee diagramas y wireframes en un espacio de trabajo de Whimsical conectado.",
+        "fr": "Recherchez et lisez des diagrammes et des wireframes dans un espace Whimsical connecté.",
+        "de": "Suchen und lesen Sie Diagramme und Wireframes in einem verbundenen Whimsical-Arbeitsbereich.",
+        "ja": "接続したWhimsicalワークスペースの図やワイヤーフレームを検索して読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List the wireframes in this workspace.",
+          "Summarize the user flow diagram.",
+          "Find the diagram for the checkout process."
+        ],
+        "vi": [
+          "Liệt kê các wireframe trong workspace này.",
+          "Tóm tắt sơ đồ luồng người dùng.",
+          "Tìm sơ đồ cho quy trình thanh toán."
+        ],
+        "zh": [
+          "列出此工作区中的线框图。",
+          "总结用户流程图。",
+          "找到结账流程的图表。"
+        ]
+      },
+      "homepage": "https://whimsical.com",
+      "documentation": "https://whimsical.com/docs",
+      "iconUrl": "https://whimsical.com/_next_public/favicon-32.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.whimsical.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "mural",
+      "name": "Mural",
+      "publisher": "Mural",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Find and read whiteboard boards in a connected Mural workspace.",
+        "vi": "Tìm và đọc bảng whiteboard trong workspace Mural đã kết nối.",
+        "zh": "在已连接的 Mural 工作区中查找和读取白板看板。",
+        "es": "Busca y lee tableros de pizarra en un espacio de trabajo de Mural conectado.",
+        "fr": "Recherchez et lisez des tableaux blancs dans un espace de travail Mural connecté.",
+        "de": "Suchen und lesen Sie Whiteboard-Boards in einem verbundenen Mural-Arbeitsbereich.",
+        "ja": "接続したMuralワークスペースのホワイトボードを検索して読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List the Mural boards in my workspace.",
+          "Summarize the notes on the planning board.",
+          "Find the board for the design sprint."
+        ],
+        "vi": [
+          "Liệt kê các bảng Mural trong workspace của tôi.",
+          "Tóm tắt ghi chú trên bảng lập kế hoạch.",
+          "Tìm bảng cho design sprint."
+        ],
+        "zh": [
+          "列出我工作区中的 Mural 看板。",
+          "总结规划看板上的笔记。",
+          "找到设计冲刺的看板。"
+        ]
+      },
+      "homepage": "https://www.mural.co",
+      "documentation": "https://www.mural.co/ai/mcp",
+      "iconUrl": "https://cdn.prod.website-files.com/62e11362da2667ac3d0e6ed5/638f8a64c53eead78bc582a7_Favicon_256x.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp-canvas.mural.co/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "egnyte",
+      "name": "Egnyte",
+      "publisher": "Egnyte",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Find and manage files and folders in a connected Egnyte account.",
+        "vi": "Tìm và quản lý tệp, thư mục trong tài khoản Egnyte đã kết nối.",
+        "zh": "在已连接的 Egnyte 帐户中查找和管理文件与文件夹。",
+        "es": "Busca y administra archivos y carpetas en una cuenta de Egnyte conectada.",
+        "fr": "Recherchez et gérez des fichiers et des dossiers dans un compte Egnyte connecté.",
+        "de": "Suchen und verwalten Sie Dateien und Ordner in einem verbundenen Egnyte-Konto.",
+        "ja": "接続したEgnyteアカウントのファイルとフォルダを検索、管理します。"
+      },
+      "examples": {
+        "en": [
+          "Find the files in the project folder.",
+          "List the documents shared with me this week.",
+          "Show the details of this file."
+        ],
+        "vi": [
+          "Tìm các tệp trong thư mục dự án.",
+          "Liệt kê các tài liệu được chia sẻ với tôi trong tuần này.",
+          "Hiển thị thông tin của tệp này."
+        ],
+        "zh": [
+          "找到项目文件夹中的文件。",
+          "列出本周共享给我的文档。",
+          "显示此文件的详细信息。"
+        ]
+      },
+      "homepage": "https://www.egnyte.com",
+      "documentation": "https://docs.egnyte.com",
+      "iconUrl": "https://www.egnyte.com/sites/default/files/2020-03/favicon-32x32.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp-server.egnyte.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "pandadoc",
+      "name": "PandaDoc",
+      "publisher": "PandaDoc",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Find and manage documents and signature requests in a connected PandaDoc account.",
+        "vi": "Tìm và quản lý tài liệu, yêu cầu ký trong tài khoản PandaDoc đã kết nối.",
+        "zh": "在已连接的 PandaDoc 帐户中查找和管理文档与签署请求。",
+        "es": "Busca y administra documentos y solicitudes de firma en una cuenta de PandaDoc conectada.",
+        "fr": "Recherchez et gérez des documents et des demandes de signature dans un compte PandaDoc connecté.",
+        "de": "Suchen und verwalten Sie Dokumente und Signaturanfragen in einem verbundenen PandaDoc-Konto.",
+        "ja": "接続したPandaDocアカウントのドキュメントと署名依頼を検索、管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the documents awaiting signature.",
+          "Find the proposal sent to this customer.",
+          "Show the status of the contract."
+        ],
+        "vi": [
+          "Liệt kê các tài liệu đang chờ ký.",
+          "Tìm đề xuất đã gửi cho khách hàng này.",
+          "Hiển thị trạng thái của hợp đồng."
+        ],
+        "zh": [
+          "列出等待签署的文档。",
+          "找到发送给此客户的提案。",
+          "显示合同的状态。"
+        ]
+      },
+      "homepage": "https://www.pandadoc.com",
+      "documentation": "https://developers.pandadoc.com/",
+      "iconUrl": "https://developers.pandadoc.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.pandadoc.com/v1/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "typeform",
+      "name": "Typeform",
+      "publisher": "Typeform",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Browse forms and read responses in a connected Typeform account.",
+        "vi": "Xem biểu mẫu và đọc phản hồi trong tài khoản Typeform đã kết nối.",
+        "zh": "在已连接的 Typeform 帐户中浏览表单并读取回复。",
+        "es": "Explora formularios y lee respuestas en una cuenta de Typeform conectada.",
+        "fr": "Parcourez les formulaires et lisez les réponses dans un compte Typeform connecté.",
+        "de": "Durchsuchen Sie Formulare und lesen Sie Antworten in einem verbundenen Typeform-Konto.",
+        "ja": "接続したTypeformアカウントのフォームを閲覧し、回答を読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List my Typeform forms.",
+          "Summarize the responses from this week.",
+          "Find the answers to the customer survey."
+        ],
+        "vi": [
+          "Liệt kê các biểu mẫu Typeform của tôi.",
+          "Tóm tắt các phản hồi trong tuần này.",
+          "Tìm câu trả lời cho khảo sát khách hàng."
+        ],
+        "zh": [
+          "列出我的 Typeform 表单。",
+          "总结本周的回复。",
+          "找到客户调查的答案。"
+        ]
+      },
+      "homepage": "https://www.typeform.com",
+      "documentation": "https://www.typeform.com/mcp",
+      "iconUrl": "https://cdn.prod.website-files.com/66ffe2174aa8e8d5661c2708/68b6f02860110a77834d228b_favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.typeform.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "postman",
+      "name": "Postman",
+      "publisher": "Postman",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Find and read API collections in a connected Postman account.",
+        "vi": "Tìm và đọc collection API trong tài khoản Postman đã kết nối.",
+        "zh": "在已连接的 Postman 帐户中查找和读取 API 集合。",
+        "es": "Busca y lee colecciones de API en una cuenta de Postman conectada.",
+        "fr": "Recherchez et lisez des collections d’API dans un compte Postman connecté.",
+        "de": "Suchen und lesen Sie API-Sammlungen in einem verbundenen Postman-Konto.",
+        "ja": "接続したPostmanアカウントのAPIコレクションを検索して読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List the collections in my Postman workspace.",
+          "Find the collection for the payments API.",
+          "Summarize the requests in this collection."
+        ],
+        "vi": [
+          "Liệt kê các collection trong workspace Postman của tôi.",
+          "Tìm collection cho API thanh toán.",
+          "Tóm tắt các request trong collection này."
+        ],
+        "zh": [
+          "列出我 Postman 工作区中的集合。",
+          "找到支付 API 的集合。",
+          "总结此集合中的请求。"
+        ]
+      },
+      "homepage": "https://www.postman.com",
+      "documentation": "https://learning.postman.com/docs/developer/postman-api/postman-mcp-server/",
+      "iconUrl": "https://www.postman.com/_mk-www-next/icons/android-chrome-192x192.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.postman.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "honeycomb",
+      "name": "Honeycomb",
+      "publisher": "Honeycomb",
+      "publisher_kind": "official",
+      "category": "observability",
+      "summary": {
+        "en": "Run observability queries and inspect results in a connected Honeycomb environment.",
+        "vi": "Chạy truy vấn quan sát và xem kết quả trong môi trường Honeycomb đã kết nối.",
+        "zh": "在已连接的 Honeycomb 环境中运行可观测性查询并查看结果。",
+        "es": "Ejecuta consultas de observabilidad e inspecciona resultados en un entorno de Honeycomb conectado.",
+        "fr": "Lancez des requêtes d’observabilité et examinez les résultats dans un environnement Honeycomb connecté.",
+        "de": "Führen Sie Observability-Abfragen aus und prüfen Sie Ergebnisse in einer verbundenen Honeycomb-Umgebung.",
+        "ja": "接続したHoneycomb環境で可観測性クエリを実行し、結果を確認します。"
+      },
+      "examples": {
+        "en": [
+          "Which services had the most errors in the last hour?",
+          "Run a query for slow requests in the API service.",
+          "Show the latency trend for this endpoint."
+        ],
+        "vi": [
+          "Dịch vụ nào có nhiều lỗi nhất trong giờ qua?",
+          "Chạy truy vấn cho các request chậm trong dịch vụ API.",
+          "Hiển thị xu hướng độ trễ của endpoint này."
+        ],
+        "zh": [
+          "过去一小时哪些服务的错误最多？",
+          "查询 API 服务中的慢请求。",
+          "显示此端点的延迟趋势。"
+        ]
+      },
+      "homepage": "https://www.honeycomb.io",
+      "documentation": "https://docs.honeycomb.io/",
+      "iconUrl": "https://www.honeycomb.io/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.honeycomb.io/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "amplitude",
+      "name": "Amplitude",
+      "publisher": "Amplitude",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Query product analytics events and charts in a connected Amplitude project.",
+        "vi": "Truy vấn sự kiện và biểu đồ phân tích sản phẩm trong dự án Amplitude đã kết nối.",
+        "zh": "在已连接的 Amplitude 项目中查询产品分析事件和图表。",
+        "es": "Consulta eventos y gráficos de analítica de producto en un proyecto de Amplitude conectado.",
+        "fr": "Interrogez les événements et graphiques d’analytique produit dans un projet Amplitude connecté.",
+        "de": "Fragen Sie Produktanalyse-Ereignisse und Diagramme in einem verbundenen Amplitude-Projekt ab.",
+        "ja": "接続したAmplitudeプロジェクトの製品分析イベントとチャートを照会します。"
+      },
+      "examples": {
+        "en": [
+          "How many users completed onboarding this week?",
+          "Show the retention chart for new users.",
+          "Which events increased after the last release?"
+        ],
+        "vi": [
+          "Tuần này có bao nhiêu người dùng hoàn thành onboarding?",
+          "Hiển thị biểu đồ giữ chân cho người dùng mới.",
+          "Sự kiện nào tăng sau bản phát hành gần nhất?"
+        ],
+        "zh": [
+          "本周有多少用户完成了入职流程？",
+          "显示新用户的留存图表。",
+          "上次发布后哪些事件有所增加？"
+        ]
+      },
+      "homepage": "https://amplitude.com",
+      "documentation": "https://amplitude.com/docs",
+      "iconUrl": "https://amplitude.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.amplitude.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "digitalocean",
+      "name": "DigitalOcean",
+      "publisher": "DigitalOcean",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Inspect cloud resources in a connected DigitalOcean account.",
+        "vi": "Kiểm tra tài nguyên đám mây trong tài khoản DigitalOcean đã kết nối.",
+        "zh": "在已连接的 DigitalOcean 帐户中查看云资源。",
+        "es": "Inspecciona recursos de nube en una cuenta de DigitalOcean conectada.",
+        "fr": "Inspectez les ressources cloud dans un compte DigitalOcean connecté.",
+        "de": "Untersuchen Sie Cloud-Ressourcen in einem verbundenen DigitalOcean-Konto.",
+        "ja": "接続したDigitalOceanアカウントのクラウドリソースを確認します。"
+      },
+      "examples": {
+        "en": [
+          "List the Droplets in my account.",
+          "Show the status of the database cluster.",
+          "Which resources are running in this region?"
+        ],
+        "vi": [
+          "Liệt kê các Droplet trong tài khoản của tôi.",
+          "Hiển thị trạng thái của cụm cơ sở dữ liệu.",
+          "Tài nguyên nào đang chạy trong khu vực này?"
+        ],
+        "zh": [
+          "列出我帐户中的 Droplet。",
+          "显示数据库集群的状态。",
+          "此区域有哪些资源正在运行？"
+        ]
+      },
+      "homepage": "https://www.digitalocean.com",
+      "documentation": "https://docs.digitalocean.com/",
+      "iconUrl": "https://www.digitalocean.com/_do-www-marketing/9221ebb1/_next/static/media/apple-touch-icon.9537f22a.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.digitalocean.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "gitlab",
+      "name": "GitLab",
+      "publisher": "GitLab",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Search projects, merge requests and issues on gitlab.com.",
+        "vi": "Tìm kiếm dự án, merge request và issue trên gitlab.com.",
+        "zh": "在 gitlab.com 上搜索项目、合并请求和问题。",
+        "es": "Busca proyectos, solicitudes de fusión e incidencias en gitlab.com.",
+        "fr": "Recherchez des projets, des demandes de fusion et des tickets sur gitlab.com.",
+        "de": "Suchen Sie Projekte, Merge Requests und Issues auf gitlab.com.",
+        "ja": "gitlab.comでプロジェクト、マージリクエスト、課題を検索します。"
+      },
+      "examples": {
+        "en": [
+          "Which merge requests are waiting for review?",
+          "List the open issues in this project.",
+          "Find the project for the API service."
+        ],
+        "vi": [
+          "Những merge request nào đang chờ review?",
+          "Liệt kê các issue đang mở trong dự án này.",
+          "Tìm dự án cho dịch vụ API."
+        ],
+        "zh": [
+          "哪些合并请求正在等待审查？",
+          "列出此项目中未关闭的问题。",
+          "找到 API 服务的项目。"
+        ]
+      },
+      "homepage": "https://about.gitlab.com",
+      "documentation": "https://docs.gitlab.com/",
+      "iconUrl": "https://gitlab.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://gitlab.com/api/v4/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "mintlify",
+      "name": "Mintlify",
+      "publisher": "Mintlify",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Search and edit documentation in a connected Mintlify workspace.",
+        "vi": "Tìm kiếm và chỉnh sửa tài liệu trong workspace Mintlify đã kết nối.",
+        "zh": "在已连接的 Mintlify 工作区中搜索和编辑文档。",
+        "es": "Busca y edita documentación en un espacio de trabajo de Mintlify conectado.",
+        "fr": "Recherchez et modifiez la documentation dans un espace de travail Mintlify connecté.",
+        "de": "Suchen und bearbeiten Sie Dokumentation in einem verbundenen Mintlify-Arbeitsbereich.",
+        "ja": "接続したMintlifyワークスペースのドキュメントを検索、編集します。"
+      },
+      "examples": {
+        "en": [
+          "Find the page about authentication.",
+          "Summarize the API reference section.",
+          "Update the setup guide with these steps."
+        ],
+        "vi": [
+          "Tìm trang nói về xác thực.",
+          "Tóm tắt phần tham chiếu API.",
+          "Cập nhật hướng dẫn cài đặt với các bước này."
+        ],
+        "zh": [
+          "找到关于身份验证的页面。",
+          "总结 API 参考部分。",
+          "用这些步骤更新设置指南。"
+        ]
+      },
+      "homepage": "https://mintlify.com",
+      "documentation": "https://mintlify.com/docs",
+      "iconUrl": "https://mintlify.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.mintlify.com",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "bitly",
+      "name": "Bitly",
+      "publisher": "Bitly",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Create and inspect short links and QR codes in a connected Bitly account.",
+        "vi": "Tạo và kiểm tra liên kết rút gọn, mã QR trong tài khoản Bitly đã kết nối.",
+        "zh": "在已连接的 Bitly 帐户中创建和查看短链接与二维码。",
+        "es": "Crea e inspecciona enlaces cortos y códigos QR en una cuenta de Bitly conectada.",
+        "fr": "Créez et inspectez des liens courts et des codes QR dans un compte Bitly connecté.",
+        "de": "Erstellen und prüfen Sie Kurzlinks und QR-Codes in einem verbundenen Bitly-Konto.",
+        "ja": "接続したBitlyアカウントで短縮リンクとQRコードを作成、確認します。"
+      },
+      "examples": {
+        "en": [
+          "Create a short link for this page.",
+          "Show the click count for last week's links.",
+          "Generate a QR code for this URL."
+        ],
+        "vi": [
+          "Tạo liên kết rút gọn cho trang này.",
+          "Hiển thị số lần nhấp cho các liên kết tuần trước.",
+          "Tạo mã QR cho URL này."
+        ],
+        "zh": [
+          "为此页面创建短链接。",
+          "显示上周链接的点击次数。",
+          "为此 URL 生成二维码。"
+        ]
+      },
+      "homepage": "https://bitly.com",
+      "documentation": "https://dev.bitly.com/",
+      "iconUrl": "https://bitly.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api-ssl.bitly.com/v4/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "scite",
+      "name": "Scite",
+      "publisher": "Scite",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Find scientific citations and supporting or contrasting evidence for a paper.",
+        "vi": "Tìm trích dẫn khoa học và bằng chứng ủng hộ hoặc phản đối cho một bài báo.",
+        "zh": "查找科学引用以及针对论文的支持或对比证据。",
+        "es": "Encuentra citas científicas y evidencia a favor o en contra de un artículo.",
+        "fr": "Trouvez des citations scientifiques et des preuves favorables ou contraires à un article.",
+        "de": "Finden Sie wissenschaftliche Zitate und unterstützende oder widersprechende Belege für eine Arbeit.",
+        "ja": "論文の科学的引用と、支持または対立する根拠を検索します。"
+      },
+      "examples": {
+        "en": [
+          "Find citations that support this claim.",
+          "Show the papers citing this article.",
+          "Summarize the evidence for and against this finding."
+        ],
+        "vi": [
+          "Tìm các trích dẫn ủng hộ nhận định này.",
+          "Hiển thị các bài báo trích dẫn bài viết này.",
+          "Tóm tắt bằng chứng ủng hộ và phản đối phát hiện này."
+        ],
+        "zh": [
+          "找到支持此主张的引用。",
+          "显示引用这篇文章的论文。",
+          "总结支持与反对这一发现的证据。"
+        ]
+      },
+      "homepage": "https://scite.ai",
+      "documentation": "https://docs.scite.ai",
+      "iconUrl": "https://docs.scite.ai/mintlify-assets/_mintlify/favicons/scite/fRquFkziKsXWkjGG/_generated/favicon/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.scite.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "tinyfish",
+      "name": "TinyFish",
+      "publisher": "TinyFish",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Run web automation tasks and retrieve their results with TinyFish.",
+        "vi": "Chạy tác vụ tự động hóa web và lấy kết quả với TinyFish.",
+        "zh": "使用 TinyFish 运行网页自动化任务并获取结果。",
+        "es": "Ejecuta tareas de automatización web y recupera sus resultados con TinyFish.",
+        "fr": "Exécutez des tâches d’automatisation web et récupérez leurs résultats avec TinyFish.",
+        "de": "Führen Sie Web-Automatisierungsaufgaben aus und rufen Sie deren Ergebnisse mit TinyFish ab.",
+        "ja": "TinyFishでウェブ自動化タスクを実行し、その結果を取得します。"
+      },
+      "examples": {
+        "en": [
+          "Run the web task to collect prices from these pages.",
+          "Show the results of the last automation run.",
+          "List the tasks available in my account."
+        ],
+        "vi": [
+          "Chạy tác vụ web để thu thập giá từ các trang này.",
+          "Hiển thị kết quả của lần chạy tự động gần nhất.",
+          "Liệt kê các tác vụ có trong tài khoản của tôi."
+        ],
+        "zh": [
+          "运行网页任务以收集这些页面的价格。",
+          "显示上一次自动化运行的结果。",
+          "列出我帐户中可用的任务。"
+        ]
+      },
+      "homepage": "https://www.tinyfish.ai",
+      "documentation": "https://docs.tinyfish.ai/",
+      "iconUrl": "https://www.tinyfish.ai/favicon-for-app/apple-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://agent.tinyfish.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "lusha",
+      "name": "Lusha",
+      "publisher": "Lusha",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Find B2B contact and company data with Lusha.",
+        "vi": "Tìm dữ liệu liên hệ và công ty B2B với Lusha.",
+        "zh": "使用 Lusha 查找 B2B 联系人和公司数据。",
+        "es": "Encuentra datos de contacto y empresas B2B con Lusha.",
+        "fr": "Trouvez des données de contact et d’entreprise B2B avec Lusha.",
+        "de": "Finden Sie B2B-Kontakt- und Unternehmensdaten mit Lusha.",
+        "ja": "LushaでB2Bの連絡先と企業データを検索します。"
+      },
+      "examples": {
+        "en": [
+          "Find the contact details for this person.",
+          "Show the company profile for this domain.",
+          "List the contacts at this company."
+        ],
+        "vi": [
+          "Tìm thông tin liên hệ của người này.",
+          "Hiển thị hồ sơ công ty cho tên miền này.",
+          "Liệt kê các liên hệ tại công ty này."
+        ],
+        "zh": [
+          "找到此人的联系方式。",
+          "显示此域名的公司资料。",
+          "列出这家公司的联系人。"
+        ]
+      },
+      "homepage": "https://www.lusha.com",
+      "documentation": "https://docs.lusha.com",
+      "iconUrl": "https://www.lusha.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.lusha.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "circleback",
+      "name": "Circleback",
+      "publisher": "Circleback",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting notes, transcripts and action items from Circleback.",
+        "vi": "Đọc ghi chú, bản chép lời và đầu việc cuộc họp từ Circleback.",
+        "zh": "从 Circleback 读取会议笔记、转录和行动项。",
+        "es": "Lee notas, transcripciones y tareas de reuniones desde Circleback.",
+        "fr": "Lisez les notes, transcriptions et actions de réunions depuis Circleback.",
+        "de": "Lesen Sie Meeting-Notizen, Transkripte und Aufgaben aus Circleback.",
+        "ja": "Circlebackから会議のメモ、文字起こし、アクションアイテムを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the notes from yesterday's meeting.",
+          "Find the action items from the customer call.",
+          "List the meetings recorded this week."
+        ],
+        "vi": [
+          "Tóm tắt ghi chú từ cuộc họp hôm qua.",
+          "Tìm các đầu việc từ cuộc gọi khách hàng.",
+          "Liệt kê các cuộc họp đã ghi trong tuần này."
+        ],
+        "zh": [
+          "总结昨天会议的笔记。",
+          "找到客户通话中的行动项。",
+          "列出本周录制的会议。"
+        ]
+      },
+      "homepage": "https://circleback.ai",
+      "documentation": "https://circleback.ai/integrations/mcp",
+      "iconUrl": "https://circleback.ai/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://circleback.ai/api/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "parallel-search",
+      "name": "Parallel Search",
+      "publisher": "Parallel",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Search the web and gather research results with Parallel.",
+        "vi": "Tìm kiếm web và thu thập kết quả nghiên cứu với Parallel.",
+        "zh": "使用 Parallel 搜索网页并收集研究结果。",
+        "es": "Busca en la web y reúne resultados de investigación con Parallel.",
+        "fr": "Recherchez sur le web et rassemblez des résultats de recherche avec Parallel.",
+        "de": "Durchsuchen Sie das Web und sammeln Sie Rechercheergebnisse mit Parallel.",
+        "ja": "Parallelでウェブを検索し、調査結果を収集します。"
+      },
+      "examples": {
+        "en": [
+          "Research the latest developments in this market.",
+          "Find recent sources about this topic.",
+          "Summarize the search results for this question."
+        ],
+        "vi": [
+          "Nghiên cứu những phát triển mới nhất trong thị trường này.",
+          "Tìm các nguồn gần đây về chủ đề này.",
+          "Tóm tắt kết quả tìm kiếm cho câu hỏi này."
+        ],
+        "zh": [
+          "研究此市场的最新发展。",
+          "查找关于此主题的近期来源。",
+          "总结此问题的搜索结果。"
+        ]
+      },
+      "homepage": "https://parallel.ai",
+      "documentation": "https://docs.parallel.ai/",
+      "iconUrl": "https://parallel.ai/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://search-mcp.parallel.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "wolfram",
+      "name": "Wolfram",
+      "publisher": "Wolfram",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Compute math, data and factual answers with Wolfram.",
+        "vi": "Tính toán, phân tích dữ liệu và tra cứu thông tin với Wolfram.",
+        "zh": "使用 Wolfram 进行计算、数据分析与事实查询。",
+        "es": "Calcula matemáticas, datos y respuestas fácticas con Wolfram.",
+        "fr": "Calculez des mathématiques, des données et des réponses factuelles avec Wolfram.",
+        "de": "Berechnen Sie Mathematik, Daten und Faktenantworten mit Wolfram.",
+        "ja": "Wolframで数学、データ、事実に関する回答を計算します。"
+      },
+      "examples": {
+        "en": [
+          "Solve this integral step by step.",
+          "What is the population of Vietnam in 2025?",
+          "Convert 120 miles per hour to meters per second."
+        ],
+        "vi": [
+          "Giải tích phân này từng bước.",
+          "Dân số Việt Nam năm 2025 là bao nhiêu?",
+          "Đổi 120 dặm mỗi giờ sang mét trên giây."
+        ],
+        "zh": [
+          "逐步求解这个积分。",
+          "2025 年越南的人口是多少？",
+          "把每小时 120 英里换算为每秒米。"
+        ]
+      },
+      "homepage": "https://www.wolfram.com",
+      "documentation": "https://reference.wolfram.com/",
+      "iconUrl": "https://www.wolfram.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://agenttools.wolfram.com/mcp",
+        "auth": {
+          "kind": "none"
+        }
+      },
+      "recipe_revision": 1
     },
     {
       "id": "sapo",
