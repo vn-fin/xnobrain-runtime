@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026-11-18.2",
+  "catalog_version": "2026-11-18.3",
   "coverage_reference": {
     "repository": "nightly-labs/openbot",
     "commit": "21369e1eec420772a7db9f6bbfeae2ef9b3ab83a",
@@ -4723,6 +4723,53 @@
         "transport": "http",
         "endpoint_mode": "static",
         "url": "https://app.eraser.io/api/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "meta-ads",
+      "name": "Meta Ads",
+      "publisher": "Meta",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Manage and report on Facebook and Instagram advertising through Meta's ads connector: reporting, ads and catalog management, datasets and A/B tests. Actions can change live ads and spend.",
+        "vi": "Quản lý và báo cáo quảng cáo Facebook, Instagram qua connector quảng cáo của Meta: báo cáo, quản lý quảng cáo và catalog, dataset và thử nghiệm A/B. Thao tác có thể thay đổi quảng cáo đang chạy và chi phí.",
+        "zh": "通过 Meta 广告连接器管理和报告 Facebook 与 Instagram 广告：报告、广告和商品目录管理、数据集以及 A/B 测试。操作可能会更改正在投放的广告和支出。",
+        "es": "Gestiona y reporta publicidad en Facebook e Instagram mediante el conector de anuncios de Meta: informes, gestión de anuncios y catálogos, conjuntos de datos y pruebas A/B. Las acciones pueden modificar anuncios activos y el gasto.",
+        "fr": "Gérez et analysez la publicité Facebook et Instagram via le connecteur d’annonces de Meta : rapports, gestion des annonces et catalogues, jeux de données et tests A/B. Les actions peuvent modifier des annonces actives et les dépenses.",
+        "de": "Verwalten und analysieren Sie Facebook- und Instagram-Werbung über Metas Anzeigen-Connector: Berichte, Anzeigen- und Katalogverwaltung, Datensätze und A/B-Tests. Aktionen können aktive Anzeigen und Ausgaben ändern.",
+        "ja": "Metaの広告コネクターでFacebookとInstagramの広告を管理・レポートします。レポート、広告とカタログの管理、データセット、A/Bテストに対応します。操作により配信中の広告と支出が変更される場合があります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize yesterday's campaign performance by ad set.",
+          "Show the activity log for changes to this ad account.",
+          "Draft a new ad for review before it goes live."
+        ],
+        "vi": [
+          "Tóm tắt hiệu suất chiến dịch hôm qua theo nhóm quảng cáo.",
+          "Hiển thị nhật ký hoạt động cho các thay đổi trong tài khoản quảng cáo này.",
+          "Tạo bản nháp quảng cáo mới để xem xét trước khi chạy."
+        ],
+        "zh": [
+          "按广告组总结昨天的广告系列表现。",
+          "显示此广告帐户变更的活动日志。",
+          "起草一条新广告，待审核后再上线。"
+        ]
+      },
+      "homepage": "https://www.facebook.com/business",
+      "documentation": "https://developers.facebook.com/documentation/ads-commerce/ads-ai-connectors/ads-mcp-server/ads-mcp-server-overview",
+      "iconUrl": "https://www.facebook.com/images/icons/meta_icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.facebook.com/ads",
         "auth": {
           "kind": "oauth"
         }
