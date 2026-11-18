@@ -4387,7 +4387,7 @@
       },
       "homepage": "https://www.sisense.com",
       "documentation": "https://docs.sisense.com/",
-      "iconUrl": "https://www.sisense.com/apple-touch-icon.png",
+      "iconUrl": "https://www.sisense.com/favicon.ico",
       "installability": "installable",
       "reason_code": "compatible",
       "mcp": {
