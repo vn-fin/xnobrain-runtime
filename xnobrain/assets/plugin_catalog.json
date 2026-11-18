@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026-11-18.1",
+  "catalog_version": "2026-11-18.2",
   "coverage_reference": {
     "repository": "nightly-labs/openbot",
     "commit": "21369e1eec420772a7db9f6bbfeae2ef9b3ab83a",
@@ -4352,6 +4352,382 @@
         }
       },
       "recipe_revision": 1
+    },
+    {
+      "id": "sisense",
+      "name": "Sisense",
+      "publisher": "Sisense",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Query and analyze business intelligence data in a connected Sisense account.",
+        "vi": "Truy vấn và phân tích dữ liệu business intelligence trong tài khoản Sisense đã kết nối.",
+        "zh": "在已连接的 Sisense 帐户中查询和分析商业智能数据。",
+        "es": "Consulta y analiza datos de inteligencia de negocio en una cuenta de Sisense conectada.",
+        "fr": "Interrogez et analysez les données de business intelligence dans un compte Sisense connecté.",
+        "de": "Fragen Sie Business-Intelligence-Daten in einem verbundenen Sisense-Konto ab und analysieren Sie sie.",
+        "ja": "接続したSisenseアカウントでビジネスインテリジェンスデータを照会、分析します。"
+      },
+      "examples": {
+        "en": [
+          "Show the revenue trend by region for this quarter.",
+          "Which customers have the highest churn risk?",
+          "Summarize the latest sales dashboard."
+        ],
+        "vi": [
+          "Hiển thị xu hướng doanh thu theo khu vực trong quý này.",
+          "Khách hàng nào có rủi ro rời bỏ cao nhất?",
+          "Tóm tắt bảng điều khiển bán hàng mới nhất."
+        ],
+        "zh": [
+          "显示本季度各地区的收入趋势。",
+          "哪些客户的流失风险最高？",
+          "总结最新的销售仪表板。"
+        ]
+      },
+      "homepage": "https://www.sisense.com",
+      "documentation": "https://docs.sisense.com/",
+      "iconUrl": "https://www.sisense.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.sisense.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "preset",
+      "name": "Preset",
+      "publisher": "Preset",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Explore Preset and Superset dashboards and datasets in a connected Preset workspace.",
+        "vi": "Khám phá bảng điều khiển và dataset Preset, Superset trong workspace Preset đã kết nối.",
+        "zh": "在已连接的 Preset 工作区中浏览 Preset 和 Superset 仪表板与数据集。",
+        "es": "Explora paneles y conjuntos de datos de Preset y Superset en un espacio de trabajo de Preset conectado.",
+        "fr": "Explorez les tableaux de bord et jeux de données Preset et Superset dans un espace Preset connecté.",
+        "de": "Erkunden Sie Preset- und Superset-Dashboards und -Datensätze in einem verbundenen Preset-Arbeitsbereich.",
+        "ja": "接続したPresetワークスペースでPresetとSupersetのダッシュボードとデータセットを確認します。"
+      },
+      "examples": {
+        "en": [
+          "List the dashboards in my Preset workspace.",
+          "Summarize the metrics on this sales dashboard.",
+          "Find the dataset used by this chart."
+        ],
+        "vi": [
+          "Liệt kê các bảng điều khiển trong workspace Preset của tôi.",
+          "Tóm tắt các chỉ số trên bảng điều khiển bán hàng này.",
+          "Tìm dataset được dùng bởi biểu đồ này."
+        ],
+        "zh": [
+          "列出我 Preset 工作区中的仪表板。",
+          "总结此销售仪表板上的指标。",
+          "找到此图表使用的数据集。"
+        ]
+      },
+      "homepage": "https://preset.io",
+      "documentation": "https://docs.preset.io/",
+      "iconUrl": "https://preset.io/icons/icon-256x256.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.app.preset.io/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "workos",
+      "name": "WorkOS",
+      "publisher": "WorkOS",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Manage SSO, directory sync and auth configuration in a connected WorkOS account.",
+        "vi": "Quản lý SSO, đồng bộ thư mục và cấu hình xác thực trong tài khoản WorkOS đã kết nối.",
+        "zh": "在已连接的 WorkOS 帐户中管理 SSO、目录同步和身份验证配置。",
+        "es": "Gestiona SSO, la sincronización de directorios y la configuración de autenticación en una cuenta de WorkOS conectada.",
+        "fr": "Gérez le SSO, la synchronisation d’annuaire et la configuration d’authentification dans un compte WorkOS connecté.",
+        "de": "Verwalten Sie SSO, Verzeichnissynchronisierung und Authentifizierungskonfiguration in einem verbundenen WorkOS-Konto.",
+        "ja": "接続したWorkOSアカウントでSSO、ディレクトリ同期、認証設定を管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the SSO connections in my WorkOS account.",
+          "Show the directory sync status for this organization.",
+          "Find the auth configuration for this application."
+        ],
+        "vi": [
+          "Liệt kê các kết nối SSO trong tài khoản WorkOS của tôi.",
+          "Hiển thị trạng thái đồng bộ thư mục của tổ chức này.",
+          "Tìm cấu hình xác thực cho ứng dụng này."
+        ],
+        "zh": [
+          "列出我 WorkOS 帐户中的 SSO 连接。",
+          "显示此组织的目录同步状态。",
+          "找到此应用的身份验证配置。"
+        ]
+      },
+      "homepage": "https://workos.com",
+      "documentation": "https://workos.com/docs",
+      "iconUrl": "https://workos.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.workos.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "upwork",
+      "name": "Upwork",
+      "publisher": "Upwork",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Find and hire freelancers and manage jobs in a connected Upwork account.",
+        "vi": "Tìm và thuê freelancer, quản lý công việc trong tài khoản Upwork đã kết nối.",
+        "zh": "在已连接的 Upwork 帐户中查找和雇用自由职业者并管理职位。",
+        "es": "Encuentra y contrata freelancers y gestiona trabajos en una cuenta de Upwork conectada.",
+        "fr": "Trouvez et recrutez des freelances et gérez les missions dans un compte Upwork connecté.",
+        "de": "Finden und beauftragen Sie Freelancer und verwalten Sie Aufträge in einem verbundenen Upwork-Konto.",
+        "ja": "接続したUpworkアカウントでフリーランサーを探して採用し、仕事を管理します。"
+      },
+      "examples": {
+        "en": [
+          "Find freelancers with experience in React development.",
+          "List the open jobs in my account.",
+          "Show the proposals for this job posting."
+        ],
+        "vi": [
+          "Tìm freelancer có kinh nghiệm phát triển React.",
+          "Liệt kê các công việc đang mở trong tài khoản của tôi.",
+          "Hiển thị các đề xuất cho tin tuyển dụng này."
+        ],
+        "zh": [
+          "找到具有 React 开发经验的自由职业者。",
+          "列出我帐户中的开放职位。",
+          "显示此职位发布的提案。"
+        ]
+      },
+      "homepage": "https://www.upwork.com",
+      "documentation": "https://developers.upwork.com/",
+      "iconUrl": "https://www.upwork.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.upwork.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "vidiq",
+      "name": "vidIQ",
+      "publisher": "vidIQ",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Research YouTube channels and keywords with a connected vidIQ account.",
+        "vi": "Nghiên cứu kênh YouTube và từ khóa với tài khoản vidIQ đã kết nối.",
+        "zh": "使用已连接的 vidIQ 帐户研究 YouTube 频道和关键词。",
+        "es": "Investiga canales de YouTube y palabras clave con una cuenta de vidIQ conectada.",
+        "fr": "Étudiez les chaînes YouTube et les mots-clés avec un compte vidIQ connecté.",
+        "de": "Recherchieren Sie YouTube-Kanäle und Keywords mit einem verbundenen vidIQ-Konto.",
+        "ja": "接続したvidIQアカウントでYouTubeチャンネルとキーワードを調査します。"
+      },
+      "examples": {
+        "en": [
+          "Show the top keywords for this channel.",
+          "Compare the performance of these YouTube channels.",
+          "Find keyword ideas for this topic."
+        ],
+        "vi": [
+          "Hiển thị các từ khóa hàng đầu cho kênh này.",
+          "So sánh hiệu suất của các kênh YouTube này.",
+          "Tìm ý tưởng từ khóa cho chủ đề này."
+        ],
+        "zh": [
+          "显示此频道的主要关键词。",
+          "比较这些 YouTube 频道的表现。",
+          "查找此主题的关键词创意。"
+        ]
+      },
+      "homepage": "https://vidiq.com",
+      "documentation": "https://support.vidiq.com/",
+      "iconUrl": "https://vidiq.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.vidiq.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "onepagecrm",
+      "name": "OnePageCRM",
+      "publisher": "OnePageCRM",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Manage CRM contacts, deals and next actions in a connected OnePageCRM account.",
+        "vi": "Quản lý liên hệ, giao dịch và hành động tiếp theo trong tài khoản OnePageCRM đã kết nối.",
+        "zh": "在已连接的 OnePageCRM 帐户中管理 CRM 联系人、交易和后续行动。",
+        "es": "Gestiona contactos, oportunidades y próximas acciones de CRM en una cuenta de OnePageCRM conectada.",
+        "fr": "Gérez les contacts, opportunités et prochaines actions CRM dans un compte OnePageCRM connecté.",
+        "de": "Verwalten Sie CRM-Kontakte, Deals und nächste Aktionen in einem verbundenen OnePageCRM-Konto.",
+        "ja": "接続したOnePageCRMアカウントでCRM連絡先、商談、次のアクションを管理します。"
+      },
+      "examples": {
+        "en": [
+          "Find the contact record for this company.",
+          "List the deals closing this month.",
+          "Show my next actions for today."
+        ],
+        "vi": [
+          "Tìm hồ sơ liên hệ của công ty này.",
+          "Liệt kê các giao dịch sẽ chốt trong tháng này.",
+          "Hiển thị các hành động tiếp theo của tôi cho hôm nay."
+        ],
+        "zh": [
+          "找到这家公司的联系人记录。",
+          "列出本月将完成的交易。",
+          "显示我今天的后续行动。"
+        ]
+      },
+      "homepage": "https://www.onepagecrm.com",
+      "documentation": "https://developer.onepagecrm.com/",
+      "iconUrl": "https://www.onepagecrm.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://app.onepagecrm.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "serpstat",
+      "name": "Serpstat",
+      "publisher": "Serpstat",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Query SEO data and keyword research in a connected Serpstat account.",
+        "vi": "Truy vấn dữ liệu SEO và nghiên cứu từ khóa trong tài khoản Serpstat đã kết nối.",
+        "zh": "在已连接的 Serpstat 帐户中查询 SEO 数据和关键词研究。",
+        "es": "Consulta datos SEO e investigación de palabras clave en una cuenta de Serpstat conectada.",
+        "fr": "Interrogez les données SEO et la recherche de mots-clés dans un compte Serpstat connecté.",
+        "de": "Fragen Sie SEO-Daten und Keyword-Recherche in einem verbundenen Serpstat-Konto ab.",
+        "ja": "接続したSerpstatアカウントでSEOデータとキーワード調査を照会します。"
+      },
+      "examples": {
+        "en": [
+          "Show the top keywords for this domain.",
+          "Find competitors for this website.",
+          "Compare search traffic for these domains."
+        ],
+        "vi": [
+          "Hiển thị các từ khóa hàng đầu cho tên miền này.",
+          "Tìm đối thủ cạnh tranh của website này.",
+          "So sánh lưu lượng tìm kiếm của các tên miền này."
+        ],
+        "zh": [
+          "显示此域名的主要关键词。",
+          "找到此网站的竞争对手。",
+          "比较这些域名的搜索流量。"
+        ]
+      },
+      "homepage": "https://serpstat.com",
+      "documentation": "https://serpstat.com/api-serpstat/",
+      "iconUrl": "https://serpstat.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.serpstat.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "eraser",
+      "name": "Eraser",
+      "publisher": "Eraser",
+      "publisher_kind": "official",
+      "category": "design",
+      "summary": {
+        "en": "Generate diagrams and documents in a connected Eraser workspace.",
+        "vi": "Tạo sơ đồ và tài liệu trong workspace Eraser đã kết nối.",
+        "zh": "在已连接的 Eraser 工作区中生成图表和文档。",
+        "es": "Genera diagramas y documentos en un espacio de trabajo de Eraser conectado.",
+        "fr": "Générez des diagrammes et des documents dans un espace de travail Eraser connecté.",
+        "de": "Erstellen Sie Diagramme und Dokumente in einem verbundenen Eraser-Arbeitsbereich.",
+        "ja": "接続したEraserワークスペースで図とドキュメントを生成します。"
+      },
+      "examples": {
+        "en": [
+          "Create an architecture diagram for this service.",
+          "Summarize the diagram for the onboarding flow.",
+          "Generate a sequence diagram from these steps."
+        ],
+        "vi": [
+          "Tạo sơ đồ kiến trúc cho dịch vụ này.",
+          "Tóm tắt sơ đồ của luồng onboarding.",
+          "Tạo sơ đồ tuần tự từ các bước này."
+        ],
+        "zh": [
+          "为此服务创建架构图。",
+          "总结入职流程的图表。",
+          "根据这些步骤生成时序图。"
+        ]
+      },
+      "homepage": "https://www.eraser.io",
+      "documentation": "https://docs.eraser.io/",
+      "iconUrl": "https://www.eraser.io/assets/icons/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://app.eraser.io/api/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
     },
     {
       "id": "sapo",

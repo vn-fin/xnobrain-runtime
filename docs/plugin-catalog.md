@@ -29,7 +29,7 @@ descriptions, manifests, code, or assets are included.
 Each entry may also carry `examples`: up to three example prompts each for
 `en`, `vi` and `zh`, at most 160 characters each. The plugin page in the UI
 shows them. They describe only what the entry's summary says the service can
-do. The 31 coverage-checklist MCP entries and the 61 additional MCP entries
+do. The 31 coverage-checklist MCP entries and the 69 additional MCP entries
 each have three prompts per language.
 
 The OpenBot catalog at commit
@@ -54,8 +54,8 @@ query string, like the other links. The UI shows it on a white tile and falls
 back to the name's first letter when the image fails to load. Logos remain
 the trademarks of their owners.
 
-Catalog availability is advisory metadata. Eighty-six remote HTTP integrations
-are marked `installable`, including the 61 additional MCP entries; the unpinned
+Catalog availability is advisory metadata. Ninety-four remote HTTP integrations
+are marked `installable`, including the 69 additional MCP entries; the unpinned
 Brave Search stdio package remains `needs_review` until its version and package
 provenance can be pinned and reviewed. Integrations requiring a desktop
 application and the Cobrain OAuth integration are listed for coverage but are

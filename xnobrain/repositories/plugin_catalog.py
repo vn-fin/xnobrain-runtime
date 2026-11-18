@@ -121,6 +121,14 @@ OAUTH_INSTALLABLE_IDS = {
     "readwise",
     "calcom",
     "hex",
+    "sisense",
+    "preset",
+    "workos",
+    "upwork",
+    "vidiq",
+    "onepagecrm",
+    "serpstat",
+    "eraser",
 }
 INSTALLABLE_IDS = {
     "aave",
@@ -218,6 +226,14 @@ OAUTH_IDS = {
     "readwise",
     "calcom",
     "hex",
+    "sisense",
+    "preset",
+    "workos",
+    "upwork",
+    "vidiq",
+    "onepagecrm",
+    "serpstat",
+    "eraser",
 }
 _ENVIRONMENT_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
