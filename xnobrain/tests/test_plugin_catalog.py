@@ -14,7 +14,7 @@ class PluginCatalogTests(unittest.TestCase):
     def test_checked_in_catalog_has_full_coverage_and_safe_installable_subset(self) -> None:
         catalog = load_plugin_catalog()
         entries = catalog["entries"]
-        self.assertEqual(len(entries), 103)
+        self.assertEqual(len(entries), 104)
         by_id = {entry["id"]: entry for entry in entries}
         self.assertEqual(
             {
@@ -120,6 +120,7 @@ class PluginCatalogTests(unittest.TestCase):
                 "onepagecrm",
                 "serpstat",
                 "eraser",
+                "meta-ads",
             },
         )
         self.assertEqual(
@@ -224,6 +225,7 @@ class PluginCatalogTests(unittest.TestCase):
                     "onepagecrm",
                     "serpstat",
                     "eraser",
+                    "meta-ads",
                 }
                 else 1,
             )
@@ -269,7 +271,7 @@ class PluginCatalogTests(unittest.TestCase):
     def test_load_returns_a_copy(self) -> None:
         first = load_plugin_catalog()
         first["entries"].clear()
-        self.assertEqual(len(load_plugin_catalog()["entries"]), 103)
+        self.assertEqual(len(load_plugin_catalog()["entries"]), 104)
 
     def test_rejects_missing_coverage_and_unsupported_install_paths(self) -> None:
         catalog = load_plugin_catalog()
@@ -408,6 +410,7 @@ class PluginCatalogTests(unittest.TestCase):
             "onepagecrm",
             "serpstat",
             "eraser",
+            "meta-ads",
         }
         by_id = {entry["id"]: entry for entry in catalog["entries"]}
         for entry_id in ids:
