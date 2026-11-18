@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026-11-17.2",
+  "catalog_version": "2026-11-18.1",
   "coverage_reference": {
     "repository": "nightly-labs/openbot",
     "commit": "21369e1eec420772a7db9f6bbfeae2ef9b3ab83a",
@@ -3219,6 +3219,1134 @@
         "transport": "http",
         "endpoint_mode": "static",
         "url": "https://agenttools.wolfram.com/mcp",
+        "auth": {
+          "kind": "none"
+        }
+      },
+      "recipe_revision": 1
+    },
+    {
+      "id": "tldv",
+      "name": "tl;dv",
+      "publisher": "tl;dv",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting recordings and transcripts from a connected tl;dv account.",
+        "vi": "Đọc bản ghi và bản chép lời cuộc họp từ tài khoản tl;dv đã kết nối.",
+        "zh": "从已连接的 tl;dv 帐户读取会议录制和转录。",
+        "es": "Lee grabaciones y transcripciones de reuniones de una cuenta de tl;dv conectada.",
+        "fr": "Lisez les enregistrements et transcriptions de réunions d’un compte tl;dv connecté.",
+        "de": "Lesen Sie Meeting-Aufzeichnungen und Transkripte aus einem verbundenen tl;dv-Konto.",
+        "ja": "接続したtl;dvアカウントから会議の録画と文字起こしを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the recording of yesterday's sales call.",
+          "Find the transcript for the product demo.",
+          "List the meetings recorded this week."
+        ],
+        "vi": [
+          "Tóm tắt bản ghi cuộc gọi bán hàng hôm qua.",
+          "Tìm bản chép lời của buổi demo sản phẩm.",
+          "Liệt kê các cuộc họp đã ghi trong tuần này."
+        ],
+        "zh": [
+          "总结昨天销售通话的录制内容。",
+          "找到产品演示的转录内容。",
+          "列出本周录制的会议。"
+        ]
+      },
+      "homepage": "https://tldv.io",
+      "documentation": "https://intercom.help/tldv/en/articles/15322415-mcp",
+      "iconUrl": "https://assets.tldv.io/wv2/d/e5c56b22f570ae48f007c6ccd39f3d0d76acf0b8d056378263da93b769957d46/site-icon/apple-touch-180.006dea99.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.tldv.io/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "readai",
+      "name": "Read AI",
+      "publisher": "Read AI",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting notes and transcripts from a connected Read AI account.",
+        "vi": "Đọc ghi chú và bản chép lời cuộc họp từ tài khoản Read AI đã kết nối.",
+        "zh": "从已连接的 Read AI 帐户读取会议笔记和转录。",
+        "es": "Lee notas y transcripciones de reuniones de una cuenta de Read AI conectada.",
+        "fr": "Lisez les notes et transcriptions de réunions d’un compte Read AI connecté.",
+        "de": "Lesen Sie Meeting-Notizen und Transkripte aus einem verbundenen Read AI-Konto.",
+        "ja": "接続したRead AIアカウントから会議のメモと文字起こしを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the notes from yesterday's meeting.",
+          "Find the transcript for the customer call.",
+          "List the meetings summarized this week."
+        ],
+        "vi": [
+          "Tóm tắt ghi chú từ cuộc họp hôm qua.",
+          "Tìm bản chép lời của cuộc gọi khách hàng.",
+          "Liệt kê các cuộc họp đã tóm tắt trong tuần này."
+        ],
+        "zh": [
+          "总结昨天会议的笔记。",
+          "找到客户通话的转录内容。",
+          "列出本周已总结的会议。"
+        ]
+      },
+      "homepage": "https://read.ai",
+      "documentation": "https://www.read.ai/integrations",
+      "iconUrl": "https://cdn.prod.website-files.com/614e5e239ea0f25fe5b6a797/615f71de842b191ea061fda6_ReadLogomark_256x256.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.read.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "granola",
+      "name": "Granola",
+      "publisher": "Granola",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read meeting notes and summaries from a connected Granola account.",
+        "vi": "Đọc ghi chú và tóm tắt cuộc họp từ tài khoản Granola đã kết nối.",
+        "zh": "从已连接的 Granola 帐户读取会议笔记和摘要。",
+        "es": "Lee notas y resúmenes de reuniones de una cuenta de Granola conectada.",
+        "fr": "Lisez les notes et résumés de réunions d’un compte Granola connecté.",
+        "de": "Lesen Sie Meeting-Notizen und Zusammenfassungen aus einem verbundenen Granola-Konto.",
+        "ja": "接続したGranolaアカウントから会議のメモと要約を読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "Summarize the notes from today's stand-up.",
+          "Find the notes for the customer call.",
+          "List the meetings captured this week."
+        ],
+        "vi": [
+          "Tóm tắt ghi chú từ cuộc họp stand-up hôm nay.",
+          "Tìm ghi chú của cuộc gọi khách hàng.",
+          "Liệt kê các cuộc họp đã ghi lại trong tuần này."
+        ],
+        "zh": [
+          "总结今天站会的笔记。",
+          "找到客户通话的笔记。",
+          "列出本周记录的会议。"
+        ]
+      },
+      "homepage": "https://granola.ai",
+      "documentation": "https://docs.granola.ai/",
+      "iconUrl": "https://granola.ai/favicon/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.granola.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "apollo",
+      "name": "Apollo.io",
+      "publisher": "Apollo.io",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Find B2B prospects and manage sales engagement in a connected Apollo.io account.",
+        "vi": "Tìm khách hàng tiềm năng B2B và quản lý tương tác bán hàng trong tài khoản Apollo.io đã kết nối.",
+        "zh": "在已连接的 Apollo.io 帐户中查找 B2B 潜在客户并管理销售互动。",
+        "es": "Encuentra prospectos B2B y gestiona la interacción de ventas en una cuenta de Apollo.io conectada.",
+        "fr": "Trouvez des prospects B2B et gérez l’engagement commercial dans un compte Apollo.io connecté.",
+        "de": "Finden Sie B2B-Interessenten und verwalten Sie Vertriebsaktivitäten in einem verbundenen Apollo.io-Konto.",
+        "ja": "接続したApollo.ioアカウントでB2B見込み客を検索し、営業活動を管理します。"
+      },
+      "examples": {
+        "en": [
+          "Find contacts at this company.",
+          "List the sequences with active prospects.",
+          "Show the recent activity for this account."
+        ],
+        "vi": [
+          "Tìm các liên hệ tại công ty này.",
+          "Liệt kê các chuỗi có khách hàng tiềm năng đang hoạt động.",
+          "Hiển thị hoạt động gần đây của tài khoản này."
+        ],
+        "zh": [
+          "找到这家公司的联系人。",
+          "列出有活跃潜在客户的销售序列。",
+          "显示此帐户的近期活动。"
+        ]
+      },
+      "homepage": "https://www.apollo.io",
+      "documentation": "https://docs.apollo.io",
+      "iconUrl": "https://www.apollo.io/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.apollo.io/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "mailchimp",
+      "name": "Mailchimp",
+      "publisher": "Mailchimp",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Manage email marketing audiences and campaigns in a connected Mailchimp account.",
+        "vi": "Quản lý đối tượng và chiến dịch email marketing trong tài khoản Mailchimp đã kết nối.",
+        "zh": "在已连接的 Mailchimp 帐户中管理电子邮件营销受众和活动。",
+        "es": "Gestiona audiencias y campañas de marketing por correo en una cuenta de Mailchimp conectada.",
+        "fr": "Gérez les audiences et campagnes d’e-mail marketing dans un compte Mailchimp connecté.",
+        "de": "Verwalten Sie E-Mail-Marketing-Zielgruppen und -Kampagnen in einem verbundenen Mailchimp-Konto.",
+        "ja": "接続したMailchimpアカウントでメールマーケティングのオーディエンスとキャンペーンを管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the audiences in my account.",
+          "Show the performance of the latest campaign.",
+          "Add this contact to the newsletter audience."
+        ],
+        "vi": [
+          "Liệt kê các đối tượng trong tài khoản của tôi.",
+          "Hiển thị hiệu suất của chiến dịch mới nhất.",
+          "Thêm liên hệ này vào đối tượng bản tin."
+        ],
+        "zh": [
+          "列出我帐户中的受众。",
+          "显示最新活动的表现。",
+          "将此联系人添加到新闻通讯受众。"
+        ]
+      },
+      "homepage": "https://mailchimp.com",
+      "documentation": "https://mailchimp.com/developer/",
+      "iconUrl": "https://mailchimp.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.mailchimp.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "brevo",
+      "name": "Brevo",
+      "publisher": "Brevo",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Manage email and SMS marketing and CRM contacts in a connected Brevo account.",
+        "vi": "Quản lý email, SMS marketing và liên hệ CRM trong tài khoản Brevo đã kết nối.",
+        "zh": "在已连接的 Brevo 帐户中管理电子邮件、短信营销和 CRM 联系人。",
+        "es": "Gestiona el marketing por correo y SMS y los contactos de CRM en una cuenta de Brevo conectada.",
+        "fr": "Gérez le marketing par e-mail et SMS et les contacts CRM dans un compte Brevo connecté.",
+        "de": "Verwalten Sie E-Mail- und SMS-Marketing sowie CRM-Kontakte in einem verbundenen Brevo-Konto.",
+        "ja": "接続したBrevoアカウントでメール・SMSマーケティングとCRM連絡先を管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the contacts in this list.",
+          "Show the results of the latest email campaign.",
+          "Create a contact from this lead."
+        ],
+        "vi": [
+          "Liệt kê các liên hệ trong danh sách này.",
+          "Hiển thị kết quả của chiến dịch email mới nhất.",
+          "Tạo liên hệ từ khách hàng tiềm năng này."
+        ],
+        "zh": [
+          "列出此列表中的联系人。",
+          "显示最新电子邮件活动的结果。",
+          "从此潜在客户创建联系人。"
+        ]
+      },
+      "homepage": "https://www.brevo.com",
+      "documentation": "https://developers.brevo.com/",
+      "iconUrl": "https://www.brevo.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.brevo.com/v1/brevo/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "rocketreach",
+      "name": "RocketReach",
+      "publisher": "RocketReach",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Find verified work emails and phone numbers with RocketReach.",
+        "vi": "Tìm email công việc và số điện thoại đã xác minh với RocketReach.",
+        "zh": "使用 RocketReach 查找经过验证的工作邮箱和电话号码。",
+        "es": "Encuentra correos de trabajo y teléfonos verificados con RocketReach.",
+        "fr": "Trouvez des e-mails professionnels et des numéros de téléphone vérifiés avec RocketReach.",
+        "de": "Finden Sie verifizierte geschäftliche E-Mail-Adressen und Telefonnummern mit RocketReach.",
+        "ja": "RocketReachで検証済みの仕事用メールと電話番号を検索します。"
+      },
+      "examples": {
+        "en": [
+          "Find the work email for this person.",
+          "Show the phone number for this contact.",
+          "List the contacts at this company."
+        ],
+        "vi": [
+          "Tìm email công việc của người này.",
+          "Hiển thị số điện thoại của liên hệ này.",
+          "Liệt kê các liên hệ tại công ty này."
+        ],
+        "zh": [
+          "找到此人的工作邮箱。",
+          "显示此联系人的电话号码。",
+          "列出这家公司的联系人。"
+        ]
+      },
+      "homepage": "https://rocketreach.co",
+      "documentation": "https://docs.rocketreach.co/",
+      "iconUrl": "https://rocketreach.co/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.rocketreach.co/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "ahrefs",
+      "name": "Ahrefs",
+      "publisher": "Ahrefs",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Query SEO and marketing analytics data in a connected Ahrefs account.",
+        "vi": "Truy vấn dữ liệu phân tích SEO và marketing trong tài khoản Ahrefs đã kết nối.",
+        "zh": "在已连接的 Ahrefs 帐户中查询 SEO 和营销分析数据。",
+        "es": "Consulta datos de analítica SEO y de marketing en una cuenta de Ahrefs conectada.",
+        "fr": "Interrogez les données d’analyse SEO et marketing dans un compte Ahrefs connecté.",
+        "de": "Fragen Sie SEO- und Marketinganalysedaten in einem verbundenen Ahrefs-Konto ab.",
+        "ja": "接続したAhrefsアカウントでSEOとマーケティング分析データを照会します。"
+      },
+      "examples": {
+        "en": [
+          "Show the top organic keywords for this site.",
+          "Find the backlinks from this domain.",
+          "Compare traffic for these competitors."
+        ],
+        "vi": [
+          "Hiển thị các từ khóa organic hàng đầu cho site này.",
+          "Tìm các backlink từ tên miền này.",
+          "So sánh lưu lượng truy cập của các đối thủ này."
+        ],
+        "zh": [
+          "显示此网站的热门自然搜索关键词。",
+          "找到来自此域名的反向链接。",
+          "比较这些竞争对手的流量。"
+        ]
+      },
+      "homepage": "https://ahrefs.com",
+      "documentation": "https://docs.ahrefs.com/",
+      "iconUrl": "https://ahrefs.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.ahrefs.com/mcp/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "beehiiv",
+      "name": "beehiiv",
+      "publisher": "beehiiv",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Manage newsletter publishing and subscribers in a connected beehiiv account.",
+        "vi": "Quản lý xuất bản bản tin và người đăng ký trong tài khoản beehiiv đã kết nối.",
+        "zh": "在已连接的 beehiiv 帐户中管理新闻通讯发布和订阅者。",
+        "es": "Gestiona la publicación de boletines y los suscriptores en una cuenta de beehiiv conectada.",
+        "fr": "Gérez la publication de newsletters et les abonnés dans un compte beehiiv connecté.",
+        "de": "Verwalten Sie Newsletter-Veröffentlichung und Abonnenten in einem verbundenen beehiiv-Konto.",
+        "ja": "接続したbeehiivアカウントでニュースレターの配信と購読者を管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the subscribers for this newsletter.",
+          "Show the performance of the latest post.",
+          "Schedule a newsletter issue for tomorrow."
+        ],
+        "vi": [
+          "Liệt kê người đăng ký của bản tin này.",
+          "Hiển thị hiệu suất của bài viết mới nhất.",
+          "Lên lịch một số bản tin cho ngày mai."
+        ],
+        "zh": [
+          "列出此新闻通讯的订阅者。",
+          "显示最新文章的表现。",
+          "安排明天的新闻通讯期号。"
+        ]
+      },
+      "homepage": "https://www.beehiiv.com",
+      "documentation": "https://developers.beehiiv.com/",
+      "iconUrl": "https://beehiiv-marketing-images.s3.amazonaws.com/Redesign2023/favicon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.beehiiv.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "feedhive",
+      "name": "FeedHive",
+      "publisher": "FeedHive",
+      "publisher_kind": "official",
+      "category": "communications",
+      "summary": {
+        "en": "Schedule and manage social media content in a connected FeedHive workspace.",
+        "vi": "Lên lịch và quản lý nội dung mạng xã hội trong workspace FeedHive đã kết nối.",
+        "zh": "在已连接的 FeedHive 工作区中安排和管理社交媒体内容。",
+        "es": "Programa y gestiona contenido de redes sociales en un espacio de trabajo de FeedHive conectado.",
+        "fr": "Planifiez et gérez le contenu des réseaux sociaux dans un espace FeedHive connecté.",
+        "de": "Planen und verwalten Sie Social-Media-Inhalte in einem verbundenen FeedHive-Arbeitsbereich.",
+        "ja": "接続したFeedHiveワークスペースでソーシャルメディアコンテンツを予約、管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the scheduled posts for this week.",
+          "Create a post for the product launch.",
+          "Show the performance of recent posts."
+        ],
+        "vi": [
+          "Liệt kê các bài đăng đã lên lịch cho tuần này.",
+          "Tạo bài đăng cho đợt ra mắt sản phẩm.",
+          "Hiển thị hiệu suất của các bài đăng gần đây."
+        ],
+        "zh": [
+          "列出本周已安排的帖子。",
+          "为产品发布创建帖子。",
+          "显示近期帖子的表现。"
+        ]
+      },
+      "homepage": "https://www.feedhive.com",
+      "documentation": "https://docs.feedhive.com/",
+      "iconUrl": "https://www.feedhive.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.feedhive.com",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "dashthis",
+      "name": "DashThis",
+      "publisher": "DashThis",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Read marketing report dashboards in a connected DashThis account.",
+        "vi": "Đọc bảng điều khiển báo cáo marketing trong tài khoản DashThis đã kết nối.",
+        "zh": "在已连接的 DashThis 帐户中读取营销报告仪表板。",
+        "es": "Lee paneles de informes de marketing en una cuenta de DashThis conectada.",
+        "fr": "Lisez les tableaux de bord de rapports marketing dans un compte DashThis connecté.",
+        "de": "Lesen Sie Marketing-Report-Dashboards in einem verbundenen DashThis-Konto.",
+        "ja": "接続したDashThisアカウントでマーケティングレポートのダッシュボードを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List the dashboards in my account.",
+          "Summarize the metrics on the campaign dashboard.",
+          "Show the traffic sources for this report."
+        ],
+        "vi": [
+          "Liệt kê các bảng điều khiển trong tài khoản của tôi.",
+          "Tóm tắt các chỉ số trên bảng điều khiển chiến dịch.",
+          "Hiển thị nguồn lưu lượng cho báo cáo này."
+        ],
+        "zh": [
+          "列出我帐户中的仪表板。",
+          "总结活动仪表板上的指标。",
+          "显示此报告中的流量来源。"
+        ]
+      },
+      "homepage": "https://dashthis.com",
+      "documentation": "https://help.dashthis.com/",
+      "iconUrl": "https://dashthis.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.dashthis.com",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "geckoboard",
+      "name": "Geckoboard",
+      "publisher": "Geckoboard",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Read business metric dashboards in a connected Geckoboard account.",
+        "vi": "Đọc bảng điều khiển chỉ số kinh doanh trong tài khoản Geckoboard đã kết nối.",
+        "zh": "在已连接的 Geckoboard 帐户中读取业务指标仪表板。",
+        "es": "Lee paneles de métricas de negocio en una cuenta de Geckoboard conectada.",
+        "fr": "Lisez les tableaux de bord de métriques métier dans un compte Geckoboard connecté.",
+        "de": "Lesen Sie Business-Metrik-Dashboards in einem verbundenen Geckoboard-Konto.",
+        "ja": "接続したGeckoboardアカウントでビジネス指標のダッシュボードを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List the dashboards in my account.",
+          "Show the current value of this metric.",
+          "Summarize the sales dashboard."
+        ],
+        "vi": [
+          "Liệt kê các bảng điều khiển trong tài khoản của tôi.",
+          "Hiển thị giá trị hiện tại của chỉ số này.",
+          "Tóm tắt bảng điều khiển bán hàng."
+        ],
+        "zh": [
+          "列出我帐户中的仪表板。",
+          "显示此指标的当前值。",
+          "总结销售仪表板。"
+        ]
+      },
+      "homepage": "https://www.geckoboard.com",
+      "documentation": "https://developer.geckoboard.com/",
+      "iconUrl": "https://www.geckoboard.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://gateway.geckoboard.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "thoughtspot",
+      "name": "ThoughtSpot",
+      "publisher": "ThoughtSpot",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Ask questions about business data in a connected ThoughtSpot account.",
+        "vi": "Đặt câu hỏi về dữ liệu kinh doanh trong tài khoản ThoughtSpot đã kết nối.",
+        "zh": "在已连接的 ThoughtSpot 帐户中询问业务数据问题。",
+        "es": "Haz preguntas sobre datos de negocio en una cuenta de ThoughtSpot conectada.",
+        "fr": "Posez des questions sur les données métier dans un compte ThoughtSpot connecté.",
+        "de": "Stellen Sie Fragen zu Geschäftsdaten in einem verbundenen ThoughtSpot-Konto.",
+        "ja": "接続したThoughtSpotアカウントでビジネスデータについて質問します。"
+      },
+      "examples": {
+        "en": [
+          "What were last month's sales by region?",
+          "Show the trend for this metric over the year.",
+          "Which products had the highest growth?"
+        ],
+        "vi": [
+          "Doanh số tháng trước theo khu vực là bao nhiêu?",
+          "Hiển thị xu hướng của chỉ số này trong năm.",
+          "Sản phẩm nào có mức tăng trưởng cao nhất?"
+        ],
+        "zh": [
+          "上个月各地区的销售额是多少？",
+          "显示此指标全年趋势。",
+          "哪些产品的增长最高？"
+        ]
+      },
+      "homepage": "https://www.thoughtspot.com",
+      "documentation": "https://developers.thoughtspot.com/",
+      "iconUrl": "https://www.thoughtspot.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://agent.thoughtspot.app/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "datadog",
+      "name": "Datadog",
+      "publisher": "Datadog",
+      "publisher_kind": "official",
+      "category": "observability",
+      "summary": {
+        "en": "Query monitors, logs, metrics and incidents in a connected Datadog US1 account.",
+        "vi": "Truy vấn monitor, log, metric và sự cố trong tài khoản Datadog US1 đã kết nối.",
+        "zh": "在已连接的 Datadog US1 帐户中查询监控、日志、指标和事件。",
+        "es": "Consulta monitores, registros, métricas e incidentes en una cuenta de Datadog US1 conectada.",
+        "fr": "Interrogez les moniteurs, journaux, métriques et incidents dans un compte Datadog US1 connecté.",
+        "de": "Fragen Sie Monitore, Logs, Metriken und Vorfälle in einem verbundenen Datadog-US1-Konto ab.",
+        "ja": "接続したDatadog US1アカウントでモニター、ログ、メトリクス、インシデントを照会します。"
+      },
+      "examples": {
+        "en": [
+          "Which monitors are alerting right now?",
+          "Find errors in the API logs from the last hour.",
+          "Show the open incidents for this service."
+        ],
+        "vi": [
+          "Những monitor nào đang cảnh báo ngay bây giờ?",
+          "Tìm lỗi trong log API trong một giờ qua.",
+          "Hiển thị các sự cố đang mở cho dịch vụ này."
+        ],
+        "zh": [
+          "当前哪些监控器正在告警？",
+          "查找 API 日志过去一小时的错误。",
+          "显示此服务的未解决事件。"
+        ]
+      },
+      "homepage": "https://www.datadoghq.com",
+      "documentation": "https://docs.datadoghq.com/",
+      "iconUrl": "https://www.datadoghq.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "mixpanel",
+      "name": "Mixpanel",
+      "publisher": "Mixpanel",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Query product analytics events and reports in a connected Mixpanel US account.",
+        "vi": "Truy vấn sự kiện và báo cáo phân tích sản phẩm trong tài khoản Mixpanel US đã kết nối.",
+        "zh": "在已连接的 Mixpanel US 帐户中查询产品分析事件和报告。",
+        "es": "Consulta eventos e informes de analítica de producto en una cuenta de Mixpanel US conectada.",
+        "fr": "Interrogez les événements et rapports d’analytique produit dans un compte Mixpanel US connecté.",
+        "de": "Fragen Sie Produktanalyse-Ereignisse und -Berichte in einem verbundenen Mixpanel-US-Konto ab.",
+        "ja": "接続したMixpanel USアカウントで製品分析イベントとレポートを照会します。"
+      },
+      "examples": {
+        "en": [
+          "How many users completed onboarding this week?",
+          "Show the retention report for new users.",
+          "Which events increased after the last release?"
+        ],
+        "vi": [
+          "Tuần này có bao nhiêu người dùng hoàn thành onboarding?",
+          "Hiển thị báo cáo giữ chân cho người dùng mới.",
+          "Sự kiện nào tăng sau bản phát hành gần nhất?"
+        ],
+        "zh": [
+          "本周有多少用户完成了入职流程？",
+          "显示新用户的留存报告。",
+          "上次发布后哪些事件有所增加？"
+        ]
+      },
+      "homepage": "https://mixpanel.com",
+      "documentation": "https://developer.mixpanel.com/",
+      "iconUrl": "https://mixpanel.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.mixpanel.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "algolia",
+      "name": "Algolia",
+      "publisher": "Algolia",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Search and inspect indices and analytics in a connected Algolia application.",
+        "vi": "Tìm kiếm và kiểm tra index, phân tích trong ứng dụng Algolia đã kết nối.",
+        "zh": "在已连接的 Algolia 应用中搜索和查看索引与分析数据。",
+        "es": "Busca e inspecciona índices y analíticas en una aplicación de Algolia conectada.",
+        "fr": "Recherchez et inspectez les index et analyses dans une application Algolia connectée.",
+        "de": "Suchen und prüfen Sie Indizes und Analysen in einer verbundenen Algolia-Anwendung.",
+        "ja": "接続したAlgoliaアプリケーションでインデックスと分析データを検索、確認します。"
+      },
+      "examples": {
+        "en": [
+          "Search this index for the term 'pricing'.",
+          "List the indices in my application.",
+          "Show the top searches from this week."
+        ],
+        "vi": [
+          "Tìm từ 'pricing' trong index này.",
+          "Liệt kê các index trong ứng dụng của tôi.",
+          "Hiển thị các tìm kiếm hàng đầu trong tuần này."
+        ],
+        "zh": [
+          "在此索引中搜索 'pricing'。",
+          "列出我应用中的索引。",
+          "显示本周的热门搜索。"
+        ]
+      },
+      "homepage": "https://www.algolia.com",
+      "documentation": "https://www.algolia.com/doc/",
+      "iconUrl": "https://www.algolia.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.algolia.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "llamaparse",
+      "name": "LlamaParse",
+      "publisher": "LlamaIndex",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Parse documents and PDFs into structured text with LlamaParse.",
+        "vi": "Phân tích tài liệu và PDF thành văn bản có cấu trúc với LlamaParse.",
+        "zh": "使用 LlamaParse 将文档和 PDF 解析为结构化文本。",
+        "es": "Analiza documentos y PDF en texto estructurado con LlamaParse.",
+        "fr": "Analysez des documents et des PDF en texte structuré avec LlamaParse.",
+        "de": "Analysieren Sie Dokumente und PDFs mit LlamaParse in strukturierten Text.",
+        "ja": "LlamaParseでドキュメントやPDFを構造化テキストに解析します。"
+      },
+      "examples": {
+        "en": [
+          "Parse this PDF into structured text.",
+          "Extract the tables from this document.",
+          "Show the parsed content of this file."
+        ],
+        "vi": [
+          "Phân tích PDF này thành văn bản có cấu trúc.",
+          "Trích xuất các bảng từ tài liệu này.",
+          "Hiển thị nội dung đã phân tích của tệp này."
+        ],
+        "zh": [
+          "将此 PDF 解析为结构化文本。",
+          "从此文档中提取表格。",
+          "显示此文件的解析内容。"
+        ]
+      },
+      "homepage": "https://www.llamaindex.ai",
+      "documentation": "https://docs.cloud.llamaindex.ai/",
+      "iconUrl": "https://www.llamaindex.ai/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.llamaindex.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "extend",
+      "name": "Extend",
+      "publisher": "Extend",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Extract structured data from documents with Extend.",
+        "vi": "Trích xuất dữ liệu có cấu trúc từ tài liệu với Extend.",
+        "zh": "使用 Extend 从文档中提取结构化数据。",
+        "es": "Extrae datos estructurados de documentos con Extend.",
+        "fr": "Extrayez des données structurées de documents avec Extend.",
+        "de": "Extrahieren Sie strukturierte Daten aus Dokumenten mit Extend.",
+        "ja": "Extendでドキュメントから構造化データを抽出します。"
+      },
+      "examples": {
+        "en": [
+          "Extract the invoice fields from this PDF.",
+          "Show the structured data from this contract.",
+          "Parse these documents into JSON."
+        ],
+        "vi": [
+          "Trích xuất các trường hóa đơn từ PDF này.",
+          "Hiển thị dữ liệu có cấu trúc từ hợp đồng này.",
+          "Phân tích các tài liệu này thành JSON."
+        ],
+        "zh": [
+          "从此 PDF 中提取发票字段。",
+          "显示此合同中的结构化数据。",
+          "将这些文档解析为 JSON。"
+        ]
+      },
+      "homepage": "https://www.extend.ai",
+      "documentation": "https://docs.extend.ai/",
+      "iconUrl": "https://www.extend.ai/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.extend.ai/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "tavily",
+      "name": "Tavily",
+      "publisher": "Tavily",
+      "publisher_kind": "official",
+      "category": "research",
+      "summary": {
+        "en": "Search the web and extract page content for agents with Tavily.",
+        "vi": "Tìm kiếm web và trích xuất nội dung trang cho agent với Tavily.",
+        "zh": "使用 Tavily 为代理搜索网页并提取页面内容。",
+        "es": "Busca en la web y extrae contenido de páginas para agentes con Tavily.",
+        "fr": "Recherchez sur le web et extrayez le contenu des pages pour les agents avec Tavily.",
+        "de": "Durchsuchen Sie das Web und extrahieren Sie Seiteninhalte für Agents mit Tavily.",
+        "ja": "Tavilyでエージェント向けにウェブを検索し、ページ内容を抽出します。"
+      },
+      "examples": {
+        "en": [
+          "Search the web for recent news about this company.",
+          "Extract the main content from this page.",
+          "Find sources for this research question."
+        ],
+        "vi": [
+          "Tìm trên web tin tức gần đây về công ty này.",
+          "Trích xuất nội dung chính từ trang này.",
+          "Tìm nguồn cho câu hỏi nghiên cứu này."
+        ],
+        "zh": [
+          "在网上搜索这家公司的近期新闻。",
+          "从此页面提取主要内容。",
+          "为这个研究问题查找来源。"
+        ]
+      },
+      "homepage": "https://www.tavily.com",
+      "documentation": "https://docs.tavily.com/",
+      "iconUrl": "https://www.tavily.com/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.tavily.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "plane",
+      "name": "Plane",
+      "publisher": "Plane",
+      "publisher_kind": "official",
+      "category": "project-management",
+      "summary": {
+        "en": "Find and manage work items, projects and cycles in a connected Plane workspace.",
+        "vi": "Tìm và quản lý work item, dự án và chu kỳ trong workspace Plane đã kết nối.",
+        "zh": "在已连接的 Plane 工作区中查找和管理工作项、项目和周期。",
+        "es": "Busca y gestiona elementos de trabajo, proyectos y ciclos en un espacio de trabajo de Plane conectado.",
+        "fr": "Recherchez et gérez les éléments de travail, projets et cycles dans un espace Plane connecté.",
+        "de": "Suchen und verwalten Sie Arbeitselemente, Projekte und Zyklen in einem verbundenen Plane-Arbeitsbereich.",
+        "ja": "接続したPlaneワークスペースで作業項目、プロジェクト、サイクルを検索、管理します。"
+      },
+      "examples": {
+        "en": [
+          "List the work items assigned to me this week.",
+          "Show the current cycle for this project.",
+          "Find the project for the API service."
+        ],
+        "vi": [
+          "Liệt kê các work item được giao cho tôi trong tuần này.",
+          "Hiển thị chu kỳ hiện tại của dự án này.",
+          "Tìm dự án cho dịch vụ API."
+        ],
+        "zh": [
+          "列出本周分配给我的工作项。",
+          "显示此项目的当前周期。",
+          "找到 API 服务的项目。"
+        ]
+      },
+      "homepage": "https://plane.so",
+      "documentation": "https://developers.plane.so/",
+      "iconUrl": "https://plane.so/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.plane.so/http/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "readwise",
+      "name": "Readwise",
+      "publisher": "Readwise",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Read saved highlights, articles and your reading list from Readwise.",
+        "vi": "Đọc highlight, bài viết và danh sách đọc đã lưu từ Readwise.",
+        "zh": "从 Readwise 读取已保存的高亮、文章和阅读列表。",
+        "es": "Lee highlights, artículos y tu lista de lectura guardados desde Readwise.",
+        "fr": "Lisez les surlignages, articles et votre liste de lecture enregistrés depuis Readwise.",
+        "de": "Lesen Sie gespeicherte Highlights, Artikel und Ihre Leseliste aus Readwise.",
+        "ja": "Readwiseから保存したハイライト、記事、読書リストを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List my recent highlights.",
+          "Find the highlights from this book.",
+          "Show the articles in my reading list."
+        ],
+        "vi": [
+          "Liệt kê các highlight gần đây của tôi.",
+          "Tìm các highlight từ cuốn sách này.",
+          "Hiển thị các bài viết trong danh sách đọc của tôi."
+        ],
+        "zh": [
+          "列出我最近的高亮。",
+          "找到这本书中的高亮。",
+          "显示我阅读列表中的文章。"
+        ]
+      },
+      "homepage": "https://readwise.io",
+      "documentation": "https://readwise.io/api_deets",
+      "iconUrl": "https://readwise.io/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp2.readwise.io/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "calcom",
+      "name": "Cal.com",
+      "publisher": "Cal.com",
+      "publisher_kind": "official",
+      "category": "productivity",
+      "summary": {
+        "en": "Manage scheduling, bookings and availability in a connected Cal.com account.",
+        "vi": "Quản lý lịch, đặt chỗ và thời gian rảnh trong tài khoản Cal.com đã kết nối.",
+        "zh": "在已连接的 Cal.com 帐户中管理日程、预约和可用时间。",
+        "es": "Gestiona la programación, las reservas y la disponibilidad en una cuenta de Cal.com conectada.",
+        "fr": "Gérez la planification, les réservations et les disponibilités dans un compte Cal.com connecté.",
+        "de": "Verwalten Sie Terminplanung, Buchungen und Verfügbarkeit in einem verbundenen Cal.com-Konto.",
+        "ja": "接続したCal.comアカウントでスケジュール、予約、空き時間を管理します。"
+      },
+      "examples": {
+        "en": [
+          "What times am I available on Friday?",
+          "List the bookings for next week.",
+          "Share my booking link for a 30-minute call."
+        ],
+        "vi": [
+          "Thứ Sáu tôi rảnh những khung giờ nào?",
+          "Liệt kê các lượt đặt chỗ cho tuần sau.",
+          "Chia sẻ liên kết đặt lịch của tôi cho cuộc gọi 30 phút."
+        ],
+        "zh": [
+          "周五我有哪些空闲时间？",
+          "列出下周的预约。",
+          "分享我用于 30 分钟通话的预约链接。"
+        ]
+      },
+      "homepage": "https://cal.com",
+      "documentation": "https://cal.com/docs",
+      "iconUrl": "https://cal.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://mcp.cal.com/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "hex",
+      "name": "Hex",
+      "publisher": "Hex",
+      "publisher_kind": "official",
+      "category": "analytics",
+      "summary": {
+        "en": "Read data notebooks and analytics projects in a connected Hex account.",
+        "vi": "Đọc notebook dữ liệu và dự án phân tích trong tài khoản Hex đã kết nối.",
+        "zh": "在已连接的 Hex 帐户中读取数据笔记本和分析项目。",
+        "es": "Lee cuadernos de datos y proyectos de analítica en una cuenta de Hex conectada.",
+        "fr": "Lisez les notebooks de données et projets d’analytique dans un compte Hex connecté.",
+        "de": "Lesen Sie Daten-Notebooks und Analyseprojekte in einem verbundenen Hex-Konto.",
+        "ja": "接続したHexアカウントでデータノートブックと分析プロジェクトを読み取ります。"
+      },
+      "examples": {
+        "en": [
+          "List the notebooks in this project.",
+          "Summarize the results of this analysis.",
+          "Find the notebook for the revenue dashboard."
+        ],
+        "vi": [
+          "Liệt kê các notebook trong dự án này.",
+          "Tóm tắt kết quả của phân tích này.",
+          "Tìm notebook cho bảng điều khiển doanh thu."
+        ],
+        "zh": [
+          "列出此项目中的笔记本。",
+          "总结此分析的结果。",
+          "找到收入仪表板的笔记本。"
+        ]
+      },
+      "homepage": "https://hex.tech",
+      "documentation": "https://learn.hex.tech/",
+      "iconUrl": "https://hex.tech/favicon.ico",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://app.hex.tech/mcp",
+        "auth": {
+          "kind": "oauth"
+        }
+      },
+      "recipe_revision": 2
+    },
+    {
+      "id": "browser-use",
+      "name": "Browser Use",
+      "publisher": "Browser Use",
+      "publisher_kind": "official",
+      "category": "development",
+      "summary": {
+        "en": "Run browser automation tasks with Browser Use.",
+        "vi": "Chạy tác vụ tự động hóa trình duyệt với Browser Use.",
+        "zh": "使用 Browser Use 运行浏览器自动化任务。",
+        "es": "Ejecuta tareas de automatización del navegador con Browser Use.",
+        "fr": "Exécutez des tâches d’automatisation du navigateur avec Browser Use.",
+        "de": "Führen Sie Browser-Automatisierungsaufgaben mit Browser Use aus.",
+        "ja": "Browser Useでブラウザ自動化タスクを実行します。"
+      },
+      "examples": {
+        "en": [
+          "Run the task to fill out this form.",
+          "Show the results of the last browser task.",
+          "List the automation tasks in my account."
+        ],
+        "vi": [
+          "Chạy tác vụ để điền biểu mẫu này.",
+          "Hiển thị kết quả của tác vụ trình duyệt gần nhất.",
+          "Liệt kê các tác vụ tự động hóa trong tài khoản của tôi."
+        ],
+        "zh": [
+          "运行填写此表单的任务。",
+          "显示上一次浏览器任务的结果。",
+          "列出我帐户中的自动化任务。"
+        ]
+      },
+      "homepage": "https://browser-use.com",
+      "documentation": "https://docs.browser-use.com/",
+      "iconUrl": "https://browser-use.com/apple-touch-icon.png",
+      "installability": "installable",
+      "reason_code": "compatible",
+      "mcp": {
+        "transport": "http",
+        "endpoint_mode": "static",
+        "url": "https://api.browser-use.com/v3/mcp",
         "auth": {
           "kind": "none"
         }

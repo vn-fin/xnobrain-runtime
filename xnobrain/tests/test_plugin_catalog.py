@@ -14,7 +14,7 @@ class PluginCatalogTests(unittest.TestCase):
     def test_checked_in_catalog_has_full_coverage_and_safe_installable_subset(self) -> None:
         catalog = load_plugin_catalog()
         entries = catalog["entries"]
-        self.assertEqual(len(entries), 71)
+        self.assertEqual(len(entries), 95)
         by_id = {entry["id"]: entry for entry in entries}
         self.assertEqual(
             {
@@ -88,6 +88,30 @@ class PluginCatalogTests(unittest.TestCase):
                 "circleback",
                 "parallel-search",
                 "wolfram",
+                "tldv",
+                "readai",
+                "granola",
+                "apollo",
+                "mailchimp",
+                "brevo",
+                "rocketreach",
+                "ahrefs",
+                "beehiiv",
+                "feedhive",
+                "dashthis",
+                "geckoboard",
+                "thoughtspot",
+                "datadog",
+                "mixpanel",
+                "algolia",
+                "llamaparse",
+                "extend",
+                "tavily",
+                "plane",
+                "readwise",
+                "calcom",
+                "hex",
+                "browser-use",
             },
         )
         self.assertEqual(
@@ -161,6 +185,29 @@ class PluginCatalogTests(unittest.TestCase):
                     "lusha",
                     "circleback",
                     "parallel-search",
+                    "tldv",
+                    "readai",
+                    "granola",
+                    "apollo",
+                    "mailchimp",
+                    "brevo",
+                    "rocketreach",
+                    "ahrefs",
+                    "beehiiv",
+                    "feedhive",
+                    "dashthis",
+                    "geckoboard",
+                    "thoughtspot",
+                    "datadog",
+                    "mixpanel",
+                    "algolia",
+                    "llamaparse",
+                    "extend",
+                    "tavily",
+                    "plane",
+                    "readwise",
+                    "calcom",
+                    "hex",
                 }
                 else 1,
             )
@@ -206,7 +253,7 @@ class PluginCatalogTests(unittest.TestCase):
     def test_load_returns_a_copy(self) -> None:
         first = load_plugin_catalog()
         first["entries"].clear()
-        self.assertEqual(len(load_plugin_catalog()["entries"]), 71)
+        self.assertEqual(len(load_plugin_catalog()["entries"]), 95)
 
     def test_rejects_missing_coverage_and_unsupported_install_paths(self) -> None:
         catalog = load_plugin_catalog()
@@ -314,6 +361,29 @@ class PluginCatalogTests(unittest.TestCase):
             "lusha",
             "circleback",
             "parallel-search",
+            "tldv",
+            "readai",
+            "granola",
+            "apollo",
+            "mailchimp",
+            "brevo",
+            "rocketreach",
+            "ahrefs",
+            "beehiiv",
+            "feedhive",
+            "dashthis",
+            "geckoboard",
+            "thoughtspot",
+            "datadog",
+            "mixpanel",
+            "algolia",
+            "llamaparse",
+            "extend",
+            "tavily",
+            "plane",
+            "readwise",
+            "calcom",
+            "hex",
         }
         by_id = {entry["id"]: entry for entry in catalog["entries"]}
         for entry_id in ids:
