@@ -605,6 +605,30 @@ class ChannelTurnServiceTests(unittest.IsolatedAsyncioTestCase):
 
         for _agent_id, _conversation_id, run_body in self.platform.run_calls:
             self.assertNotIn("toolsets", run_body)
+            self.assertNotIn("model", run_body)
+
+    async def test_dm_and_group_turns_use_channel_model_override_when_set(self):
+        self._approve_zalo_group()
+        config_path = self.profile / "config.yaml"
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        config.setdefault("platforms", {}).setdefault("zalo", {}).setdefault("extra", {})[
+            "model"
+        ] = "gpt-4o"
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+        await self.service.run_internal_turn(_body(), TOKEN)
+        await self.service.run_internal_turn(
+            _body(
+                thread_type="group",
+                thread_id="1234567890",
+                message_id="message-2",
+            ),
+            TOKEN,
+        )
+
+        self.assertEqual(len(self.platform.run_calls), 2)
+        for _agent_id, _conversation_id, run_body in self.platform.run_calls:
+            self.assertEqual(run_body.get("model"), "gpt-4o")
 
     async def test_approval_denial_failure_log_is_redacted(self):
         self.platform.resolve_error = RuntimeError("secret command and message text")

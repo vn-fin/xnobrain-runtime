@@ -1139,11 +1139,16 @@ class ChannelsService:
             authority,
         )
         conversation_id = str(conversation["id"])
-        run_body = {
+        run_body: dict[str, Any] = {
             "input": request["text"],
             "run_mode": "background",
             "idempotency_key": _turn_idempotency_key(request["platform"], request["message_id"]),
         }
+        channel_model = self._channel_model(
+            self.repository.config(profile), request["platform"]
+        )
+        if channel_model:
+            run_body["model"] = channel_model
         if group_turn:
             await self._consume_group_turn(
                 profile,
@@ -1806,6 +1811,43 @@ class ChannelsService:
         )
         return value if value in _DM_POLICIES else "disabled"
 
+    @classmethod
+    def _channel_model(cls, config: Mapping[str, Any], platform: str) -> str | None:
+        raw = cls._platform_extra(config, platform).get("model")
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        return cleaned or None
+
+    def _apply_model_patch(
+        self, config: dict[str, Any], platform: str, body: Mapping[str, Any]
+    ) -> bool:
+        if "model" not in body:
+            return False
+        raw = body.get("model")
+        if raw is None:
+            next_model = None
+        elif not isinstance(raw, str):
+            raise ServiceError("model must be a string", status=422, code="invalid_model")
+        else:
+            cleaned = raw.strip()
+            if len(cleaned) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+                raise ServiceError("model is invalid", status=422, code="invalid_model")
+            next_model = cleaned or None
+        current_model = self._channel_model(config, platform)
+        if next_model == current_model:
+            return False
+        platform_cfg = self._ensure_platform_config(config, platform)
+        extra = platform_cfg.get("extra")
+        if not isinstance(extra, dict):
+            extra = {}
+            platform_cfg["extra"] = extra
+        if next_model is None:
+            extra.pop("model", None)
+        else:
+            extra["model"] = next_model
+        return True
+
     @staticmethod
     def _retention_days_value(value: Any) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
@@ -2105,6 +2147,7 @@ class ChannelsService:
             "home_channel": home_channel,
             "history_retention_days": self._retention_days_from_config(config, "zalo"),
             "token_set": False,
+            "model": self._channel_model(config, "zalo"),
         }
 
     def _bot_runtime_connected(self, profile: Path, platform: str = "zalo_bot") -> bool:
@@ -2212,6 +2255,7 @@ class ChannelsService:
             "plugin_artifact": (
                 builtin_platform_metadata(platform) if platform == "zalo_bot" else None
             ),
+            "model": self._channel_model(config, platform),
         }
         for field, is_set in secret_flags.items():
             state[f"{field}_set"] = is_set
@@ -2286,6 +2330,7 @@ class ChannelsService:
             "history_retention_days": None,
             "token_set": False,
             "app_token_set": False,
+            "model": self._channel_model(config, "whatsapp"),
         }
 
     def list_channels(self, agent_id: str) -> dict[str, Any]:
@@ -2556,6 +2601,8 @@ class ChannelsService:
                 extra = {}
                 zalo["extra"] = extra
             extra["history_retention_days"] = days
+            config_changed = True
+        if self._apply_model_patch(config, "zalo", body):
             config_changed = True
         if not config_changed and not env_updates:
             self._write_channel_owner(profile, binding)
@@ -2853,6 +2900,8 @@ class ChannelsService:
                 bot["extra"] = extra
             extra["history_retention_days"] = days
             config_changed = True
+        if self._apply_model_patch(config, platform, body):
+            config_changed = True
         if not config_changed and not env_updates:
             self._write_channel_owner(profile, binding)
             return self._bot_channel_state(
@@ -2982,6 +3031,8 @@ class ChannelsService:
             env_updates["WHATSAPP_ALLOW_ALL_USERS"] = (
                 "true" if policy == "open" else None
             )
+            config_changed = True
+        if self._apply_model_patch(config, "whatsapp", body):
             config_changed = True
         if not config_changed and not env_updates:
             self._write_channel_owner(profile, binding)

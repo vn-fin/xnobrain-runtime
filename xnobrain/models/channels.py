@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -213,6 +213,7 @@ class ChannelState(BaseModel):
     # Non-secret credential fields (host, URL, nickname, channel) by name.
     credentials: dict[str, str] = Field(default_factory=dict)
     plugin_artifact: ChannelPluginArtifact | None = None
+    model: str | None = None
 
 
 class ChannelGatewayState(BaseModel):
@@ -247,7 +248,29 @@ class ChannelZaloUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelZaloPatch(BaseModel):
+class _ChannelPatchBase(BaseModel):
+    """Shared fields for per-platform channel PATCH requests."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str | None = Field(default=None, max_length=256)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("model must be a string")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("model contains invalid control characters")
+        return cleaned
+
+
+class ChannelZaloPatch(_ChannelPatchBase):
     """Partial Zalo access-policy update for one agent."""
 
     model_config = ConfigDict(extra="forbid")
@@ -283,7 +306,7 @@ class ChannelZaloBotUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelZaloBotPatch(BaseModel):
+class ChannelZaloBotPatch(_ChannelPatchBase):
     """Partial Zalo Bot access-policy and credential update for one agent.
 
     ``bot_token`` is write-only. It is never serialized into a response or an
@@ -332,7 +355,7 @@ class ChannelTelegramUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelTelegramPatch(BaseModel):
+class ChannelTelegramPatch(_ChannelPatchBase):
     """Partial Telegram access-policy and credential update for one agent.
 
     ``bot_token`` is write-only. It is never serialized into a response or an
@@ -380,7 +403,7 @@ class ChannelDiscordUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelDiscordPatch(BaseModel):
+class ChannelDiscordPatch(_ChannelPatchBase):
     """Partial Discord access-policy and credential update for one agent.
 
     ``bot_token`` is write-only. It is never serialized into a response or an
@@ -451,7 +474,7 @@ class ChannelSlackUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelSlackPatch(BaseModel):
+class ChannelSlackPatch(_ChannelPatchBase):
     """Partial Slack access-policy and credential update for one agent.
 
     ``bot_token`` and ``app_token`` are write-only. They are never serialized
@@ -505,7 +528,7 @@ class ChannelWhatsappUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelWhatsappPatch(BaseModel):
+class ChannelWhatsappPatch(_ChannelPatchBase):
     """Partial WhatsApp access-policy update for one agent."""
 
     model_config = ConfigDict(extra="forbid")
@@ -542,7 +565,7 @@ class ChannelEmailUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelEmailPatch(BaseModel):
+class ChannelEmailPatch(_ChannelPatchBase):
     """Partial Email settings update for one agent.
 
     ``password`` is write-only. It is never serialized into a response or an
@@ -592,7 +615,7 @@ class ChannelMattermostUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelMattermostPatch(BaseModel):
+class ChannelMattermostPatch(_ChannelPatchBase):
     """Partial Mattermost settings update for one agent.
 
     ``token`` is write-only. It is never serialized into a response or an
@@ -634,7 +657,7 @@ class ChannelIrcUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelIrcPatch(BaseModel):
+class ChannelIrcPatch(_ChannelPatchBase):
     """Partial IRC settings update for one agent.
 
     The optional server and NickServ passwords are write-only. They are never
@@ -690,7 +713,7 @@ class ChannelWecomUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelWecomPatch(BaseModel):
+class ChannelWecomPatch(_ChannelPatchBase):
     """Partial WeCom settings update for one agent.
 
     ``secret`` is write-only. It is never serialized into a response or an
@@ -729,7 +752,7 @@ class ChannelQqbotUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelQqbotPatch(BaseModel):
+class ChannelQqbotPatch(_ChannelPatchBase):
     """Partial QQ Bot settings update for one agent.
 
     ``client_secret`` is write-only. It is never serialized into a response or
@@ -768,7 +791,7 @@ class ChannelYuanbaoUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelYuanbaoPatch(BaseModel):
+class ChannelYuanbaoPatch(_ChannelPatchBase):
     """Partial Yuanbao settings update for one agent.
 
     ``app_secret`` is write-only. It is never serialized into a response or an
@@ -824,7 +847,7 @@ class ChannelMatrixUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelMatrixPatch(BaseModel):
+class ChannelMatrixPatch(_ChannelPatchBase):
     """Partial Matrix settings update for one agent.
 
     ``access_token`` is write-only. It is never serialized into a response or
@@ -863,7 +886,7 @@ class ChannelFeishuUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelFeishuPatch(BaseModel):
+class ChannelFeishuPatch(_ChannelPatchBase):
     """Partial Feishu / Lark settings update for one agent.
 
     ``app_secret`` is write-only. It is never serialized into a response or an
@@ -906,7 +929,7 @@ class ChannelDingtalkUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelDingtalkPatch(BaseModel):
+class ChannelDingtalkPatch(_ChannelPatchBase):
     """Partial DingTalk settings update for one agent.
 
     ``client_secret`` is write-only. It is never serialized into a response or
@@ -947,7 +970,7 @@ class ChannelGoogleChatUpdate(BaseModel):
     enabled: bool
 
 
-class ChannelGoogleChatPatch(BaseModel):
+class ChannelGoogleChatPatch(_ChannelPatchBase):
     """Partial Google Chat settings update for one agent.
 
     ``service_account_json`` is write-only and may be multi-line. It is stored

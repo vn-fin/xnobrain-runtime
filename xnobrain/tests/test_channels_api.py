@@ -477,5 +477,52 @@ class ChannelWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(gateway["pid"])
 
 
+    def test_channel_model_override_patch_sets_clears_validates_and_leaves_root_untouched(self):
+        from pydantic import ValidationError
+
+        from xnobrain.models.channels import (
+            ChannelState,
+            ChannelTelegramPatch,
+            ChannelWhatsappPatch,
+            ChannelZaloPatch,
+        )
+
+        with self.assertRaises(ValidationError):
+            ChannelTelegramPatch(model=123)
+        with self.assertRaises(ValidationError):
+            ChannelTelegramPatch(model="x" * 257)
+        with self.assertRaises(ValidationError):
+            ChannelTelegramPatch(model="bad\nmodel")
+        self.assertIsNone(ChannelTelegramPatch(model="   ").model)
+        self.assertEqual(ChannelZaloPatch(model=" gpt-4o ").model, "gpt-4o")
+        self.assertEqual(ChannelWhatsappPatch(model="claude-3.7").model, "claude-3.7")
+        self.assertIsNone(
+            ChannelState(platform="telegram", enabled=True, status="connected").model
+        )
+
+        # Set override on telegram
+        state = self.service.patch_telegram("agent-1", {"model": "gpt-4o"})
+        self.assertEqual(state["model"], "gpt-4o")
+        listed = self.service.list_channels("agent-1")["channels"]
+        telegram = next(item for item in listed if item["platform"] == "telegram")
+        self.assertEqual(telegram["model"], "gpt-4o")
+        # Root profile must remain untouched
+        root_cfg = _read_yaml(self.root / "config.yaml")
+        self.assertNotIn("telegram", root_cfg.get("platforms", {}))
+
+        # Clear override with empty string / None
+        cleared = self.service.patch_telegram("agent-1", {"model": ""})
+        self.assertIsNone(cleared["model"])
+        state_after = self.service.patch_telegram("agent-1", {"model": "claude-3.7"})
+        self.assertEqual(state_after["model"], "claude-3.7")
+        cleared_null = self.service.patch_telegram("agent-1", {"model": None})
+        self.assertIsNone(cleared_null["model"])
+
+        # Service-level validation rejects invalid values
+        with self.assertRaises(ServiceError) as err:
+            self.service.patch_telegram("agent-1", {"model": "x" * 257})
+        self.assertEqual(err.exception.code, "invalid_model")
+
+
 if __name__ == "__main__":
     unittest.main()
