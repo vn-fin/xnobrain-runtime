@@ -2229,6 +2229,12 @@ class ChannelsService:
             status = "gateway_down"
         elif self._bot_runtime_connected(profile, platform):
             status = "connected"
+        elif platform != "zalo_bot" and self.repository.gateway_platform_state(
+            self._root_profile(), platform
+        ) == "connecting":
+            # The gateway marks every adapter "connecting" while it restarts; a
+            # settling status keeps the UI re-reading until it connects.
+            status = "starting"
         else:
             status = "configured"
         state = {

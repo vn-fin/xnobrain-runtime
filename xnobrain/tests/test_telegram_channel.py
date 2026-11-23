@@ -182,6 +182,10 @@ class TelegramChannelTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(self.service.list_channels("agent-1")["channels"][2]["status"], "connected")
             state_file.write_text(
+                '{"platforms": {"telegram": {"state": "connecting"}}}', encoding="utf-8"
+            )
+            self.assertEqual(self.service.list_channels("agent-1")["channels"][2]["status"], "starting")
+            state_file.write_text(
                 '{"platforms": {"telegram": {"state": "retrying"}}}', encoding="utf-8"
             )
             self.assertEqual(self.service.list_channels("agent-1")["channels"][2]["status"], "configured")
