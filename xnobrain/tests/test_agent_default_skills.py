@@ -189,3 +189,34 @@ class AgentDefaultSkillsTests(unittest.TestCase):
         (profile / ".no-bundled-skills").touch()
         self.manager._seed_bundled_skills(profile)
         self.assertFalse((profile / "skills").exists())
+
+    def test_new_agent_env_excludes_root_social_channel_settings(self):
+        root_env = (
+            "# Shared runtime settings\n"
+            "RUNTIME_LLM_API_KEY=shared-key\n"
+            "MOLAB_URL=https://molab.example\n"
+            "WHATSAPP_ENABLED=true\n"
+            "ZALO_BOT_TOKEN=zalo-token\n"
+            "DISCORD_BOT_TOKEN=discord-token\n"
+            "TELEGRAM_BOT_TOKEN=telegram-token\n"
+            "EMAIL_PASSWORD=email-password\n"
+            "GATEWAY_ALLOW_ALL_USERS=true\n"
+        )
+        (self.profile / ".env").write_text(root_env, encoding="utf-8")
+        (self.profile / ".env").chmod(0o600)
+        (self.profile / "auth.json").write_text('{"token": "root"}\n', encoding="utf-8")
+
+        self.manager.create_agent({"name": "fresh"})
+
+        profile = self.root / "profiles" / "fresh"
+        self.assertEqual(
+            (profile / ".env").read_text(encoding="utf-8"),
+            "# Shared runtime settings\n"
+            "RUNTIME_LLM_API_KEY=shared-key\n"
+            "MOLAB_URL=https://molab.example\n",
+        )
+        self.assertEqual((profile / ".env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            (profile / "auth.json").read_text(encoding="utf-8"),
+            '{"token": "root"}\n',
+        )
