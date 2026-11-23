@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -370,6 +371,15 @@ class ChannelTurnServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["agent_id"], "agent-1")
         self.assertEqual(record["conversation_id"], "conv_1")
         self.assertEqual(record["sender_id"], "789")
+
+    async def test_unsafe_message_id_gets_a_hashed_stable_run_key(self):
+        message_id = "<CAL=Wvx+SY1P@mail.gmail.com>"
+        await self.service.run_internal_turn(_body(message_id=message_id), TOKEN)
+
+        key = self.platform.run_calls[0][2]["idempotency_key"]
+        expected = "zalo:sha256-" + hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+        self.assertEqual(key, expected)
+        self.assertRegex(key, r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 
     async def test_thread_reuses_one_conversation_across_messages(self):
         first = await self.service.run_internal_turn(_body(), TOKEN)

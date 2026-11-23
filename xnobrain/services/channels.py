@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -69,6 +70,16 @@ _SAFE_TURN_DM_POLICIES = {"allowlist", "pairing"}
 _TURN_PLATFORMS = set(platform_ids())
 _ENABLED_VALUES = {"1", "true", "yes", "on"}
 _MAX_TURN_TEXT = 20000
+# Conversation runs accept only these idempotency key characters.
+_RUN_KEY_PART = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
+
+
+def _turn_idempotency_key(platform: str, message_id: str) -> str:
+    """Return a run key, hashing provider IDs such as email Message-IDs."""
+    if not _RUN_KEY_PART.fullmatch(message_id):
+        message_id = "sha256-" + hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    return f"{platform}:{message_id}"
+
 # Open-policy DM guests share the per-platform daily limit under a key that no
 # real chat id can match.
 _GUEST_DM_USAGE_KEY = "@dm"
@@ -1131,7 +1142,7 @@ class ChannelsService:
         run_body = {
             "input": request["text"],
             "run_mode": "background",
-            "idempotency_key": f"{request['platform']}:{request['message_id']}",
+            "idempotency_key": _turn_idempotency_key(request["platform"], request["message_id"]),
         }
         if group_turn:
             await self._consume_group_turn(
