@@ -8,6 +8,7 @@ payload; the gateway still owns the long-running bridge and adapter.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 PAIRING_TIMEOUT_SECONDS = 600.0
+MAX_CREDS_BYTES = 1024 * 1024
 MAX_QR_PAYLOAD_BYTES = 16 * 1024
 MAX_QR_PNG_BYTES = 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -87,6 +89,25 @@ def has_credentials(session_dir: Path) -> bool:
         return path.is_file() and not path.is_symlink()
     except OSError:
         return False
+
+
+def linked_account(session_dir: Path) -> str | None:
+    """Return the digits of the paired WhatsApp account id, when readable."""
+    try:
+        path = Path(session_dir) / "creds.json"
+        if not path.is_file() or path.is_symlink():
+            return None
+        if path.stat().st_size > MAX_CREDS_BYTES:
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    me = document.get("me") if isinstance(document, dict) else None
+    user_id = me.get("id") if isinstance(me, dict) else None
+    if not isinstance(user_id, str):
+        return None
+    account = user_id.split(":", 1)[0].split("@", 1)[0]
+    return account if account.isdigit() else None
 
 
 def bridge_directory() -> Path | None:

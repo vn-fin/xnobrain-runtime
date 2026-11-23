@@ -112,6 +112,45 @@ def _line(payload: dict) -> bytes:
     return json.dumps(payload).encode("utf-8") + b"\n"
 
 
+class LinkedAccountTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.session = Path(self.temporary.name) / "session"
+        self.session.mkdir()
+
+    def _write(self, content: str) -> None:
+        self.session.joinpath("creds.json").write_text(content, encoding="utf-8")
+
+    def test_valid_id_with_device_suffix(self):
+        self._write(json.dumps({"me": {"id": f"{PHONE}:12@s.whatsapp.net"}}))
+
+        self.assertEqual(whatsapp_channels.linked_account(self.session), PHONE)
+
+    def test_plain_jid(self):
+        self._write(json.dumps({"me": {"id": PHONE_JID}}))
+
+        self.assertEqual(whatsapp_channels.linked_account(self.session), PHONE)
+
+    def test_missing_file(self):
+        self.assertIsNone(whatsapp_channels.linked_account(self.session))
+
+    def test_bad_json(self):
+        self._write("{not json")
+
+        self.assertIsNone(whatsapp_channels.linked_account(self.session))
+
+    def test_missing_me(self):
+        self._write(json.dumps({"account": {}}))
+
+        self.assertIsNone(whatsapp_channels.linked_account(self.session))
+
+    def test_non_digit_value(self):
+        self._write(json.dumps({"me": {"id": "user@example.com"}}))
+
+        self.assertIsNone(whatsapp_channels.linked_account(self.session))
+
+
 class WhatsAppChannelTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -380,6 +419,23 @@ class WhatsAppChannelTests(unittest.IsolatedAsyncioTestCase):
 
         result = await self.service.channel_qr_whatsapp("agent-1")
         self.assertEqual(result["status"], "connected")
+
+    def test_enabled_channel_reports_linked_account(self):
+        self._enable()
+        session = self._session()
+        session.mkdir(parents=True, exist_ok=True)
+        session.joinpath("creds.json").write_text(
+            json.dumps({"me": {"id": f"{PHONE}:12@s.whatsapp.net"}}),
+            encoding="utf-8",
+        )
+
+        config = self.service.repository.config(self.profile)
+        state = self.service._whatsapp_channel_state(
+            self.profile, config, self.running
+        )
+
+        self.assertEqual(state["own_id"], PHONE)
+        self.assertFalse(state["token_set"])
 
     async def test_qr_returns_a_png_then_restarts_after_pairing(self):
         self._enable()

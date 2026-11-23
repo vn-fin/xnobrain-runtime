@@ -2250,6 +2250,11 @@ class ChannelsService:
         ]
         home_channel = str(env.get("WHATSAPP_HOME_CHANNEL") or "").strip() or None
         session = self._whatsapp_session_dir(profile, config)
+        own_id = (
+            whatsapp_channels.linked_account(session)
+            if enabled and whatsapp_channels.has_credentials(session)
+            else None
+        )
         if not enabled:
             status = "disabled"
         elif gateway.get("pending_restart"):
@@ -2273,7 +2278,7 @@ class ChannelsService:
             "platform": "whatsapp",
             "enabled": enabled,
             "status": status,
-            "own_id": None,
+            "own_id": own_id,
             "allowed_users": allowed_users,
             "dm_policy": self._bot_dm_policy(config, "whatsapp"),
             "dm_policies": list(PLATFORMS["whatsapp"].dm_policies),
