@@ -35,7 +35,7 @@ All paths below are relative to the prefix. Read queries accept an authorized
 
 | Method/path | Data / behavior |
 | --- | --- |
-| GET `/settings` | Effective settings, revision, capabilities and unavailable reasons for the context |
+| GET `/settings` | Effective settings, revision, capabilities and unavailable reasons for the context, plus `usage: {tokens_used_today, resets_at}` (UTC day, from durable usage receipts; the cap is `settings.limits.max_tokens_per_day`; GET only) |
 | PATCH `/settings` | Partial settings plus `expected_revision`, `idempotency_key`; snapshot before persistence |
 | GET `/reviews` | Review-run metadata; filters `status`, `from`, `to`, `cursor`, `limit` |
 | GET `/reviews/{review_id}` | Run, source refs, counters, usage, proposal IDs and safe failure code |
@@ -47,7 +47,7 @@ All paths below are relative to the prefix. Read queries accept an authorized
 | POST `/proposals/{proposal_id}/approve` | Approve exact revision/digests; recheck and commit the transaction |
 | POST `/proposals/{proposal_id}/reject` | Record human rejection; remove staged payload according to retention |
 | POST `/proposals/{proposal_id}/undo` | CAS against applied manifest plus pre-Undo snapshot; no force option |
-| GET `/history` | Durable cursor-paginated events, filtered by subsystem/outcome/time, including no-op and Undo |
+| GET `/history` | Durable cursor-paginated events, filtered by subsystem/outcome/time, including no-op and Undo (`outcome=no_op` also matches events whose action is `no_op`) |
 
 V1 has no public arbitrary create/apply or “Run now” endpoint. Admission is internal
 and only the adapter can create source-backed candidates. Agents cannot approve.

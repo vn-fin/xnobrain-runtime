@@ -135,8 +135,22 @@ class LearningService:
             "subject": subject if context_id == "personal" else "",
         }
 
-    def _present(self, settings: dict) -> dict:
+    def _present(self, settings: dict, root=None) -> dict:
+        # usage is live, so it is added only to GET; PATCH receipts are replayed verbatim
+        now = utc_now()
+        reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        usage = (
+            {
+                "usage": {
+                    "tokens_used_today": self.store.day_tokens(root, now.strftime("%Y-%m-%d")),
+                    "resets_at": iso(reset),
+                }
+            }
+            if root
+            else {}
+        )
         return {
+            **usage,
             "settings": settings,
             "capabilities": {
                 "available": False,
@@ -214,7 +228,7 @@ class LearningService:
         root = self.store.scope_root(agent_id, scope)
         with self.platform.repository._lock:
             self._recover_settings(root)
-            return self._present(self.store.read(root / "settings.json", deepcopy(_DEFAULTS)))
+            return self._present(self.store.read(root / "settings.json", deepcopy(_DEFAULTS)), root)
 
     def update_settings(self, agent_id: str, context_id: str, body: dict, trusted: Any) -> dict:
         scope = self._scope(agent_id, context_id, trusted)
@@ -406,7 +420,10 @@ class LearningService:
             record
             for record in records
             if all(
-                not query.get(key) or record.get(key) == query.get(key)
+                not query.get(key)
+                or record.get(key) == query.get(key)
+                # history events record no_op as the action; outcome is the record status
+                or (key == "outcome" and kind == "history" and record.get("action") == query[key])
                 for key in ("status", "subsystem", "outcome")
             )
             and (not start or (parse_time(record.get("created_at")) or start) >= start)

@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -64,6 +65,26 @@ class ReviewRegistryTests(LearningFixture):
             "fence",
             self.service.list_records("agent", "personal", "reviews", {}, self.trusted)["items"][0],
         )
+
+    def test_history_filters_no_op_and_settings_report_usage(self):
+        first = self.reviews.trigger("agent", self.scope, source(5))
+        self.reviews.finish("agent", self.scope, first, "completed")
+        self.reviews.trigger("agent", self.scope, source(5))
+        for outcome, count in (("no_op", 1), ("applied", 0)):
+            items = self.service.list_records(
+                "agent", "personal", "history", {"outcome": outcome}, self.trusted
+            )["items"]
+            self.assertEqual(len(items), count)
+        root = self.service.store.scope_root("agent", self.scope)
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self.service.store.write(
+            self.service.store.usage_path(root, day, "r1"), {"id": "r1", "counted_tokens": 42}
+        )
+        usage = self.service.get_settings("agent", "personal", self.trusted)["usage"]
+        self.assertEqual(usage["tokens_used_today"], 42)
+        reset = datetime.fromisoformat(usage["resets_at"].replace("Z", "+00:00"))
+        self.assertEqual((reset.hour, reset.minute), (0, 0))
+        self.assertGreater(reset, datetime.now(timezone.utc))
 
     def test_nothing_new_records_no_op_without_a_lease(self):
         first = self.reviews.trigger("agent", self.scope, source(5))
