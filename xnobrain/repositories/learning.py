@@ -61,3 +61,18 @@ class LearningRepository:
             raise StoreError("invalid learning storage", status=409, code="recovery_required")
         payload = (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode()
         self.repository.atomic_write(path, payload, mode=0o600)
+
+    def usage_path(self, root: Path, day: str, receipt_id: str) -> Path:
+        return root / "usage" / day / f"{receipt_id}.json"
+
+    def day_tokens(self, root: Path, day: str) -> int:
+        """Tokens already spent or reserved today; a live reservation counts in full."""
+        directory = root / "usage" / day
+        if directory.is_symlink():
+            raise StoreError("invalid learning storage", status=409, code="recovery_required")
+        total = 0
+        for path in directory.glob("*.json") if directory.is_dir() else ():
+            receipt = self.read(path)
+            if isinstance(receipt, dict):
+                total += int(receipt.get("counted_tokens") or 0)
+        return total

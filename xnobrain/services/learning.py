@@ -44,6 +44,33 @@ class LearningService:
         self.platform = platform
         self.store = LearningRepository(platform.repository)
         self.reviews = LearningReviews(self)
+        self.review_runner = self._default_runner()
+
+    def _default_runner(self):
+        from ..integrations.learning import native_review_executor, read_source_messages
+        from .learning_runner import LearningReviewRunner
+
+        def executor(request):
+            native_review_executor(request, self.platform.repository.profile_path(request.agent_id))
+
+        def messages_of(review):
+            record = self.reviews._read(
+                self.store.scope_root(review["agent_id"], review["scope"], create=False),
+                review["id"],
+            )
+            profile = self.platform.repository.profile_path(review["agent_id"])
+            return read_source_messages(
+                profile, review["source_session_id"], record.get("source_high_water") or 0
+            )
+
+        def bounds(model):
+            import asyncio
+
+            catalog = asyncio.run(self.platform.agents.llm_router.list_models())
+            item = next((i for i in catalog["data"] if i["id"] == model), {})
+            return {"context_tokens": item.get("context_length")}
+
+        return LearningReviewRunner(self, executor=executor, bounds=bounds, messages_of=messages_of)
 
     def _scope(self, agent_id: str, context_id: str, trusted: Any) -> dict[str, str]:
         subject = str(getattr(trusted, "subject", "") or "").strip()
@@ -358,8 +385,8 @@ class LearningService:
         with self.platform.repository._lock:
             return self._public_record(self._record(root, kind, identifier))
 
-    # T06 seam: callable(review) that runs Hermes' native background review inside the
-    # bound staging scope. Unset means no model call is permitted: reviews fail closed.
+    # T06 seam: LearningReviewRunner, a callable(review) running Hermes' native background
+    # review inside the bound staging scope. Unset means no model call: reviews fail closed.
     review_runner = None
 
     def run_review(self, agent_id, scope, review):
@@ -388,7 +415,7 @@ class LearningService:
                     copy.write_bytes(data)
                 (staging / "knowledge").mkdir(mode=0o700, parents=True, exist_ok=True)
             with knowledge_scope(staging):
-                self.review_runner(review)
+                self.review_runner({**review, "scope": scope})
             after = snapshot_knowledge(staging / "knowledge")
             if set(live) - set(after):
                 raise ServiceError("deletion unsupported", status=422, code="unsupported_change")
@@ -401,7 +428,8 @@ class LearningService:
             if not ids:
                 status, reason = "no_op", "nothing_learned"
         except ServiceError as error:
-            status, reason = "failed", error.code
+            status = "budget_exhausted" if error.code == "learning_budget_exhausted" else "failed"
+            reason = error.code
         except Exception:
             status, reason = "failed", "review_failed"
         finally:

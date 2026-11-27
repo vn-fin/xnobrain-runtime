@@ -35,8 +35,8 @@ Tasks: [implementation](implementation.md).
 | A10 review authorization | T08,T10 | Open | Open | Open | Open | Open |
 | A11 Undo | T07,T08 | Open | Open | Open | Open | Open |
 | A12 lifecycle | T04 | Partial: unit-tested (stop/new turn/disable/delete/restart/maintenance, fence, lease); no review worker exists yet | Open | Open | Open | Open |
-| A13 routing/usage | T06 | Open | Open | Open | Open | Open |
-| A14 budget | T06,T10 | Open | Open | Open | Open | Open |
+| A13 routing/usage | T06 | Partial: T06 unit-tested with stub transport (Agent model, Router key/payer and X-GoRouter headers as a foreground run, no payer fallback, one durable receipt outside the conversation DB, written/settled on success, failure and cancel); child/coordinator/smart-route wrappers, blend model names and real Router transport open | Open | Open | Open | Open |
+| A14 budget | T06,T10 | Partial: T06 unit-tested (reservation vs per-review/daily caps, iteration bound, budget_exhausted, budget_enforcement_unavailable for unknown bounds/price/payer, settle replaces reservation without double counting); USD caps, evaluator budget and cached/reasoning reconciliation against Router open | Open | Open | Open | Open |
 | A15 history/privacy/retention | T08 | Open | Open | Open | Open | Open |
 | A16 Learning UI | T09 | Open | Open | Open | Open | Open |
 | A17 rollout/regression | T01–T11 | Open | Open | Open | Open | Open |

@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -222,3 +223,95 @@ def snapshot_knowledge(knowledge: Path) -> dict[str, bytes]:
                 raise ValueError("invalid knowledge target")
             result[ref] = data
     return result
+
+
+def read_source_messages(profile: Path, session_id: str, count: int) -> list[dict]:
+    """The first `count` native message rows of the source session, read-only."""
+    database = profile / "state.db"
+    if not database.is_file() or database.is_symlink():
+        raise ValueError("session database unavailable")
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+            (session_id, int(count)),
+        ).fetchall()
+    finally:
+        connection.close()
+    messages = []
+    for row in rows:
+        message = {key: row[key] for key in ("role", "content") if key in row.keys()}
+        calls = row["tool_calls"] if "tool_calls" in row.keys() else None
+        if calls:
+            message["tool_calls"] = json.loads(calls) if isinstance(calls, str) else calls
+        for key in ("tool_call_id", "tool_name"):
+            if key in row.keys() and row[key]:
+                message["name" if key == "tool_name" else key] = row[key]
+        messages.append(message)
+    return messages
+
+
+class _UsageCollector:
+    """Receives the review fork's usage in place of the parent session DB (no double count)."""
+
+    def __init__(self, usage):
+        self.usage = usage
+
+    def record_auxiliary_usage(self, _session_id, **fields):
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens",
+        ):
+            self.usage[key] = self.usage.get(key, 0) + int(fields.get(key) or 0)
+        self.usage["api_calls"] = self.usage.get("api_calls", 0) + int(
+            fields.get("api_call_count") or 0
+        )
+
+
+_iteration_lock = threading.Lock()
+
+
+def native_review_executor(request, profile_dir=None):
+    """Run Hermes' native memory-review fork synchronously on the bound staging scope.
+
+    The caller binds `knowledge_scope` and the request-local accounting headers. The
+    parent's session DB is a usage collector, so nothing is written to a conversation DB.
+    """
+    from agent import background_review
+    from run_agent import AIAgent
+
+    from .conversation_credentials import conversation_profile_scope, workspace_router_key
+    from .llm_router_support import LLM_ROUTER_API_BASE_URL, LLM_ROUTER_PROVIDER
+
+    with conversation_profile_scope(Path(profile_dir)) if profile_dir else nullcontext():
+        parent = AIAgent(
+            base_url=LLM_ROUTER_API_BASE_URL,
+            api_key=workspace_router_key(),
+            provider=LLM_ROUTER_PROVIDER,
+            model=request.model,
+            max_iterations=request.max_iterations,
+            max_tokens=request.max_tokens,
+            quiet_mode=True,
+            skip_background_review=True,
+            session_id=request.review_id,
+        )
+        parent._session_db = _UsageCollector(request.usage)
+        target, _prompt = background_review.spawn_background_review_thread(
+            parent,
+            request.messages,
+            review_memory=True,
+            review_skills=False,
+            task_cfg={"enabled": True},
+        )
+        # The fork's iteration budget is a module constant; bound it for this call only.
+        with _iteration_lock:
+            original = background_review._REVIEW_MAX_ITERATIONS
+            background_review._REVIEW_MAX_ITERATIONS = request.max_iterations
+            try:
+                target()
+            finally:
+                background_review._REVIEW_MAX_ITERATIONS = original
