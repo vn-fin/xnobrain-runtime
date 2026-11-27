@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -36,6 +37,12 @@ class SkillOptimizationService:
     def _lock(self, agent_id: str) -> threading.RLock:
         with self._locks_guard:
             return self._locks.setdefault(agent_id, threading.RLock())
+
+    @contextmanager
+    def writer_lock(self, agent_id: str):
+        """The one writer lock stack shared by optimizations, Skill Doctor and learning commits."""
+        with self._lock(agent_id), self.agents._skill_sync_lock, self.repository._lock:
+            yield
 
     def _profile(self, agent_id: str) -> Path:
         if agent_id == BIG_BROTHER_AGENT_ID:
@@ -474,7 +481,7 @@ class SkillOptimizationService:
                 code="trusted_subject_required",
             )
         profile = self._profile(agent_id)
-        with self._lock(agent_id), self.agents._skill_sync_lock, self.repository._lock:
+        with self.writer_lock(agent_id):
             stored = self.repository.get_skill_optimization(agent_id, operation_id)
             stored = self._recover_interrupted_apply(agent_id, operation_id, stored)
             self._authorize_context(str(stored["work_context_id"]), trusted)
@@ -653,7 +660,7 @@ class SkillOptimizationService:
     ) -> dict[str, Any]:
         if record.get("status") not in {"applying", "rolling_back"}:
             return dict(record)
-        with self._lock(agent_id), self.agents._skill_sync_lock, self.repository._lock:
+        with self.writer_lock(agent_id):
             current = self.repository.get_skill_optimization(agent_id, operation_id)
             if current.get("status") not in {"applying", "rolling_back"}:
                 return current
@@ -707,7 +714,7 @@ class SkillOptimizationService:
                 code="trusted_subject_required",
             )
         self._profile(agent_id)
-        with self._lock(agent_id), self.agents._skill_sync_lock, self.repository._lock:
+        with self.writer_lock(agent_id):
             stored = self.repository.get_skill_optimization(agent_id, operation_id)
             stored = self._recover_interrupted_apply(agent_id, operation_id, stored)
             self._authorize_context(str(stored["work_context_id"]), trusted)

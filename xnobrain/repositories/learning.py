@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -76,3 +78,43 @@ class LearningRepository:
             if isinstance(receipt, dict):
                 total += int(receipt.get("counted_tokens") or 0)
         return total
+
+    def read_live(self, knowledge: Path, ref: str) -> bytes | None:
+        """Bytes of one live knowledge file, None when absent; links are never followed."""
+        path = knowledge
+        for part in ref.split("/"):
+            path = path / part
+            if path.is_symlink():
+                raise StoreError("unsafe target", status=403, code="protected_target")
+        if not path.exists():
+            return None
+        if not path.is_file() or path.stat().st_nlink != 1:
+            raise StoreError("unsafe target", status=403, code="protected_target")
+        return path.read_bytes()
+
+    def write_live(self, knowledge: Path, ref: str, data: bytes | None) -> None:
+        """Atomically replace (or remove, pruning emptied directories) one live file."""
+        self.read_live(knowledge, ref)
+        path = knowledge / ref
+        if data is not None:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.repository.atomic_write(path, data, mode=0o600)
+            return
+        path.unlink(missing_ok=True)
+        parent = path.parent
+        while parent != knowledge and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+        self.repository._sync_dir(parent)
+
+    @contextmanager
+    def file_locks(self, paths):
+        """Hold the Hermes MemoryStore flock of each file, so foreground writes cannot interleave."""
+        with ExitStack() as stack:
+            for path in sorted(paths):
+                lock = path.with_suffix(path.suffix + ".lock")  # MemoryStore._file_lock name
+                lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                handle = stack.enter_context(open(lock, "a+", encoding="utf-8"))
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
+            yield

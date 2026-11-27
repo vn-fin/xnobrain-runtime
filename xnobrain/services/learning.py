@@ -14,6 +14,7 @@ from ..feature_flags import FEATURE_AUTO_SELF_LEARNING
 from ..feature_flags import enabled as feature_enabled
 from ..repositories.learning import LearningRepository, digest
 from .base import ServiceError, iso
+from .learning_commits import LearningCommits
 from .learning_reviews import LearningReviews
 from .portability import PortabilityService
 
@@ -44,6 +45,7 @@ class LearningService:
         self.platform = platform
         self.store = LearningRepository(platform.repository)
         self.reviews = LearningReviews(self)
+        self.commits = LearningCommits(self)
         self.review_runner = self._default_runner()
 
     def _default_runner(self):
@@ -332,6 +334,9 @@ class LearningService:
             "action",
             "proposal_id",
             "auto_apply_eligible",
+            "applied_manifest_digest",
+            "applied_at",
+            "undone_at",
             "undo_available",
             "undo_expires_at",
             "manifest_summary",
