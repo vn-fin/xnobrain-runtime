@@ -304,6 +304,7 @@ class LearningService:
             "outcome",
             "action",
             "proposal_id",
+            "auto_apply_eligible",
             "undo_available",
             "undo_expires_at",
             "manifest_summary",
@@ -357,19 +358,63 @@ class LearningService:
         with self.platform.repository._lock:
             return self._public_record(self._record(root, kind, identifier))
 
-    def stage(self, agent_id, scope, review, proposal, files):
-        """Stage a source-bound candidate; only trusted Runtime callers may call this."""
-        from .learning_safety import check_candidates
+    # T06 seam: callable(review) that runs Hermes' native background review inside the
+    # bound staging scope. Unset means no model call is permitted: reviews fail closed.
+    review_runner = None
 
-        self.reviews.require_fence(agent_id, scope, review)
-        subsystem = proposal.get("subsystem")
-        if subsystem != "memory":
-            raise ServiceError(
-                "skill provenance unavailable", status=503, code="learning_capability_unavailable"
-            )
-        if not isinstance(files, dict):
-            raise ServiceError("invalid candidate", status=422, code="invalid_learning_candidate")
-        check_candidates(subsystem, files)
+    def run_review(self, agent_id, scope, review):
+        """Run one admitted review on a staging copy; publish only durable candidates.
+
+        Live Memory/Skills are read (under the repository lock) and never written here.
+        Every failure ends the review as `failed` with a safe reason code.
+        """
+        from ..integrations.learning import knowledge_scope, snapshot_knowledge
+
+        root = self.store.scope_root(agent_id, scope)
+        staging = root / (".proposal-review-" + uuid.uuid4().hex)
+        ids, status, reason = [], "completed", None
+        try:
+            self.reviews.require_fence(agent_id, scope, review)
+            self.check_source(agent_id, scope, review)
+            if self.review_runner is None:
+                raise ServiceError(
+                    "review model unavailable", status=503, code="review_runner_unavailable"
+                )
+            with self.platform.repository._lock:
+                live = snapshot_knowledge(root / "knowledge")
+                for relative, data in live.items():
+                    copy = staging / "knowledge" / relative
+                    copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    copy.write_bytes(data)
+                (staging / "knowledge").mkdir(mode=0o700, parents=True, exist_ok=True)
+            with knowledge_scope(staging):
+                self.review_runner(review)
+            after = snapshot_knowledge(staging / "knowledge")
+            if set(live) - set(after):
+                raise ServiceError("deletion unsupported", status=422, code="unsupported_change")
+            changed = {key: value for key, value in after.items() if live.get(key) != value}
+            for subsystem, prefix in (("memory", "memories/"), ("skills", "skills/")):
+                files = {k: v for k, v in changed.items() if k.startswith(prefix)}
+                if files:
+                    proposal = self.stage(agent_id, scope, review, {"subsystem": subsystem}, files)
+                    ids.append(proposal["id"])
+            if not ids:
+                status, reason = "no_op", "nothing_learned"
+        except ServiceError as error:
+            status, reason = "failed", error.code
+        except Exception:
+            status, reason = "failed", "review_failed"
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        with self.platform.repository._lock:
+            record = self.reviews._read(root, review["id"])
+            if ids and record["status"] == "running":
+                record["proposal_ids"] = ids
+                self.reviews._put(root, record)
+        return self.reviews.finish(agent_id, scope, review, status, reason)
+
+    def check_source(self, agent_id, scope, review):
+        """Raise unless the review's source run is completed, chain-verified and internal."""
         session_id = review.get("source_session_id")
         run_id = review.get("source_run_id")
         run = self.platform.repository.get_conversation_run(agent_id, session_id, run_id)
@@ -405,6 +450,22 @@ class LearningService:
             or source.get("chain_complete") is not True
         ):
             raise ServiceError("source is ineligible", status=403, code="source_ineligible")
+        return session_id, run_id
+
+    def stage(self, agent_id, scope, review, proposal, files):
+        """Stage a source-bound candidate; only trusted Runtime callers may call this."""
+        from .learning_safety import classify_risk, run_checks, unified_diffs
+
+        self.reviews.require_fence(agent_id, scope, review)
+        subsystem = proposal.get("subsystem")
+        if subsystem != "memory":
+            raise ServiceError(
+                "skill provenance unavailable", status=503, code="learning_capability_unavailable"
+            )
+        if not isinstance(files, dict):
+            raise ServiceError("invalid candidate", status=422, code="invalid_learning_candidate")
+        checks = run_checks(subsystem, files)
+        session_id, run_id = self.check_source(agent_id, scope, review)
         root = self.store.scope_root(agent_id, scope)
         with self.platform.repository._lock:
             self._recover_settings(root)
@@ -425,18 +486,24 @@ class LearningService:
                     baseline[relative] = base64.b64encode(target.read_bytes()).decode("ascii")
                 else:
                     baseline[relative] = None
-            baseline_content = {
-                key: base64.b64decode(value) for key, value in baseline.items() if value is not None
+            before = {
+                key: None if value is None else base64.b64decode(value)
+                for key, value in baseline.items()
             }
-            if baseline_content:
-                check_candidates(subsystem, baseline_content)
-            review_id = "lr_" + uuid.uuid4().hex
+            if any(value is not None for value in before.values()):
+                run_checks(subsystem, {k: v for k, v in before.items() if v is not None})
             proposal_id = "lp_" + uuid.uuid4().hex
             content = {key: base64.b64encode(value).decode("ascii") for key, value in files.items()}
-            checks = [{"check_id": "mandatory-safety", "checker_version": "v1", "result": "pass"}]
+            risk, reasons = classify_risk(subsystem, before, files)
+            # Only a low-risk change with every check passing may later auto-apply (T10).
+            # Quality evaluators are optional: unavailable only matters beyond low risk.
+            unsafe = [
+                c["check_id"] + ":" + c["result"] for c in checks[:1] if c["result"] != "pass"
+            ]
+            eligible = risk == "low" and not unsafe
             record = {
                 "id": proposal_id,
-                "review_id": review_id,
+                "review_id": review["id"],
                 "schema_version": 1,
                 "revision": 1,
                 "agent_id": agent_id,
@@ -449,6 +516,9 @@ class LearningService:
                 "baseline_manifest_digest": digest(baseline),
                 "checks": checks,
                 "checks_digest": digest(checks),
+                "risk": risk,
+                "review_reasons": reasons + unsafe,
+                "auto_apply_eligible": eligible,
                 "source_session_id": session_id,
                 "source_run_id": run_id,
             }
@@ -458,7 +528,8 @@ class LearningService:
                 staging.mkdir(mode=0o700)
                 self.store.write(staging / "record.json", record)
                 self.store.write(
-                    staging / "candidate.json", {"files": content, "baseline": baseline}
+                    staging / "candidate.json",
+                    {"files": content, "baseline": baseline, "diff": unified_diffs(before, files)},
                 )
                 target.parent.mkdir(mode=0o700, exist_ok=True)
                 if target.parent.is_symlink():

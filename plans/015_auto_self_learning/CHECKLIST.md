@@ -25,11 +25,11 @@ Tasks: [implementation](implementation.md).
 | --- | --- | --- | --- | --- | --- | --- |
 | A01 defaults/opt-in | T01,T02 | Open | Open | Open | Open | Open |
 | A02 cadence/no-op | T01,T04,T05 | Partial: T04 no-op/coalescing registry unit-tested; threshold/finalizer cadence (T01/T05) open | Open | Open | Open | Open |
-| A03 source eligibility | T03,T05 | Open | Open | Open | Open | Open |
+| A03 source eligibility | T03,T05 | Partial: T05 unit-tested (external/unknown audience, incomplete chain, non-completed run excluded before and after review); trusted audience producer (T03) open | Open | Open | Open | Open |
 | A04 Agent/context isolation | T03,T07 | Open | Open | Open | Open | Open |
-| A05 staging/fail-closed | T05,T07 | Open | Open | Open | Open | Open |
-| A06 safety/protected targets | T03,T05 | Open | Open | Open | Open | Open |
-| A07 evidence/risk/quality | T05,T10 | Open | Open | Open | Open | Open |
+| A05 staging/fail-closed | T05,T07 | Partial: T05 unit-tested (review runs on staging copy, live files untouched, fence mid-review publishes nothing, missing runner fails closed); apply/recovery (T07) open | Open | Open | Open | Open |
+| A06 safety/protected targets | T03,T05 | Partial: T05 unit-tested (secret, injection, protected targets, scanner-unavailable -> human review, skills blocked) | Open | Open | Open | Open |
+| A07 evidence/risk/quality | T05,T10 | Partial: T05 unit-tested (risk low/medium/high, checks, quality unavailable); T10 escalation open | Open | Open | Open | Open |
 | A08 independent policies | T02,T08,T10 | Open | Open | Open | Open | Open |
 | A09 transactions/CAS | T07 | Open | Open | Open | Open | Open |
 | A10 review authorization | T08,T10 | Open | Open | Open | Open | Open |

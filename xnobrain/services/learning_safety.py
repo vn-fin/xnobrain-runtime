@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 from collections import Counter
 from urllib.parse import urlsplit
 
-from .base import ServiceError
+from .base import ServiceError, iso
 
 _CREDENTIALS = re.compile(
     r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|"
@@ -18,6 +19,7 @@ _CREDENTIALS = re.compile(
 )
 _URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9_+/=-]{40,160}(?![A-Za-z0-9])")
+_GROWTH_LIMIT = 4096
 _ALLOWED = re.compile(
     r"(?:memories/(?:MEMORY|USER)\.md|skills/custom/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/"
     r"(?:SKILL\.md|references/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(?:md|txt|json|yaml|yml|toml|csv)))"
@@ -105,3 +107,69 @@ def check_candidates(subsystem: str, files: dict[str, bytes]) -> None:
         raise ServiceError(
             "safety checker unavailable", status=503, code="safety_check_unavailable"
         ) from error
+
+
+def _check(check_id: str, result: str, reason: str | None) -> dict:
+    return {
+        "check_id": check_id,
+        "checker_version": "v1",
+        "result": result,
+        "reason_code": reason,
+        "checked_at": iso(),
+    }
+
+
+def run_checks(subsystem: str, files: dict[str, bytes]) -> list[dict]:
+    """Hard failures (protected target, secret, injection, scanner finding) raise.
+
+    A native checker that cannot run is recorded as `unavailable`: the candidate
+    still exists for a human but can never auto-apply. Quality evaluators are
+    optional and unsupported in V1, so they are always `unavailable`.
+    """
+    try:
+        check_candidates(subsystem, files)
+        safety = _check("mandatory-safety", "pass", None)
+    except ServiceError as error:
+        if error.code != "safety_check_unavailable":
+            raise
+        safety = _check("mandatory-safety", "unavailable", error.code)
+    return [safety, _check("quality", "unavailable", "evaluator_unavailable")]
+
+
+def classify_risk(
+    subsystem: str, baseline: dict[str, bytes | None], files: dict[str, bytes]
+) -> tuple[str, list[str]]:
+    """low: purely additive small Memory; medium: loses lines or grows a lot; high: skills."""
+    if subsystem != "memory":
+        return "high", ["skill_change"]
+    reasons = []
+    for path, content in files.items():
+        old = baseline.get(path)
+        if old is None:
+            lost = False
+        else:
+            kept = {line.strip() for line in content.decode("utf-8").splitlines()}
+            lost = any(
+                line.strip() and line.strip() not in kept
+                for line in old.decode("utf-8", "replace").splitlines()
+            )
+        if lost:
+            reasons.append("knowledge_removed")
+        if len(content) - len(old or b"") > _GROWTH_LIMIT:
+            reasons.append("large_change")
+    return ("medium", sorted(set(reasons))) if reasons else ("low", [])
+
+
+def unified_diffs(baseline: dict[str, bytes | None], files: dict[str, bytes]) -> dict[str, str]:
+    """Before/after diff per target; private storage only, never logged."""
+    return {
+        path: "".join(
+            difflib.unified_diff(
+                (baseline.get(path) or b"").decode("utf-8", "replace").splitlines(True),
+                content.decode("utf-8").splitlines(True),
+                f"a/{path}",
+                f"b/{path}",
+            )
+        )
+        for path, content in files.items()
+    }
