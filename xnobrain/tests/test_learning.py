@@ -88,6 +88,49 @@ class LearningSettingsTests(LearningFixture):
             )
         self.assertEqual(unavailable.exception.code, "learning_capability_unavailable")
 
+    def test_ordinary_agent_without_marker_is_allowed_in_personal(self):
+        (self.repository.profile_path("agent") / ".community-profile-owner.json").unlink()
+        self.assertEqual(
+            self.service.get_settings("agent", "personal", self.trusted)["settings"]["revision"], 1
+        )
+        self.trusted.subject = ""
+        with self.assertRaises(ServiceError) as anonymous:
+            self.service.get_settings("agent", "personal", self.trusted)
+        self.assertEqual(anonymous.exception.status, 401)
+
+    def test_organization_context_requires_control_verification(self):
+        (self.repository.profile_path("agent") / ".community-profile-owner.json").unlink()
+        self.trusted.organization_id = "org-a"
+        with self.assertRaises(ServiceError) as unverified:
+            self.service._scope("agent", "organization:org-a", self.trusted)
+        self.assertEqual(unverified.exception.code, "learning_forbidden")
+
+    def test_capabilities_are_computed_from_the_real_seams(self):
+        seams = "xnobrain.integrations.learning.native_seams_installed"
+        with (
+            patch(seams, return_value=(True, True)),
+            patch.dict("os.environ", {"FT_ENABLE_AUTO_SELF_LEARNING": "true"}),
+        ):
+            self.service.review_runner = object()
+            caps = self.service.get_settings("agent", "personal", self.trusted)["capabilities"]
+            self.assertTrue(caps["available"])
+            self.assertTrue(caps["context_isolation_available"])
+            self.assertEqual(caps["reasons"], ["automatic_safety_gates_pending"])
+            self.service.review_runner = None
+            caps = self.service._capabilities()
+            self.assertFalse(caps["available"])
+            self.assertIn("review_runner_unavailable", caps["reasons"])
+            self.service.review_runner = object()
+            with patch.dict("os.environ", {"FT_ENABLE_AUTO_SELF_LEARNING": "false"}):
+                self.assertIn("feature_disabled", self.service._capabilities()["reasons"])
+        with (
+            patch(seams, return_value=(False, False)),
+            patch.dict("os.environ", {"FT_ENABLE_AUTO_SELF_LEARNING": "true"}),
+        ):
+            caps = self.service._capabilities()
+            self.assertFalse(caps["context_isolation_available"])
+            self.assertIn("native_review_guard_unavailable", caps["reasons"])
+
     def test_conversations_share_canonical_personal_namespace(self):
         first = self.service._scope("agent", "personal", self.trusted)
         self.trusted.ownership_context = {"id": "cctx-2", "owner_kind": "personal"}

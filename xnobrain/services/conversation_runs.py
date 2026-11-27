@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -39,6 +40,7 @@ from ..feature_flags import (
 from .base import ServiceError
 from .conversation_failure import conversation_failure
 
+_REVIEW_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="learning-review")
 TERMINAL_STATUSES = frozenset({"completed", "failed", "timed_out", "cancelled"})
 BACKGROUND_HINT = re.compile(
     r"\b(pdf|report|research|survey|workspace|paper|papers|kdd|neurips|nips|icml|iclr|acl|"
@@ -956,6 +958,11 @@ class ConversationRunService:
                             self.repository.put_conversation_run(record)
                         except (OSError, ValueError, TypeError, sqlite3.Error):
                             pass
+                        else:
+                            learning = getattr(self, "learning", None)
+                            if learning is not None and feature_enabled(FEATURE_AUTO_SELF_LEARNING):
+                                # Off the request path: a worker thread, never awaited.
+                                _REVIEW_POOL.submit(learning.review_after_run, dict(record))
         except TimeoutError as error:
             if initial.get("ui_assistance"):
                 self._mark_terminal(record, "timed_out", "layout assistance deadline exceeded")

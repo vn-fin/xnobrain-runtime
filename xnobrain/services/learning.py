@@ -107,32 +107,60 @@ class LearningService:
         marker = profile / ".community-profile-owner.json"
         if profile.is_symlink() or marker.is_symlink():
             raise ServiceError("agent ownership unavailable", status=403, code="learning_forbidden")
-        try:
-            owner = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            owner = None
-        if owner != PortabilityService.owner_record(trusted):
-            raise ServiceError("agent ownership unavailable", status=403, code="learning_forbidden")
+        # Only community-imported Agents carry an owner marker; when present it must match.
+        if marker.exists():
+            try:
+                owner = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                owner = None
+            if owner != PortabilityService.owner_record(trusted):
+                raise ServiceError(
+                    "agent ownership unavailable", status=403, code="learning_forbidden"
+                )
         ownership = getattr(trusted, "ownership_context", None) or {}
-        organization = str(getattr(trusted, "organization_id", "") or "")
         if context_id == "personal":
-            if organization or (ownership and ownership.get("owner_kind") != "personal"):
+            if ownership and ownership.get("owner_kind") != "personal":
                 raise ServiceError(
                     "context authority required", status=403, code="learning_forbidden"
                 )
-        elif context_id != f"organization:{organization}" or not organization:
-            raise ServiceError("context authority required", status=403, code="learning_forbidden")
-        elif ownership and (
-            ownership.get("owner_kind") != "organization"
-            or ownership.get("organization_id") != organization
-        ):
-            raise ServiceError("context authority required", status=403, code="learning_forbidden")
+        else:
+            organization = str(getattr(trusted, "organization_id", "") or "")
+            if (
+                not organization
+                or context_id != f"organization:{organization}"
+                or ownership.get("owner_kind") != "organization"
+                or ownership.get("organization_id") != organization
+            ):
+                raise ServiceError(
+                    "context authority required", status=403, code="learning_forbidden"
+                )
         self.platform.agents.describe_agent(agent_id, include_memory=False)
         return {
             "tenant_id": str(getattr(trusted, "tenant_id", "") or ""),
             "workspace_id": digest(str(self.platform.repository.data_dir)),
             "context_id": context_id,
             "subject": subject if context_id == "personal" else "",
+        }
+
+    def _capabilities(self) -> dict:
+        from ..integrations.learning import native_seams_installed
+
+        guard, resolvers = native_seams_installed()
+        reasons = [
+            reason
+            for ok, reason in (
+                (feature_enabled(FEATURE_AUTO_SELF_LEARNING), "feature_disabled"),
+                (guard, "native_review_guard_unavailable"),
+                (resolvers, "context_isolation_unavailable"),
+                (self.review_runner is not None, "review_runner_unavailable"),
+            )
+            if not ok
+        ]
+        return {
+            "available": not reasons,
+            "automatic_available": False,
+            "context_isolation_available": resolvers,
+            "reasons": [*reasons, "automatic_safety_gates_pending"],
         }
 
     def _present(self, settings: dict, root=None) -> dict:
@@ -153,10 +181,7 @@ class LearningService:
             **usage,
             "settings": settings,
             "capabilities": {
-                "available": False,
-                "automatic_available": False,
-                "context_isolation_available": False,
-                "reasons": ["source_admission_unavailable", "automatic_safety_gates_pending"],
+                **self._capabilities(),
                 "settings_revision": settings["revision"],
             },
         }
@@ -532,12 +557,14 @@ class LearningService:
         marker = self.store.read(
             self.platform.repository.profile_path(agent_id) / ".community-profile-owner.json"
         )
+        # Ordinary Agents have no marker: the verified scope subject is the owner.
+        owner = marker.get("subject") if isinstance(marker, dict) else scope.get("subject")
         if (
-            not isinstance(marker, dict)
+            not owner
             or run.get("agent_id") != agent_id
             or run.get("conversation_id") != session_id
             or run.get("status") != "completed"
-            or run.get("actor_user_id") != marker.get("subject")
+            or run.get("actor_user_id") != owner
             or run.get("actor_tenant_id") != scope.get("tenant_id")
             or expected_context != scope.get("context_id")
             or not isinstance(stored_context, dict)
@@ -556,6 +583,56 @@ class LearningService:
         ):
             raise ServiceError("source is ineligible", status=403, code="source_ineligible")
         return session_id, run_id
+
+    def review_after_run(self, record: dict) -> None:
+        """Foreground-run completion hook: admit and run a memory review when due.
+
+        Runs on a worker thread; every failure is swallowed so the reply is never affected.
+        """
+        from ..integrations.learning import user_turns_after
+
+        source = record.get("learning_source") or {}
+        if not feature_enabled(FEATURE_AUTO_SELF_LEARNING) or not source.get("chain_complete"):
+            return
+        review = None
+        try:
+            agent_id, session = record["agent_id"], str(record["conversation_id"])
+            scope = {
+                "tenant_id": str(record.get("actor_tenant_id") or ""),
+                "workspace_id": digest(str(self.platform.repository.data_dir)),
+                "context_id": "personal",
+                "subject": str(record.get("actor_user_id") or ""),
+            }
+            if self.context_id_of(record.get("ownership_context") or {}) != "personal":
+                return
+            root = self.store.scope_root(agent_id, scope, create=False)
+            settings = self.store.read(root / "settings.json", {}) if root.is_dir() else {}
+            if not settings.get("enabled") or not settings.get("memory", {}).get("enabled"):
+                return
+            count = int(source["snapshot_count"])
+            seen = self.reviews._registry(root)["high_water"]
+            profile = self.platform.repository.live_profile_path(agent_id)
+            interval = settings["cadence"]["memory_user_turn_interval"]
+            if user_turns_after(profile, session, seen) < interval:
+                return
+            review = self.reviews.trigger(
+                agent_id,
+                scope,
+                {
+                    "trigger": "memory",
+                    "session_id": session,
+                    "run_id": record["id"],
+                    "high_water": count,
+                    "snapshot_digest": source["snapshot_digest"],
+                },
+            )
+            if review.get("status") == "running":
+                self.run_review(agent_id, scope, review)
+        except Exception:  # noqa: BLE001 - learning must never affect the foreground run
+            return
+        finally:
+            if review and review.get("id"):
+                self.reviews._release(review["id"])
 
     def stage(self, agent_id, scope, review, proposal, files):
         """Stage a source-bound candidate; only trusted Runtime callers may call this."""

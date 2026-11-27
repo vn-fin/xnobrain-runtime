@@ -161,6 +161,36 @@ def install_knowledge_resolvers():
     install(run_agent, "build_skills_system_prompt", _prompt_dispatch)
 
 
+def native_seams_installed() -> tuple[bool, bool]:
+    """Whether the native review guard and the knowledge resolvers are installed."""
+    try:
+        from run_agent import AIAgent
+        from tools import memory_tool
+
+        return (
+            bool(getattr(AIAgent._spawn_background_review, "_xnobrain_learning_guard", False)),
+            bool(getattr(memory_tool.get_memory_dir, "_xnobrain_knowledge_resolver", False)),
+        )
+    except Exception:  # noqa: BLE001 - an unimportable engine means unavailable
+        return False, False
+
+
+def user_turns_after(profile: Path, session_id: str, count: int) -> int:
+    """User messages after the first `count` native rows of the session, read-only."""
+    database = profile / "state.db"
+    if not database.is_file() or database.is_symlink():
+        return 0
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return connection.execute(
+            "SELECT COUNT(*) FROM (SELECT role FROM messages WHERE session_id = ? "
+            "ORDER BY id ASC LIMIT -1 OFFSET ?) WHERE role = 'user'",
+            (session_id, int(count)),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+
 def transcript_fingerprint(profile: Path, session_id: str) -> tuple[int, str]:
     """Digest the complete native message rows without retaining their content.
 

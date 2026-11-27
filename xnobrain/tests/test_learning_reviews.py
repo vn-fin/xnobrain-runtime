@@ -267,3 +267,44 @@ class ReviewHookTests(unittest.TestCase):
         with self.assertRaises(ServiceError):
             asyncio.run(service.cancel_run("agent", "session", "run-1"))
         self.assertEqual(calls, [(("agent", "user_stop"), {"run_id": "run-1"})])
+
+
+class RunCompletionTriggerTests(ReviewRegistryTests):
+    def completed(self):
+        return {
+            "id": "run-1",
+            "agent_id": "agent",
+            "conversation_id": "session-1",
+            "actor_user_id": "owner",
+            "actor_tenant_id": "tenant",
+            "ownership_context": {"id": "cctx-1", "owner_kind": "personal"},
+            "learning_source": {
+                "chain_complete": True,
+                "snapshot_count": 12,
+                "snapshot_digest": "sha256:x",
+            },
+        }
+
+    def fire(self, turns=10):
+        self.service.platform.repository.live_profile_path = lambda agent: self.root
+        with (
+            patch("xnobrain.integrations.learning.user_turns_after", return_value=turns),
+            patch.object(self.service, "run_review") as run,
+        ):
+            self.service.review_after_run(self.completed())
+        return run
+
+    def test_review_runs_only_when_opted_in_and_due(self):
+        self.assertEqual(self.fire().call_count, 1)
+        self.assertEqual(self.fire(turns=3).call_count, 0)
+        self.service.update_settings(
+            "agent",
+            "personal",
+            {"expected_revision": 2, "idempotency_key": "off", "enabled": False},
+            self.trusted,
+        )
+        self.assertEqual(self.fire().call_count, 0)
+
+    def test_review_is_skipped_when_the_feature_flag_is_off(self):
+        with patch.dict("os.environ", {"FT_ENABLE_AUTO_SELF_LEARNING": "false"}):
+            self.assertEqual(self.fire().call_count, 0)
