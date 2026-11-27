@@ -30,6 +30,7 @@ from ..diagram_attachment import (
 )
 from ..feature_flags import (
     FEATURE_AGENT_CUSTOM_PAGE,
+    FEATURE_AUTO_SELF_LEARNING,
     FEATURE_UI_CUSTOMIZATION,
 )
 from ..feature_flags import (
@@ -417,7 +418,67 @@ class ConversationRunService:
                     "capabilities": list(capabilities),
                 },
             }
+            # Only a newly authorized, ordinary first-party run receives this
+            # host-owned provenance. Old records and other execution origins
+            # remain unknown; callers cannot supply this marker in the body.
+            if (
+                signed
+                and context.get("owner_kind") == "personal"
+                and context.get("payer_kind") == "personal"
+                and not context.get("organization_id")
+                and not context.get("sponsor_grant_id")
+                and not ui_assistance
+                and custom_page_datasets is None
+                and custom_page_action is None
+                and not custom_page_schedule
+            ):
+                record["learning_source"] = {
+                    "version": 1,
+                    "origin": "verified_first_party_conversation",
+                    "audience": "internal",
+                    "coverage": "submitted_user_text_only",
+                }
             payload = dict(body)
+            # Private execution bindings are created here, never accepted from
+            # a request body or a previous serialization.
+            for key in list(payload):
+                if key.startswith("_learning_"):
+                    payload.pop(key)
+            learning = getattr(self, "learning", None)
+            learning_scope_verified = False
+            if signed and learning is not None and feature_enabled(FEATURE_AUTO_SELF_LEARNING):
+                binding = learning.knowledge_binding(agent_id, context, trusted_context)
+                learning_scope_verified = learning.scope_verified(
+                    agent_id, context, trusted_context
+                )
+                if binding is not None:
+                    payload["_learning_binding"] = binding
+            if not learning_scope_verified:
+                record.pop("learning_source", None)
+            if record.get("learning_source"):
+                import sqlite3
+
+                from ..integrations.learning import transcript_fingerprint
+
+                try:
+                    count, fingerprint = transcript_fingerprint(profile, str(conversation_id))
+                    previous = self.repository.list_conversation_runs(
+                        agent_id, conversation_id, limit=1
+                    )
+                    prior = previous[0] if previous else None
+                    source = (prior or {}).get("learning_source") or {}
+                    chained = (not prior and count == 0) or (
+                        prior is not None
+                        and prior.get("status") == "completed"
+                        and prior.get("actor_user_id") == record["actor_user_id"]
+                        and prior.get("actor_tenant_id") == record["actor_tenant_id"]
+                        and source.get("chain_complete") is True
+                        and source.get("snapshot_count") == count
+                        and source.get("snapshot_digest") == fingerprint
+                    )
+                    record["learning_source"]["chain_input_valid"] = bool(chained)
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    record["learning_source"]["chain_input_valid"] = False
             payload["image_paths"] = image_paths
             payload.pop("_agent_maker_principal", None)
             if (
@@ -868,6 +929,28 @@ class ConversationRunService:
                         record = self._append(record, event)
                 if record.get("status") not in TERMINAL_STATUSES:
                     self._mark_terminal(record, "failed", "run ended without a completion event")
+                elif record.get("status") == "completed":
+                    source = record.get("learning_source") or {}
+                    if source.get("chain_input_valid") is True:
+                        import sqlite3
+
+                        from ..integrations.learning import transcript_fingerprint
+
+                        try:
+                            profile = self.repository.live_profile_path(record["agent_id"])
+                            count, fingerprint = transcript_fingerprint(
+                                profile, str(record["conversation_id"])
+                            )
+                            source = {
+                                **source,
+                                "chain_complete": True,
+                                "snapshot_count": count,
+                                "snapshot_digest": fingerprint,
+                            }
+                            record = {**record, "learning_source": source}
+                            self.repository.put_conversation_run(record)
+                        except (OSError, ValueError, TypeError, sqlite3.Error):
+                            pass
         except TimeoutError as error:
             if initial.get("ui_assistance"):
                 self._mark_terminal(record, "timed_out", "layout assistance deadline exceeded")

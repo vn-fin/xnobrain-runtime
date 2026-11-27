@@ -78,7 +78,4 @@ elif [[ -n "$key_file" ]]; then
   export RUNTIME_LLM_API_KEY
 fi
 
-if [[ -n "${RUNTIME_WORKSPACE_ID:-}" ]]; then
-  exec "$(dirname "$hermes")/python" -c 'from xnobrain.integrations.capacity_cli import main; main()' "$@"
-fi
-exec "$hermes" "$@"
+exec "$(dirname "$hermes")/python" -c 'from xnobrain.integrations.capacity_cli import main; main()' "$@"

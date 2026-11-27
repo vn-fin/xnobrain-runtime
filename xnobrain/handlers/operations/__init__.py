@@ -13,6 +13,7 @@ from .custom_page import operations as custom_page_operations
 from .extensions import operations as extensions_operations
 from .hosted import operations as hosted_operations
 from .kanban import operations as kanban_operations
+from .learning import operations as learning_operations
 from .marketplace import operations as marketplace_operations
 from .mcp import operations as mcp_operations
 from .organization_artifacts import operations as organization_artifacts_operations
@@ -44,6 +45,7 @@ OPERATION_GROUPS = (
     checkpoints_operations,
     conversations_operations,
     kanban_operations,
+    learning_operations,
     extensions_operations,
     organization_artifacts_operations,
     organization_connections_operations,

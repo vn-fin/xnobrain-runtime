@@ -1,0 +1,466 @@
+"""Agent learning policy and private settings."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import uuid
+from copy import deepcopy
+from typing import Any
+
+from ..feature_flags import FEATURE_AUTO_SELF_LEARNING
+from ..feature_flags import enabled as feature_enabled
+from ..repositories.learning import LearningRepository, digest
+from .base import ServiceError, iso
+from .portability import PortabilityService
+
+_DEFAULTS = {
+    "schema_version": 1,
+    "revision": 1,
+    "enabled": False,
+    "memory": {"enabled": True, "policy": "automatic"},
+    "skills": {"enabled": True, "policy": "automatic"},
+    "model": {"strategy": "inherit", "model_id": None},
+    "cadence": {
+        "strategy": "native",
+        "memory_user_turn_interval": 10,
+        "skills_model_iteration_interval": 10,
+    },
+    "limits": {
+        "max_review_iterations": 16,
+        "max_tokens_per_review": 100000,
+        "max_tokens_per_day": 200000,
+        "max_cost_usd_per_day": None,
+    },
+    "retention_days": 90,
+}
+
+
+class LearningService:
+    def __init__(self, platform: Any):
+        self.platform = platform
+        self.store = LearningRepository(platform.repository)
+
+    def _scope(self, agent_id: str, context_id: str, trusted: Any) -> dict[str, str]:
+        subject = str(getattr(trusted, "subject", "") or "").strip()
+        if not subject:
+            raise ServiceError(
+                "verified identity required", status=401, code="trusted_subject_required"
+            )
+        profile = self.platform.repository.profile_path(agent_id)
+        marker = profile / ".community-profile-owner.json"
+        if profile.is_symlink() or marker.is_symlink():
+            raise ServiceError("agent ownership unavailable", status=403, code="learning_forbidden")
+        try:
+            owner = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            owner = None
+        if owner != PortabilityService.owner_record(trusted):
+            raise ServiceError("agent ownership unavailable", status=403, code="learning_forbidden")
+        ownership = getattr(trusted, "ownership_context", None) or {}
+        organization = str(getattr(trusted, "organization_id", "") or "")
+        if context_id == "personal":
+            if organization or (ownership and ownership.get("owner_kind") != "personal"):
+                raise ServiceError(
+                    "context authority required", status=403, code="learning_forbidden"
+                )
+        elif context_id != f"organization:{organization}" or not organization:
+            raise ServiceError("context authority required", status=403, code="learning_forbidden")
+        elif ownership and (
+            ownership.get("owner_kind") != "organization"
+            or ownership.get("organization_id") != organization
+        ):
+            raise ServiceError("context authority required", status=403, code="learning_forbidden")
+        self.platform.agents.describe_agent(agent_id, include_memory=False)
+        return {
+            "tenant_id": str(getattr(trusted, "tenant_id", "") or ""),
+            "workspace_id": digest(str(self.platform.repository.data_dir)),
+            "context_id": context_id,
+            "subject": subject if context_id == "personal" else "",
+        }
+
+    def _present(self, settings: dict) -> dict:
+        return {
+            "settings": settings,
+            "capabilities": {
+                "available": False,
+                "automatic_available": False,
+                "context_isolation_available": False,
+                "reasons": ["source_admission_unavailable", "automatic_safety_gates_pending"],
+                "settings_revision": settings["revision"],
+            },
+        }
+
+    def namespace_active(self, agent_id, scope):
+        """True only while learning is enabled; a disabled Agent keeps native paths."""
+        root = self.store.scope_root(agent_id, scope, create=False)
+        if not root.is_dir():
+            return False
+        with self.platform.repository._lock:
+            self._recover_settings(root)
+            marker = self.store.read(root / "namespace.json")
+            settings = self.store.read(root / "settings.json", {})
+            return (
+                isinstance(marker, dict)
+                and marker.get("schema_version") == 1
+                and settings.get("enabled") is True
+            )
+
+    @staticmethod
+    def context_id_of(context):
+        """Canonical learning context: one per Personal or Organization, never per conversation."""
+        if context.get("owner_kind") == "personal":
+            return "personal"
+        return "organization:" + str(context.get("organization_id") or "")
+
+    def scope_verified(self, agent_id, context, trusted):
+        try:
+            self._scope(agent_id, self.context_id_of(context), trusted)
+        except ServiceError:
+            return False
+        return True
+
+    def knowledge_binding(self, agent_id, context, trusted):
+        """Return the context's knowledge binding, or None to keep native paths."""
+        from ..integrations.learning import KnowledgeBinding
+
+        if not feature_enabled(FEATURE_AUTO_SELF_LEARNING):
+            return None
+        try:
+            scope = self._scope(agent_id, self.context_id_of(context), trusted)
+        except ServiceError:
+            return None
+        if not self.namespace_active(agent_id, scope):
+            return None
+        return KnowledgeBinding(self.store.scope_root(agent_id, scope))
+
+    def _recover_settings(self, root):
+        journal = self.store.read(root / "settings-journal.json")
+        if journal is not None:
+            name = journal.get("receipt_name", "")
+            if (
+                len(name) != 69
+                or not name.endswith(".json")
+                or any(char not in "0123456789abcdef" for char in name[:-5])
+            ):
+                raise ServiceError("invalid learning journal", status=409, code="recovery_required")
+            if journal["settings"].get("enabled"):
+                self.store.write(root / "namespace.json", {"schema_version": 1})
+            self.store.write(root / "settings.json", journal["settings"])
+            self.store.write(
+                root / "settings-receipts" / journal["receipt_name"], journal["receipt"]
+            )
+            (root / "settings-journal.json").unlink()
+            self.platform.repository._sync_dir(root)
+
+    def get_settings(self, agent_id: str, context_id: str, trusted: Any) -> dict:
+        scope = self._scope(agent_id, context_id, trusted)
+        root = self.store.scope_root(agent_id, scope)
+        with self.platform.repository._lock:
+            self._recover_settings(root)
+            return self._present(self.store.read(root / "settings.json", deepcopy(_DEFAULTS)))
+
+    def update_settings(self, agent_id: str, context_id: str, body: dict, trusted: Any) -> dict:
+        scope = self._scope(agent_id, context_id, trusted)
+        root = self.store.scope_root(agent_id, scope)
+        fingerprint = digest(body)
+        key = digest(body["idempotency_key"]).split(":", 1)[1]
+        with self.platform.repository._lock:
+            self._recover_settings(root)
+            receipt_path = root / "settings-receipts" / f"{key}.json"
+            if receipt_path.parent.is_symlink():
+                raise ServiceError("invalid learning storage", status=409, code="recovery_required")
+            receipt = self.store.read(receipt_path)
+            if receipt:
+                if receipt["fingerprint"] != fingerprint:
+                    raise ServiceError(
+                        "idempotency conflict", status=409, code="idempotency_conflict"
+                    )
+                return receipt["result"]
+            current = self.store.read(root / "settings.json", deepcopy(_DEFAULTS))
+            if current["revision"] != body["expected_revision"]:
+                raise ServiceError("revision conflict", status=409, code="revision_conflict")
+            updated = deepcopy(current)
+            for name, value in body.items():
+                if name in {"expected_revision", "idempotency_key"}:
+                    continue
+                if value is None or (
+                    isinstance(value, dict)
+                    and any(
+                        item is None
+                        for key, item in value.items()
+                        if key not in {"model_id", "max_cost_usd_per_day"}
+                    )
+                ):
+                    raise ServiceError(
+                        "invalid settings", status=422, code="invalid_learning_settings"
+                    )
+                if isinstance(value, dict):
+                    updated[name].update(value)
+                else:
+                    updated[name] = value
+            if updated["enabled"] and not (
+                updated["memory"]["enabled"] or updated["skills"]["enabled"]
+            ):
+                raise ServiceError(
+                    "a subsystem must be enabled", status=422, code="invalid_learning_settings"
+                )
+            if updated["enabled"] and any(
+                updated[name]["enabled"] and updated[name]["policy"] == "automatic"
+                for name in ("memory", "skills")
+            ):
+                raise ServiceError(
+                    "automatic is unavailable", status=503, code="learning_capability_unavailable"
+                )
+            if (
+                updated["model"]["strategy"] != "inherit"
+                or updated["model"]["model_id"] is not None
+            ):
+                raise ServiceError(
+                    "model authorization unavailable",
+                    status=503,
+                    code="learning_capability_unavailable",
+                )
+            if updated["limits"]["max_cost_usd_per_day"] is not None:
+                raise ServiceError(
+                    "cost enforcement unavailable",
+                    status=503,
+                    code="budget_enforcement_unavailable",
+                )
+            if updated["limits"]["max_tokens_per_day"] < updated["limits"]["max_tokens_per_review"]:
+                raise ServiceError(
+                    "invalid token limits", status=422, code="invalid_learning_settings"
+                )
+            if updated["cadence"]["strategy"] == "native" and (
+                updated["cadence"]["memory_user_turn_interval"] != 10
+                or updated["cadence"]["skills_model_iteration_interval"] != 10
+            ):
+                raise ServiceError(
+                    "invalid native cadence", status=422, code="invalid_learning_settings"
+                )
+            updated["revision"] += 1
+            self.store.write(root / "settings-snapshots" / f"{current['revision']}.json", current)
+            result = self._present(updated)
+            receipt = {"fingerprint": fingerprint, "result": result}
+            self.store.write(
+                root / "settings-journal.json",
+                {
+                    "settings": updated,
+                    "receipt_name": receipt_path.name,
+                    "receipt": receipt,
+                },
+            )
+            self._recover_settings(root)
+            return result
+
+    def _record(self, root, kind, identifier):
+        prefix = {"reviews": "lr_", "proposals": "lp_"}[kind]
+        self.platform.repository._id(identifier, "learning id")
+        if not identifier.startswith(prefix):
+            raise ServiceError("learning record not found", status=404, code="learning_not_found")
+        directory = root / kind
+        path = directory / identifier
+        if directory.is_symlink() or path.is_symlink():
+            raise ServiceError("learning record not found", status=404, code="learning_not_found")
+        record = self.store.read(path / "record.json")
+        if not isinstance(record, dict):
+            raise ServiceError("learning record not found", status=404, code="learning_not_found")
+        return record
+
+    @staticmethod
+    def _public_record(record):
+        fields = {
+            "id",
+            "schema_version",
+            "revision",
+            "agent_id",
+            "context_id",
+            "review_id",
+            "source_session_id",
+            "source_run_id",
+            "source_message_ids",
+            "trigger",
+            "status",
+            "created_at",
+            "updated_at",
+            "completed_at",
+            "subsystem",
+            "proposal_ids",
+            "usage",
+            "reason_code",
+            "candidate_digest",
+            "baseline_manifest_digest",
+            "checks_digest",
+            "checks",
+            "risk",
+            "rationale",
+            "decision",
+            "outcome",
+            "action",
+            "proposal_id",
+            "undo_available",
+            "undo_expires_at",
+            "manifest_summary",
+            "settings_revision",
+        }
+        return {key: value for key, value in record.items() if key in fields}
+
+    def list_records(self, agent_id, context_id, kind, query, trusted):
+        scope = self._scope(agent_id, context_id, trusted)
+        root = self.store.scope_root(agent_id, scope)
+        try:
+            limit = int(query.get("limit", 20))
+        except (TypeError, ValueError) as error:
+            raise ServiceError(
+                "invalid limit", status=422, code="invalid_learning_settings"
+            ) from error
+        if not 1 <= limit <= 100:
+            raise ServiceError("invalid limit", status=422, code="invalid_learning_settings")
+        directory = root / kind
+        if directory.is_symlink():
+            raise ServiceError("invalid learning storage", status=409, code="recovery_required")
+        records = []
+        with self.platform.repository._lock:
+            if directory.exists():
+                for child in directory.iterdir():
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    record = self.store.read(child / "record.json")
+                    if isinstance(record, dict):
+                        if any(
+                            query.get(key) and record.get(key) != query.get(key)
+                            for key in ("status", "subsystem", "outcome")
+                        ):
+                            continue
+                        records.append(self._public_record(record))
+        records.sort(
+            key=lambda value: (value.get("created_at", ""), value.get("id", "")), reverse=True
+        )
+        cursor = query.get("cursor")
+        if cursor:
+            indices = [i for i, record in enumerate(records) if record.get("id") == cursor]
+            if not indices:
+                raise ServiceError("invalid cursor", status=422, code="invalid_learning_settings")
+            records = records[indices[0] + 1 :]
+        items = records[:limit]
+        return {"items": items, "next_cursor": items[-1]["id"] if len(records) > limit else None}
+
+    def get_record(self, agent_id, context_id, kind, identifier, trusted):
+        scope = self._scope(agent_id, context_id, trusted)
+        root = self.store.scope_root(agent_id, scope)
+        with self.platform.repository._lock:
+            return self._public_record(self._record(root, kind, identifier))
+
+    def stage(self, agent_id, scope, review, proposal, files):
+        """Stage a source-bound candidate; only trusted Runtime callers may call this."""
+        from .learning_safety import check_candidates
+
+        subsystem = proposal.get("subsystem")
+        if subsystem != "memory":
+            raise ServiceError(
+                "skill provenance unavailable", status=503, code="learning_capability_unavailable"
+            )
+        if not isinstance(files, dict):
+            raise ServiceError("invalid candidate", status=422, code="invalid_learning_candidate")
+        check_candidates(subsystem, files)
+        session_id = review.get("source_session_id")
+        run_id = review.get("source_run_id")
+        run = self.platform.repository.get_conversation_run(agent_id, session_id, run_id)
+        source = run.get("learning_source") or {}
+        context = run.get("ownership_context") or {}
+        stored_context = self.platform.repository.get_conversation_context(
+            self.platform.repository.live_profile_path(agent_id), session_id
+        )
+        expected_context = self.context_id_of(context)
+        marker = self.store.read(
+            self.platform.repository.profile_path(agent_id) / ".community-profile-owner.json"
+        )
+        if (
+            not isinstance(marker, dict)
+            or run.get("agent_id") != agent_id
+            or run.get("conversation_id") != session_id
+            or run.get("status") != "completed"
+            or run.get("actor_user_id") != marker.get("subject")
+            or run.get("actor_tenant_id") != scope.get("tenant_id")
+            or expected_context != scope.get("context_id")
+            or not isinstance(stored_context, dict)
+            or stored_context.get("state") != "active"
+            or stored_context.get("legacy_backfill") is True
+            or stored_context.get("actor_user_id") != run.get("actor_user_id")
+            or stored_context.get("actor_tenant_id") != run.get("actor_tenant_id")
+            or stored_context.get("id") != context.get("id")
+            or stored_context.get("owner_kind") != context.get("owner_kind")
+            or stored_context.get("organization_id") != context.get("organization_id")
+            or review.get("snapshot_digest") != source.get("snapshot_digest")
+            or not source.get("snapshot_digest")
+            or source.get("origin") != "verified_first_party_conversation"
+            or source.get("audience") != "internal"
+            or source.get("chain_complete") is not True
+        ):
+            raise ServiceError("source is ineligible", status=403, code="source_ineligible")
+        root = self.store.scope_root(agent_id, scope)
+        with self.platform.repository._lock:
+            self._recover_settings(root)
+            settings = self.store.read(root / "settings.json", deepcopy(_DEFAULTS))
+            if not settings["enabled"] or not settings[subsystem]["enabled"]:
+                raise ServiceError("learning disabled", status=409, code="policy_changed")
+            baseline = {}
+            for relative in files:
+                target = root / "knowledge" / relative
+                part = root
+                for component in ("knowledge", *relative.split("/")):
+                    part = part / component
+                    if part.is_symlink():
+                        raise ServiceError("unsafe target", status=403, code="protected_target")
+                if target.exists():
+                    if not target.is_file() or target.stat().st_nlink != 1:
+                        raise ServiceError("unsafe target", status=403, code="protected_target")
+                    baseline[relative] = base64.b64encode(target.read_bytes()).decode("ascii")
+                else:
+                    baseline[relative] = None
+            baseline_content = {
+                key: base64.b64decode(value) for key, value in baseline.items() if value is not None
+            }
+            if baseline_content:
+                check_candidates(subsystem, baseline_content)
+            review_id = "lr_" + uuid.uuid4().hex
+            proposal_id = "lp_" + uuid.uuid4().hex
+            content = {key: base64.b64encode(value).decode("ascii") for key, value in files.items()}
+            checks = [{"check_id": "mandatory-safety", "checker_version": "v1", "result": "pass"}]
+            record = {
+                "id": proposal_id,
+                "review_id": review_id,
+                "schema_version": 1,
+                "revision": 1,
+                "agent_id": agent_id,
+                "context_id": scope["context_id"],
+                "subsystem": subsystem,
+                "status": "pending_review",
+                "created_at": iso(),
+                "settings_revision": settings["revision"],
+                "candidate_digest": digest(content),
+                "baseline_manifest_digest": digest(baseline),
+                "checks": checks,
+                "checks_digest": digest(checks),
+                "source_session_id": session_id,
+                "source_run_id": run_id,
+            }
+            staging = root / (".proposal-" + uuid.uuid4().hex)
+            target = root / "proposals" / proposal_id
+            try:
+                staging.mkdir(mode=0o700)
+                self.store.write(staging / "record.json", record)
+                self.store.write(
+                    staging / "candidate.json", {"files": content, "baseline": baseline}
+                )
+                target.parent.mkdir(mode=0o700, exist_ok=True)
+                if target.parent.is_symlink():
+                    raise ServiceError("unsafe storage", status=409, code="recovery_required")
+                os.replace(staging, target)
+                self.platform.repository._sync_dir(target.parent)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging)
+            return self._public_record(record)

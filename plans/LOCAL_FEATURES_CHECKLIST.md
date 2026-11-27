@@ -39,6 +39,8 @@ workspace files, portable bundles. See `xnobrain/routes/setup.py` for the curren
 
 ## Plan documents
 
+[015 — Auto Self-learning V1](015_auto_self_learning/README.md): proposed design and delivery checklist; not implemented.
+
 | # | Plan | Priority | Depends on | Docs |
 |---|------|----------|-----------|------|
 | 005 | **Messaging channels** (Telegram/Discord/Slack/WhatsApp/Signal via the gateway) | P1 | — | [README](005_messaging_channels/README.md) · [findings](005_messaging_channels/findings.md) · [architecture](005_messaging_channels/architecture.md) · [approaches](005_messaging_channels/approaches.md) · [implementation](005_messaging_channels/implementation.md) · [validation](005_messaging_channels/validation.md) |

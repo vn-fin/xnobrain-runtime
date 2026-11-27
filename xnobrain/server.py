@@ -23,6 +23,10 @@ def create_app():
     from .integrations.code_tools import install_code_tools
 
     install_code_tools()
+    from .integrations.learning import install_knowledge_resolvers, install_native_review_guard
+
+    install_native_review_guard()
+    install_knowledge_resolvers()
     from hermes_cli.web_server import app
 
     from .app import XNOBrainApplication

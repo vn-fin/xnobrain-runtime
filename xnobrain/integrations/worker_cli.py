@@ -70,6 +70,9 @@ def main():
     from .code_tools import install_code_tools
 
     install_code_tools()
+    from .learning import install_native_review_guard
+
+    install_native_review_guard()
     if "--xnobrain-input-stdin" in sys.argv:
         sys.argv.remove("--xnobrain-input-stdin")
         # Keep large Teams prompts out of OS argv (E2BIG) and process listings.

@@ -52,7 +52,8 @@ class RunAdmissionService:
         from ..integrations.run_admission import requires_immediate
 
         private = dict(payload)
-        for name in ("_agent_maker_principal", "_custom_page_principal"):
+        # Process-local bindings are never persisted; dispatch derives them again.
+        for name in ("_agent_maker_principal", "_custom_page_principal", "_learning_binding"):
             private.pop(name, None)
         private["principal"] = (
             asdict(trusted) if isinstance(trusted, TrustedRequestContext) else None
@@ -375,6 +376,14 @@ class RunAdmissionService:
         principal = payload.pop("principal", None)
         trusted = TrustedRequestContext(**principal) if principal else None
         self._validate(record, payload, trusted)
+        payload.pop("_learning_binding", None)
+        learning = getattr(self.runs, "learning", None)
+        if trusted is not None and learning is not None:
+            binding = learning.knowledge_binding(
+                record["agent_id"], record.get("ownership_context") or {}, trusted
+            )
+            if binding is not None:
+                payload["_learning_binding"] = binding
         if self.runs.analytics is not None:
             from ..integrations.accounting_context import accounting_enabled
 

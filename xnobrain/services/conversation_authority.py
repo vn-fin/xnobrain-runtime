@@ -85,5 +85,5 @@ def public_run(record):
     return {
         key: value
         for key, value in record.items()
-        if key not in {"actor_user_id", "actor_tenant_id"}
+        if key not in {"actor_user_id", "actor_tenant_id", "learning_source"}
     }

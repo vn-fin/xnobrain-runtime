@@ -36,6 +36,7 @@ from .errors import EXPECTED_ERRORS
 from .helpers import MemoryCache
 from .hosted import HostedRuntimeService
 from .kanban import KanbanService
+from .learning import LearningService
 from .marketplace import MarketplaceService
 from .mcp import MCPService
 from .organization_artifacts import OrganizationArtifactsServiceMixin
@@ -115,12 +116,14 @@ class PlatformService(
 
         self.analytics = AnalyticsService(agents, router, repository)
         self.agent_api = AgentAPIService(self)
+        self.learning = LearningService(self)
         self.skill_optimizations = SkillOptimizationService(self)
         self.skill_doctor = SkillDoctorService(self)
         from .blends import BlendService
 
         self.blends = BlendService(router)
         self.conversation_runs = ConversationRunService(repository, agents, self.analytics)
+        self.conversation_runs.learning = self.learning
         from .agent_maker import AgentMakerService
 
         self.agent_maker = AgentMakerService(self)

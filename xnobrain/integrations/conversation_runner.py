@@ -334,6 +334,7 @@ class ConversationRunnerMixin:
             "requested_skills": normalized_skills,
             "work_context_id": str((body.get("ownership_context") or {}).get("id") or "personal"),
             "ownership_context": dict(body.get("ownership_context") or {}),
+            "_learning_binding": body.get("_learning_binding"),
             "_xno_data_grant": body.get("_xno_data_grant"),
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
@@ -1526,21 +1527,29 @@ class ConversationRunnerMixin:
                                 status=409,
                                 code="custom_page_revision_conflict",
                             )
-                if accounting:
-                    headers = accounting["headers"]
-                    with (
-                        inference_accounting(
-                            accounting["binding"],
-                            headers.get("X-GoRouter-Conversation-Id", ""),
-                            headers.get("X-GoRouter-Run-Id", ""),
-                            headers.get("X-GoRouter-Parent-Run-Id", ""),
-                        ),
-                        conversation_profile_scope(profile_dir),
-                    ):
-                        yield
-                else:
-                    with conversation_profile_scope(profile_dir):
-                        yield
+                from contextlib import ExitStack
+
+                from .learning import KnowledgeBinding, knowledge_scope
+
+                binding = prepared.get("_learning_binding")
+                with ExitStack() as knowledge:
+                    if isinstance(binding, KnowledgeBinding):
+                        knowledge.enter_context(knowledge_scope(binding.root))
+                    if accounting:
+                        headers = accounting["headers"]
+                        with (
+                            inference_accounting(
+                                accounting["binding"],
+                                headers.get("X-GoRouter-Conversation-Id", ""),
+                                headers.get("X-GoRouter-Run-Id", ""),
+                                headers.get("X-GoRouter-Parent-Run-Id", ""),
+                            ),
+                            conversation_profile_scope(profile_dir),
+                        ):
+                            yield
+                    else:
+                        with conversation_profile_scope(profile_dir):
+                            yield
             finally:
                 if lease is not None:
                     lease.close()

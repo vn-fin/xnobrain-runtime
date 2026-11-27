@@ -1,0 +1,70 @@
+# Auto Self-learning V1 — delivery checklist
+
+Date: 2026-11-27. **Documentation complete; implementation/acceptance open.**
+`[x]` applies only to the scope/layer supported by evidence. Source-tested does not
+mean deployed. Acceptance: [validation](validation.md).
+Tasks: [implementation](implementation.md).
+
+## Documentation and foundation
+
+- [x] User specification mapped to R01–R18; latest policy explicitly supersedes the earlier recommendation.
+- [x] Indexed requirements/architecture/contract/security/UI/implementation/validation/runbook package.
+- [x] Findings record verified engine pin/native primitives, 52 passing foundation checks and explicit limitations.
+- [x] Documentation checks: valid local links, R01–R18 acceptance mapping, clean `git diff --check`; no application tests run.
+- [ ] Relevant probes promoted into maintained Runtime source tests on the current pin (T01).
+- [ ] Runtime adapter, APIs and context-local knowledge implemented.
+- [ ] UI/Control/Router consumer compatibility demonstrated.
+- [ ] Automatic safety/quality gates signed off; Automatic enabled as first-opt-in default.
+- [ ] Remote deployment explicitly requested and separately evidenced, outside this documentation task.
+
+## Acceptance by layer
+
+`Open` means not accepted. `N/A` requires a reason and reviewer; never omit a column.
+
+| Acceptance | Task | Source/unit | Authenticated functional/API | Browser | Failure/recovery | Compatibility |
+| --- | --- | --- | --- | --- | --- | --- |
+| A01 defaults/opt-in | T01,T02 | Open | Open | Open | Open | Open |
+| A02 cadence/no-op | T01,T04,T05 | Open | Open | Open | Open | Open |
+| A03 source eligibility | T03,T05 | Open | Open | Open | Open | Open |
+| A04 Agent/context isolation | T03,T07 | Open | Open | Open | Open | Open |
+| A05 staging/fail-closed | T05,T07 | Open | Open | Open | Open | Open |
+| A06 safety/protected targets | T03,T05 | Open | Open | Open | Open | Open |
+| A07 evidence/risk/quality | T05,T10 | Open | Open | Open | Open | Open |
+| A08 independent policies | T02,T08,T10 | Open | Open | Open | Open | Open |
+| A09 transactions/CAS | T07 | Open | Open | Open | Open | Open |
+| A10 review authorization | T08,T10 | Open | Open | Open | Open | Open |
+| A11 Undo | T07,T08 | Open | Open | Open | Open | Open |
+| A12 lifecycle | T04 | Open | Open | Open | Open | Open |
+| A13 routing/usage | T06 | Open | Open | Open | Open | Open |
+| A14 budget | T06,T10 | Open | Open | Open | Open | Open |
+| A15 history/privacy/retention | T08 | Open | Open | Open | Open | Open |
+| A16 Learning UI | T09 | Open | Open | Open | Open | Open |
+| A17 rollout/regression | T01–T11 | Open | Open | Open | Open | Open |
+| A18 Automatic release gate | T11 | Open | Open | Open | Open | Open |
+
+## Release blockers and dependency gates
+
+- [ ] T01: safe native spawn/staging/dispatch/source-filter seams enforced without a core fork.
+- [ ] T03: context-local reads/discovery/writes across foreground/review/Doctor; no leaking legacy fallback.
+- [ ] T03: trusted internal/external audience classification from the correct authority, not role/platform inference.
+- [ ] T05: mandatory secret/injection/skill-scanner coverage, versions and fail-closed behavior.
+- [ ] T06: child-wrapper composition, Router outbound accounting, independent durable usage and enforceable caps.
+- [ ] T07: FT0004 Memory/reference manifests, shared writer locks and crash-safe recovery.
+- [ ] T08: export/import/clone/delete/retention exclusions and backup verification.
+- [ ] T10: internal Automatic authorization without bypassing FT0004 human APIs.
+- [ ] T11: representative quality/cost evidence; missing task evaluators reflected as pending/unavailable.
+
+## Open dependencies, not blockers to documentation completion
+
+| Dependency | Owner / resolution |
+| --- | --- |
+| Javis repository/commit/license not supplied | No V1 dependency on Javis; inspect/reuse only after source and license verification |
+| Native context-injection/spawn seams not fully compatibility-tested | Runtime T01/T03; capability unavailable if safe enforcement is impossible |
+| Trusted audience producer not finalized in code | Control/channel adapter plus Runtime T03; unknown remains ineligible |
+| Context overlays and FT0004 extensions absent | Runtime T03/T07; isolation/Undo cannot be marked complete |
+| Initial token ceilings not benchmarked | Runtime T06/T11; reduce caps during preview and measure before stable |
+
+Completing Runtime documentation does not require allocating a new feature ID or
+changing the canonical workspace registry. At cross-repository delivery, update
+that registry/master checklist under a separately allocated ID; do not collide
+with FT0015.

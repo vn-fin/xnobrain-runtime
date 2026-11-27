@@ -9,6 +9,7 @@ from ..feature_flags import (
     FEATURE_AGENT_CUSTOM_PAGE,
     FEATURE_AGENT_EXTENSIONS,
     FEATURE_AGENT_PORTABILITY,
+    FEATURE_AUTO_SELF_LEARNING,
     FEATURE_UI_CUSTOMIZATION,
 )
 from ..feature_flags import (
@@ -29,6 +30,7 @@ from . import (
     extensions,
     hosted,
     kanban,
+    learning,
     marketplace,
     mcp,
     organization_artifacts,
@@ -87,6 +89,8 @@ BASE_ROUTE_GROUPS = (
 def route_groups() -> tuple[tuple[Route, ...], ...]:
     """Resolve startup routes from deployment flags; disabled routes are absent."""
     optional = ()
+    if feature_enabled(FEATURE_AUTO_SELF_LEARNING):
+        optional += (learning.ROUTES,)
     if feature_enabled(FEATURE_AGENT_CUSTOM_PAGE):
         optional += (custom_page.ROUTES,)
     if feature_enabled(FEATURE_UI_CUSTOMIZATION):

@@ -1,0 +1,224 @@
+"""Fail-closed boundary for native background knowledge reviews.
+
+The native worker can write directly to profile memory and skills.  Until the
+context-aware reader, staging and authorization contracts are implemented,
+none of its spawn paths are safe to expose in a shared Runtime process.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
+from pathlib import Path
+
+
+def install_native_review_guard(agent_class=None):
+    """Block native review spawning, including explicit and delegated paths.
+
+    Patch the class rather than a single foreground instance: native child and
+    CLI agents can otherwise reach the same method independently.  No process
+    environment or shared profile settings are changed.
+    """
+    if agent_class is None:
+        from run_agent import AIAgent
+
+        agent_class = AIAgent
+    original = getattr(agent_class, "_spawn_background_review", None)
+    if original is None:
+        # A missing seam cannot be treated as proof that a future engine is safe.
+        raise RuntimeError("native learning review guard unavailable")
+    if getattr(original, "_xnobrain_learning_guard", False):
+        return
+
+    def blocked_review(self, *args, **kwargs):
+        return None
+
+    blocked_review._xnobrain_learning_guard = True
+    agent_class._spawn_background_review = blocked_review
+
+
+# Resolvers are permanently installed but select a root only in an explicitly
+# bound execution context. Unbound native callers retain their usual behavior.
+@dataclass(frozen=True)
+class KnowledgeBinding:
+    """Internal-only value built after trusted scope authorization."""
+
+    root: Path
+
+
+_knowledge_root = ContextVar("xnobrain_learning_knowledge_root", default=None)
+
+
+@contextmanager
+def knowledge_scope(context_root):
+    """Bind a server-derived context root for one execution context."""
+    root = Path(context_root)
+    if not root.is_absolute():
+        raise ValueError("knowledge root must be absolute")
+    token = _knowledge_root.set(root / "knowledge")
+    try:
+        yield
+    finally:
+        _knowledge_root.reset(token)
+
+
+def _path_dispatch(original, suffix):
+    @wraps(original)
+    def resolve(*args, **kwargs):
+        root = _knowledge_root.get()
+        if root is None:
+            return original(*args, **kwargs)
+        return root.joinpath(*suffix)
+
+    resolve._xnobrain_knowledge_resolver = True
+    return resolve
+
+
+def _empty_external_dispatch(original):
+    @wraps(original)
+    def resolve(*args, **kwargs):
+        if _knowledge_root.get() is not None:
+            # External paths have no verified context ownership. They must be
+            # explicitly classified before they can enter a learned index.
+            return []
+        return original(*args, **kwargs)
+
+    resolve._xnobrain_knowledge_resolver = True
+    return resolve
+
+
+def _lookup_dispatch(original):
+    @wraps(original)
+    def normalize(identifier, *args, **kwargs):
+        root = _knowledge_root.get()
+        if root is None:
+            return original(identifier, *args, **kwargs)
+        value = str(identifier or "").strip()
+        path = Path(value)
+        if not value:
+            return ""
+        if not path.is_absolute():
+            return value.lstrip("/")
+        try:
+            return str(path.relative_to(root / "skills" / "custom"))
+        except ValueError:
+            return ""
+
+    normalize._xnobrain_knowledge_resolver = True
+    return normalize
+
+
+def _prompt_dispatch(original):
+    @wraps(original)
+    def build(*args, **kwargs):
+        root = _knowledge_root.get()
+        if root is not None:
+            # An explicit override makes native code temporarily replace the
+            # profile home, changing config lookup. Use its dynamic resolver
+            # instead, which is context-local while this scope is bound.
+            if len(args) >= 4:
+                args = (*args[:3], None, *args[4:])
+            else:
+                kwargs["skills_dir_override"] = None
+        return original(*args, **kwargs)
+
+    build._xnobrain_knowledge_resolver = True
+    return build
+
+
+def install_knowledge_resolvers():
+    """Install task-local dispatch at the pinned engine's dynamic seams.
+
+    Binding is deliberately separate from installation: callers must authorize
+    scope and ensure every consumer is compatible before entering the scope.
+    """
+    import run_agent
+    from agent import prompt_builder, skill_utils
+    from tools import memory_tool, skill_manager_tool, skills_tool
+
+    def install(module, name, factory):
+        original = getattr(module, name)
+        if not getattr(original, "_xnobrain_knowledge_resolver", False):
+            setattr(module, name, factory(original))
+
+    install(memory_tool, "get_memory_dir", lambda value: _path_dispatch(value, ("memories",)))
+    for module, name in (
+        (skills_tool, "_skills_dir"),
+        (skill_manager_tool, "_skills_dir"),
+        (skill_utils, "get_skills_dir"),
+        (prompt_builder, "get_skills_dir"),
+    ):
+        install(module, name, lambda value: _path_dispatch(value, ("skills", "custom")))
+    install(skill_utils, "get_external_skills_dirs", _empty_external_dispatch)
+    install(skill_utils, "normalize_skill_lookup_name", _lookup_dispatch)
+    # system_prompt calls the alias imported by run_agent, not the definition.
+    install(run_agent, "build_skills_system_prompt", _prompt_dispatch)
+
+
+def transcript_fingerprint(profile: Path, session_id: str) -> tuple[int, str]:
+    """Digest the complete native message rows without retaining their content.
+
+    Errors are propagated so an unreadable or unrecognized database cannot be
+    confused with an empty, trusted conversation.
+    """
+    database = profile / "state.db"
+    if not database.is_file() or database.is_symlink():
+        raise ValueError("session database unavailable")
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,)
+        ).fetchall()
+        payload = json.dumps(
+            [dict(row) for row in rows],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return len(rows), "sha256:" + hashlib.sha256(payload).hexdigest()
+    finally:
+        connection.close()
+
+
+def snapshot_knowledge(knowledge: Path) -> dict[str, bytes]:
+    """Read bounded regular files without following links inside knowledge.
+
+    Callers must hold the context mutation fence while taking this snapshot.
+    """
+    import os
+    import stat
+
+    if not knowledge.exists():
+        return {}
+    if knowledge.is_symlink() or not knowledge.is_dir():
+        raise ValueError("invalid knowledge root")
+    result = {}
+    total = 0
+    for directory, dirs, files, descriptor in os.fwalk(knowledge, follow_symlinks=False):
+        for name in dirs:
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("invalid knowledge directory")
+        for name in files:
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 200 * 1024:
+                raise ValueError("invalid knowledge file")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+            with os.fdopen(fd, "rb") as stream:
+                data = stream.read(200 * 1024 + 1)
+            if len(data) > 200 * 1024:
+                raise ValueError("knowledge file too large")
+            total += len(data)
+            if total > 1024 * 1024 or len(result) >= 20:
+                raise ValueError("knowledge snapshot too large")
+            ref = (Path(directory) / name).relative_to(knowledge).as_posix()
+            if not (ref.startswith("memories/") or ref.startswith("skills/custom/")):
+                raise ValueError("invalid knowledge target")
+            result[ref] = data
+    return result
