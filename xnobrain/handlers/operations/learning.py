@@ -36,4 +36,28 @@ def operations(handler, request, body):
             "learning record retrieved",
             200,
         )
+    record_id = request.path_params.get("record_id")
+    proposals = handler.service.learning.proposals
+    for name, call in (
+        ("diff", proposals.diff),
+        ("sources", proposals.sources),
+    ):
+        result[f"learning_proposals_{name}"] = (
+            lambda call=call: call(agent_id, context_id, record_id, trusted),
+            "learning proposal retrieved",
+            200,
+        )
+    for name in ("approve", "reject", "undo"):
+        result[f"learning_proposals_{name}"] = (
+            lambda name=name: getattr(proposals, name)(
+                agent_id, context_id, record_id, body, trusted
+            ),
+            f"learning proposal {name} recorded",
+            200,
+        )
+    result["learning_reviews_cancel"] = (
+        lambda: proposals.cancel_review(agent_id, context_id, record_id, trusted),
+        "learning review cancelled",
+        200,
+    )
     return result

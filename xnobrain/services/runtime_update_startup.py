@@ -105,6 +105,7 @@ async def finish_startup(platform, *, deferred: bool = False) -> None:
             try:
                 platform.learning.reviews.recover()
                 platform.learning.commits.recover()
+                platform.learning.history.sweep_all()
             except Exception:  # noqa: BLE001 - recovery fails closed through the fence
                 logging.getLogger(__name__).warning("Learning review recovery failed")
             if deferred:

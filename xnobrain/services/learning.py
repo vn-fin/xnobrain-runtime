@@ -8,13 +8,16 @@ import os
 import shutil
 import uuid
 from copy import deepcopy
+from datetime import timedelta
 from typing import Any
 
 from ..feature_flags import FEATURE_AUTO_SELF_LEARNING
 from ..feature_flags import enabled as feature_enabled
 from ..repositories.learning import LearningRepository, digest
-from .base import ServiceError, iso
+from .base import ServiceError, iso, utc_now
 from .learning_commits import LearningCommits
+from .learning_history import LearningHistory, parse_time
+from .learning_proposals import LearningProposals
 from .learning_reviews import LearningReviews
 from .portability import PortabilityService
 
@@ -46,6 +49,8 @@ class LearningService:
         self.store = LearningRepository(platform.repository)
         self.reviews = LearningReviews(self)
         self.commits = LearningCommits(self)
+        self.history = LearningHistory(self)
+        self.proposals = LearningProposals(self)
         self.review_runner = self._default_runner()
 
     def _default_runner(self):
@@ -342,11 +347,16 @@ class LearningService:
             "manifest_summary",
             "settings_revision",
         }
-        return {key: value for key, value in record.items() if key in fields}
+        public = {key: value for key, value in record.items() if key in fields}
+        expires = parse_time(public.get("undo_expires_at"))
+        if public.get("undo_available") and expires and expires <= utc_now():
+            public["undo_available"] = False
+        return public
 
     def list_records(self, agent_id, context_id, kind, query, trusted):
         scope = self._scope(agent_id, context_id, trusted)
         root = self.store.scope_root(agent_id, scope)
+        self.history.sweep(agent_id, root)
         try:
             limit = int(query.get("limit", 20))
         except (TypeError, ValueError) as error:
@@ -355,38 +365,60 @@ class LearningService:
             ) from error
         if not 1 <= limit <= 100:
             raise ServiceError("invalid limit", status=422, code="invalid_learning_settings")
+        start, end = (
+            parse_time(query.get(name)) if query.get(name) else None for name in ("from", "to")
+        )
+        if any(query.get(n) and not t for n, t in (("from", start), ("to", end))) or (
+            start and end and not timedelta(0) <= end - start <= timedelta(days=366)
+        ):
+            raise ServiceError("invalid time filter", status=422, code="invalid_learning_settings")
         directory = root / kind
         if directory.is_symlink():
             raise ServiceError("invalid learning storage", status=409, code="recovery_required")
-        records = []
         with self.platform.repository._lock:
-            if directory.exists():
-                for child in directory.iterdir():
-                    if child.is_symlink() or not child.is_dir():
-                        continue
-                    record = self.store.read(child / "record.json")
+            if kind == "history":
+                records = self.history.events(root)
+            else:
+                records = []
+                for child in directory.iterdir() if directory.is_dir() else ():
+                    record = None if child.is_symlink() else self.store.read(child / "record.json")
                     if isinstance(record, dict):
-                        if any(
-                            query.get(key) and record.get(key) != query.get(key)
-                            for key in ("status", "subsystem", "outcome")
-                        ):
-                            continue
                         records.append(self._public_record(record))
-        records.sort(
-            key=lambda value: (value.get("created_at", ""), value.get("id", "")), reverse=True
-        )
-        cursor = query.get("cursor")
-        if cursor:
-            indices = [i for i, record in enumerate(records) if record.get("id") == cursor]
-            if not indices:
-                raise ServiceError("invalid cursor", status=422, code="invalid_learning_settings")
-            records = records[indices[0] + 1 :]
+        records = [
+            record
+            for record in records
+            if all(
+                not query.get(key) or record.get(key) == query.get(key)
+                for key in ("status", "subsystem", "outcome")
+            )
+            and (not start or (parse_time(record.get("created_at")) or start) >= start)
+            and (not end or (parse_time(record.get("created_at")) or end) <= end)
+        ]
+        order = lambda value: (value.get("created_at", ""), value.get("id", ""))  # noqa: E731
+        records.sort(key=order, reverse=True)
+        binding = digest([context_id, kind]).split(":", 1)[1][:16]
+        if query.get("cursor"):
+            try:
+                after = json.loads(base64.urlsafe_b64decode(query["cursor"] + "=="))
+                if after[2] != binding:
+                    raise ValueError
+                after = (after[0], after[1])
+            except (ValueError, IndexError, TypeError) as error:
+                raise ServiceError(
+                    "invalid cursor", status=422, code="invalid_learning_settings"
+                ) from error
+            records = [record for record in records if order(record) < after]
         items = records[:limit]
-        return {"items": items, "next_cursor": items[-1]["id"] if len(records) > limit else None}
+        cursor = None
+        if len(records) > limit:
+            raw = json.dumps([*order(items[-1]), binding]).encode()
+            cursor = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        return {"items": items, "next_cursor": cursor}
 
     def get_record(self, agent_id, context_id, kind, identifier, trusted):
         scope = self._scope(agent_id, context_id, trusted)
         root = self.store.scope_root(agent_id, scope)
+        self.history.sweep(agent_id, root)
         with self.platform.repository._lock:
             return self._public_record(self._record(root, kind, identifier))
 
@@ -572,4 +604,5 @@ class LearningService:
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
+            self.history.emit(root, record, "created")
             return self._public_record(record)

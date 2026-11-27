@@ -32,12 +32,12 @@ Tasks: [implementation](implementation.md).
 | A07 evidence/risk/quality | T05,T10 | Partial: T05 unit-tested (risk low/medium/high, checks, quality unavailable); T10 escalation open | Open | Open | Open | Open |
 | A08 independent policies | T02,T08,T10 | Open | Open | Open | Open | Open |
 | A09 transactions/CAS | T07 | Partial: T07 unit-tested (baseline CAS conflict without write, snapshot before write, atomic replace, applied manifest + digest, shared Hermes MemoryStore flock + FT0004 writer lock, crash mid-publication rolled back / completed at startup, protected/global/user skills rejected at commit, unavailable/failed safety blocks even a human, Automatic needs fence); real skill staging (T05 still rejects skills), mixed foreground+Doctor races beyond the lock stack and APIs (T08) open | Open | Open | Open | Open |
-| A10 review authorization | T08,T10 | Open | Open | Open | Open | Open |
-| A11 Undo | T07,T08 | Partial: T07 service primitive unit-tested (CAS on applied manifest digest, conflict when live changed, pre-Undo snapshot, interrupted Undo recovered, expiry); HTTP/history/retention (T08) open | Open | Open | Open | Open |
+| A10 review authorization | T08,T10 | Partial: T08 HTTP-unit-tested (only the verified owner of that Agent and context can read/approve/reject/undo; stranger, unsigned and other-context denied; stale revision/digest 409; idempotent replay without double apply; failed check 403 persisted blocked, unavailable 503); Automatic-policy authorization (T10) open | Open | Open | Open | Open |
+| A11 Undo | T07,T08 | Partial: T07 service primitive unit-tested (CAS on applied manifest digest, conflict when live changed, pre-Undo snapshot, interrupted Undo recovered, expiry); T08 HTTP-unit-tested (Undo route, conflict persisted and retryable, expired 410, idempotent replay, history events) | Open | Open | Open | Open |
 | A12 lifecycle | T04 | Partial: unit-tested (stop/new turn/disable/delete/restart/maintenance, fence, lease); no review worker exists yet | Open | Open | Open | Open |
 | A13 routing/usage | T06 | Partial: T06 unit-tested with stub transport (Agent model, Router key/payer and X-GoRouter headers as a foreground run, no payer fallback, one durable receipt outside the conversation DB, written/settled on success, failure and cancel); child/coordinator/smart-route wrappers, blend model names and real Router transport open | Open | Open | Open | Open |
 | A14 budget | T06,T10 | Partial: T06 unit-tested (reservation vs per-review/daily caps, iteration bound, budget_exhausted, budget_enforcement_unavailable for unknown bounds/price/payer, settle replaces reservation without double counting); USD caps, evaluator budget and cached/reasoning reconciliation against Router open | Open | Open | Open | Open |
-| A15 history/privacy/retention | T08 | Open | Open | Open | Open | Open |
+| A15 history/privacy/retention | T08 | Partial: T08 unit-tested (history events and cursor pagination, no content in lists, source availability deleted/forbidden/unavailable, pending expiry and payload/record pruning at startup and lazily, export/clone/import exclusion of `.xnobrain/learning`, Agent delete); real bundle export/import round trip and backup verification open | Open | Open | Open | Open |
 | A16 Learning UI | T09 | Open | Open | Open | Open | Open |
 | A17 rollout/regression | T01–T11 | Open | Open | Open | Open | Open |
 | A18 Automatic release gate | T11 | Open | Open | Open | Open | Open |
@@ -50,7 +50,7 @@ Tasks: [implementation](implementation.md).
 - [ ] T05: mandatory secret/injection/skill-scanner coverage, versions and fail-closed behavior.
 - [ ] T06: child-wrapper composition, Router outbound accounting, independent durable usage and enforceable caps.
 - [ ] T07: FT0004 Memory/reference manifests, shared writer locks and crash-safe recovery.
-- [ ] T08: export/import/clone/delete/retention exclusions and backup verification.
+- [ ] T08: export/import/clone/delete/retention exclusions implemented and unit-tested; end-to-end bundle round trip and backup verification still open.
 - [ ] T10: internal Automatic authorization without bypassing FT0004 human APIs.
 - [ ] T11: representative quality/cost evidence; missing task evaluators reflected as pending/unavailable.
 

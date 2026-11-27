@@ -186,7 +186,7 @@ allows Reject and authorized Undo. Source deletion/revocation before commit expi
 or blocks proposals. Cancellation before commit fences publication; cancellation
 after durable apply does not automatically roll back.
 Pending expires `retention_days` after creation; it cannot retain disk indefinitely.
-Undo expiry starts at apply. Retention changes must not silently shorten previously
+Undo expiry starts at apply. A live-file change that makes Undo conflict persists `conflict` (`reason_code=undo_conflict`, Undo still available until expiry) and the same Undo may be retried after the user restores the files; there is still no force option. Retention changes must not silently shorten previously
 presented/committed Undo windows.
 
 Approve body: `expected_revision`, `candidate_digest`, `checks_digest`,
@@ -245,7 +245,7 @@ after crashes. Never report success while retaining a partially updated referenc
 tree. Undo of a new skill removes only proposal-created files still matching their
 post-image; it cannot delete later user additions.
 
-Admission idempotency binds scope, source run, trigger and high-water mark. Retain
+Admission idempotency binds scope, source run, trigger and high-water mark. Pending expiry and proposal payload/snapshot pruning follow `retention_days`; history events and idempotency receipts are kept for `max(retention_days, 90)` days. Retain
 terminal commit/Undo receipts with history for at least the 90-day retention and
 through any recovery window. Expired payloads must not turn old retries into new
 applications. After retention, return `410 operation_expired` instead of recreating

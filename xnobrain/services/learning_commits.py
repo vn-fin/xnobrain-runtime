@@ -18,6 +18,7 @@ from ..defaults import BIG_BROTHER_AGENT_ID, BIG_BROTHER_SKILL_ID
 from ..repositories.base import StoreError
 from ..repositories.learning import digest
 from .base import ServiceError, iso, utc_now
+from .learning_history import ACTIONS
 from .learning_safety import run_checks
 
 _MEMORY_FILES = ("memories/MEMORY.md", "memories/USER.md")
@@ -49,6 +50,9 @@ class LearningCommits:
         record.update(status=status, reason_code=reason, updated_at=iso(), **extra)
         record["revision"] += 1
         self.store.write(self._dir(root, record["id"]) / "record.json", record)
+        action = ACTIONS.get(status)
+        if action and not (status == "applied" and reason):  # a restored Undo is no new apply
+            self.learning.history.emit(root, record, action)
 
     def _locked(self, agent_id, root, subsystem):
         from contextlib import ExitStack
@@ -160,7 +164,12 @@ class LearningCommits:
             ):
                 raise ServiceError("candidate changed", status=409, code="digest_mismatch")
             after = {ref: _unb64(value) for ref, value in candidate["files"].items()}
-            self._require_safe(record, subsystem, after)
+            try:
+                self._require_safe(record, subsystem, after)
+            except ServiceError as error:
+                if error.code == "safety_blocked":  # a failed check is final; unavailable is not
+                    self._put(root, record, "blocked", "safety_blocked")
+                raise
             markers = (
                 self._require_managed(agent_id, knowledge, after) if subsystem == "skills" else {}
             )
@@ -235,7 +244,8 @@ class LearningCommits:
             record = self.learning._record(root, "proposals", proposal_id)
             directory = self._dir(root, proposal_id)
             manifest = self.store.read(directory / "manifest.json")
-            if record["status"] != "applied" or not isinstance(manifest, dict):
+            retry = record["status"] == "conflict" and record.get("reason_code") == "undo_conflict"
+            if record["status"] != "applied" and not retry or not isinstance(manifest, dict):
                 raise ServiceError("nothing to undo", status=409, code="not_applicable")
             if record.get("undo_expires_at", "") < iso():
                 raise ServiceError("undo expired", status=410, code="undo_expired")
@@ -247,6 +257,9 @@ class LearningCommits:
             entries = manifest["entries"]
             live = self._read_live(knowledge, [e["ref"] for e in entries])
             if any(digest(_b64(live[e["ref"]])) != e["after_digest"] for e in entries):
+                self._put(
+                    root, record, "conflict", "undo_conflict"
+                )  # retry after the user restores
                 raise ServiceError("live knowledge changed", status=409, code="undo_conflict")
             checkpoint = self.store.read(directory / "checkpoint.json")["files"]
             self.store.write(

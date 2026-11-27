@@ -1285,6 +1285,8 @@ class PortabilityService:
             Path(".community-profile-owner.json"),
         }:
             return False
+        if tuple(part.lower() for part in relative.parts[:3]) == (".xnobrain", "learning", "v1"):
+            return False  # private learning state is never exported, cloned or backed up here
         if root_profile and relative.parts and relative.parts[0].lower() in ROOT_EXCLUDED_PARTS:
             return False
         if any(relative == subtree or subtree in relative.parents for subtree in managed_subtrees):
@@ -1501,6 +1503,11 @@ class PortabilityService:
     def _reset_imported_profile(
         self, profile: Path, supplied_environment: Mapping[str, str], *, clone: bool = False
     ) -> None:
+        learning = profile / ".xnobrain" / "learning"  # imported/cloned Agents start disabled
+        if learning.is_symlink():
+            learning.unlink()
+        elif learning.exists():
+            shutil.rmtree(learning, ignore_errors=True)
         config_path = profile / "config.yaml"
         config = {}
         if config_path.is_file():

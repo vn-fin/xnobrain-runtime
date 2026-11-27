@@ -43,3 +43,31 @@ class LearningSettingsPatch(BaseModel):
     cadence: LearningCadence | None = None
     limits: LearningLimits | None = None
     retention_days: int | None = Field(default=None, ge=1, le=365)
+
+
+_KEY = {"min_length": 1, "max_length": 128, "pattern": r"^[A-Za-z0-9._:-]+$"}
+_DIGEST = {"pattern": r"^sha256:[0-9a-f]{64}$"}
+
+
+class LearningApprove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+    candidate_digest: str = Field(**_DIGEST)
+    checks_digest: str = Field(**_DIGEST)
+    baseline_manifest_digest: str = Field(**_DIGEST)
+    idempotency_key: str = Field(**_KEY)
+
+
+class LearningReject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+    candidate_digest: str = Field(**_DIGEST)
+    idempotency_key: str = Field(**_KEY)
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+class LearningUndo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+    expected_applied_manifest_digest: str = Field(**_DIGEST)
+    idempotency_key: str = Field(**_KEY)

@@ -68,6 +68,8 @@ class LearningReviews:
                 record["completed_at"] = iso()
         record["updated_at"] = iso()
         self.learning.store.write(self._path(root, record["id"]), record)
+        if status == "no_op":
+            self.learning.history.emit(root, record, "no_op")
 
     def _discard_partial(self, root):
         """Partial staging is never applied; publication is by atomic rename."""
