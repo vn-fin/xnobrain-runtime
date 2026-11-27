@@ -75,7 +75,25 @@ class LearningService:
 
             catalog = asyncio.run(self.platform.agents.llm_router.list_models())
             item = next((i for i in catalog["data"] if i["id"] == model), {})
-            return {"context_tokens": item.get("context_length")}
+            if item.get("context_length"):
+                return {"context_tokens": item["context_length"]}
+            # The Router catalog often omits it; resolve like the foreground compressor does.
+            from agent.model_metadata import get_model_context_length
+
+            from ..integrations.conversation_credentials import workspace_router_key
+            from ..integrations.llm_router_support import (
+                LLM_ROUTER_API_BASE_URL,
+                LLM_ROUTER_PROVIDER,
+            )
+
+            return {
+                "context_tokens": get_model_context_length(
+                    model,
+                    base_url=LLM_ROUTER_API_BASE_URL,
+                    api_key=workspace_router_key(),
+                    provider=LLM_ROUTER_PROVIDER,
+                )
+            }
 
         return LearningReviewRunner(self, executor=executor, bounds=bounds, messages_of=messages_of)
 
@@ -456,7 +474,12 @@ class LearningService:
             after = snapshot_knowledge(staging / "knowledge")
             if set(live) - set(after):
                 raise ServiceError("deletion unsupported", status=422, code="unsupported_change")
-            changed = {key: value for key, value in after.items() if live.get(key) != value}
+            # Hermes' memory tool leaves an empty `<file>.lock` beside the file it edits.
+            changed = {
+                key: value
+                for key, value in after.items()
+                if live.get(key) != value and not key.endswith(".lock")
+            }
             for subsystem, prefix in (("memory", "memories/"), ("skills", "skills/")):
                 files = {k: v for k, v in changed.items() if k.startswith(prefix)}
                 if files:

@@ -1,6 +1,7 @@
 """Review staging adapter: durable candidates, fail-closed safety and risk."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from xnobrain.services.base import ServiceError
@@ -114,6 +115,32 @@ class StagingTests(LearningFixture):
         failed, _ = self.service.run_review("agent", self.scope, self.admit_next())
         self.assertEqual(failed["reason_code"], "review_runner_unavailable")
         self.assertFalse((self.root / "proposals").exists())
+
+    def test_native_lock_file_is_not_a_candidate(self):
+        def run(_review):
+            from tools import memory_tool
+
+            directory = memory_tool.get_memory_dir()
+            (directory / "MEMORY.md").write_text("likes tea\nprefers short answers\n")
+            (directory / "MEMORY.md.lock").write_text("")
+
+        review = self.admit()
+        self.service.review_runner = run
+        done, _ = self.service.run_review("agent", self.scope, review)
+        self.assertEqual(done["status"], "completed")
+        candidate = self.service.store.read(
+            self.root / "proposals" / done["proposal_ids"][0] / "candidate.json"
+        )
+        self.assertEqual(list(candidate["files"]), [MEMORY])
+
+    def test_default_bounds_fall_back_to_engine_context_when_catalog_omits_it(self):
+        async def list_models():
+            return {"data": [{"id": "cx/m"}]}
+
+        self.service.platform.agents.llm_router = SimpleNamespace(list_models=list_models)
+        with patch("agent.model_metadata.get_model_context_length", return_value=64000):
+            bounds = self.service._default_runner().bounds
+            self.assertEqual(bounds("cx/m"), {"context_tokens": 64000})
 
     def admit_next(self):
         return self.reviews.trigger("agent", self.scope, source(6))
