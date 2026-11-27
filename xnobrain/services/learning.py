@@ -14,6 +14,7 @@ from ..feature_flags import FEATURE_AUTO_SELF_LEARNING
 from ..feature_flags import enabled as feature_enabled
 from ..repositories.learning import LearningRepository, digest
 from .base import ServiceError, iso
+from .learning_reviews import LearningReviews
 from .portability import PortabilityService
 
 _DEFAULTS = {
@@ -42,6 +43,7 @@ class LearningService:
     def __init__(self, platform: Any):
         self.platform = platform
         self.store = LearningRepository(platform.repository)
+        self.reviews = LearningReviews(self)
 
     def _scope(self, agent_id: str, context_id: str, trusted: Any) -> dict[str, str]:
         subject = str(getattr(trusted, "subject", "") or "").strip()
@@ -253,6 +255,8 @@ class LearningService:
                 },
             )
             self._recover_settings(root)
+            if not updated["enabled"]:
+                self.reviews.cancel_root(root, "learning_disabled")
             return result
 
     def _record(self, root, kind, identifier):
@@ -357,6 +361,7 @@ class LearningService:
         """Stage a source-bound candidate; only trusted Runtime callers may call this."""
         from .learning_safety import check_candidates
 
+        self.reviews.require_fence(agent_id, scope, review)
         subsystem = proposal.get("subsystem")
         if subsystem != "memory":
             raise ServiceError(

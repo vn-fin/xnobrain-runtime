@@ -117,6 +117,7 @@ class PlatformService(
         self.analytics = AnalyticsService(agents, router, repository)
         self.agent_api = AgentAPIService(self)
         self.learning = LearningService(self)
+        self.agents.learning = self.learning
         self.skill_optimizations = SkillOptimizationService(self)
         self.skill_doctor = SkillDoctorService(self)
         from .blends import BlendService

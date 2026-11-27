@@ -24,7 +24,7 @@ Tasks: [implementation](implementation.md).
 | Acceptance | Task | Source/unit | Authenticated functional/API | Browser | Failure/recovery | Compatibility |
 | --- | --- | --- | --- | --- | --- | --- |
 | A01 defaults/opt-in | T01,T02 | Open | Open | Open | Open | Open |
-| A02 cadence/no-op | T01,T04,T05 | Open | Open | Open | Open | Open |
+| A02 cadence/no-op | T01,T04,T05 | Partial: T04 no-op/coalescing registry unit-tested; threshold/finalizer cadence (T01/T05) open | Open | Open | Open | Open |
 | A03 source eligibility | T03,T05 | Open | Open | Open | Open | Open |
 | A04 Agent/context isolation | T03,T07 | Open | Open | Open | Open | Open |
 | A05 staging/fail-closed | T05,T07 | Open | Open | Open | Open | Open |
@@ -34,7 +34,7 @@ Tasks: [implementation](implementation.md).
 | A09 transactions/CAS | T07 | Open | Open | Open | Open | Open |
 | A10 review authorization | T08,T10 | Open | Open | Open | Open | Open |
 | A11 Undo | T07,T08 | Open | Open | Open | Open | Open |
-| A12 lifecycle | T04 | Open | Open | Open | Open | Open |
+| A12 lifecycle | T04 | Partial: unit-tested (stop/new turn/disable/delete/restart/maintenance, fence, lease); no review worker exists yet | Open | Open | Open | Open |
 | A13 routing/usage | T06 | Open | Open | Open | Open | Open |
 | A14 budget | T06,T10 | Open | Open | Open | Open | Open |
 | A15 history/privacy/retention | T08 | Open | Open | Open | Open | Open |

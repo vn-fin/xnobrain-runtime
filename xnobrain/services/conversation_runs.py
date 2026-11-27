@@ -517,6 +517,9 @@ class ConversationRunService:
                 and not ui_assistance
             ):
                 payload["_custom_page_principal"] = trusted_context
+            if getattr(self, "learning", None) is not None:
+                # A new turn supersedes any background review of this Agent.
+                self.learning.reviews.cancel_agent(agent_id, "new_turn")
             if capacity is not None:
                 from ..integrations.run_admission import requires_immediate
 
@@ -617,6 +620,8 @@ class ConversationRunService:
         return None
 
     async def cancel_run(self, agent_id: str, conversation_id: str, run_id: str) -> dict[str, Any]:
+        if getattr(self, "learning", None) is not None:
+            self.learning.reviews.cancel_agent(agent_id, "user_stop", run_id=run_id)
         record = self.get_run(agent_id, conversation_id, run_id)
         if record.get("status") in TERMINAL_STATUSES:
             raise ServiceError("run has already finished", status=409, code="run_already_finished")

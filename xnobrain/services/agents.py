@@ -454,6 +454,9 @@ class AgentsServiceMixin:
         updates = getattr(self, "runtime_updates", None)
         if updates is not None:
             updates.require_dispatch(storage_growth=False)
+        learning = getattr(self, "learning", None)
+        if learning is not None:
+            learning.reviews.cancel_agent(agent_id, "agent_deleted")
         runs = getattr(self, "conversation_runs", None)
         if runs is not None and any(run.agent_id == agent_id for run in runs._active.values()):
             raise ServiceError(

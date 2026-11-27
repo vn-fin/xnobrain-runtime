@@ -102,6 +102,10 @@ async def finish_startup(platform, *, deferred: bool = False) -> None:
                 cleanup_legacy_catalog_mcp(platform)
             except Exception:  # noqa: BLE001 - legacy dev cleanup must never block startup
                 logging.getLogger(__name__).warning("Legacy catalog MCP cleanup failed")
+            try:
+                platform.learning.reviews.recover()
+            except Exception:  # noqa: BLE001 - recovery fails closed through the fence
+                logging.getLogger(__name__).warning("Learning review recovery failed")
             if deferred:
                 platform.portability._cleanup_transfers()
                 platform.config.ensure_write_approval_defaults()
