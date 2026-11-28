@@ -202,7 +202,7 @@ allows Reject and authorized Undo. Source deletion/revocation before commit expi
 or blocks proposals. Cancellation before commit fences publication; cancellation
 after durable apply does not automatically roll back.
 Pending expires `retention_days` after creation; it cannot retain disk indefinitely.
-Undo expiry starts at apply. A live-file change that makes Undo conflict persists `conflict` (`reason_code=undo_conflict`, Undo still available until expiry) and the same Undo may be retried after the user restores the files; there is still no force option. Retention changes must not silently shorten previously
+Undo expiry starts at apply. Skills Undo is file-level: every live file must still match the applied manifest. Memory Undo is entry-level (entries are separated by lines containing only `§`): it computes the entries the proposal added and removed from its baseline and applied content, then on the current live file removes each added entry (exact match) and re-adds each removed entry not already present, keeping all other entries and their order, so later foreground memory writes survive. `expected_applied_manifest_digest` is still checked against the stored applied receipt, never the live file. Memory Undo conflicts, leaving the files untouched, only when an added entry is no longer present exactly (edited or removed) or there is nothing left to reverse. A live-file change that makes Undo conflict persists `conflict` (`reason_code=undo_conflict`, Undo still available until expiry) and the same Undo may be retried after the user restores the files; there is still no force option. Retention changes must not silently shorten previously
 presented/committed Undo windows.
 
 Approve body: `expected_revision`, `candidate_digest`, `checks_digest`,

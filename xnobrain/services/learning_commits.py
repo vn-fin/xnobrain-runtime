@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import Counter
 from contextlib import suppress
 from datetime import timedelta
 from typing import Any
@@ -19,7 +20,7 @@ from ..repositories.base import StoreError
 from ..repositories.learning import digest
 from .base import ServiceError, iso, utc_now
 from .learning_history import ACTIONS
-from .learning_safety import run_checks
+from .learning_safety import collapse, memory_chunks, memory_entries, run_checks
 
 _MEMORY_FILES = ("memories/MEMORY.md", "memories/USER.md")
 _MARKER = ".learning-managed"
@@ -280,6 +281,44 @@ class LearningCommits:
                 self._put(root, record, "recovery_required", reason)
 
     # -- undo --------------------------------------------------------------
+    @staticmethod
+    def _revert_memory(live, entries, baseline, applied):
+        """Entry-level inverse of the proposal on the current live Memory files.
+
+        Entries the proposal added are removed (exact match required), entries it removed
+        are re-added unless present, everything else is kept in order. None means the
+        proposal's own change cannot be reversed cleanly (or there is nothing to reverse).
+        """
+        result, changed = {}, False
+        for entry in entries:
+            ref, now = entry["ref"], live[entry["ref"]]
+            if digest(_b64(now)) == entry["after_digest"]:  # untouched since apply
+                result[ref] = baseline.get(ref)
+                changed = changed or now != baseline.get(ref)
+                continue
+            before, after = memory_entries(baseline.get(ref)), memory_entries(applied.get(ref))
+            added, removed = Counter(after) - Counter(before), Counter(before) - Counter(after)
+            chunks = memory_chunks(now)
+            for text, count in added.items():
+                for _ in range(count):
+                    found = next((i for i, c in enumerate(chunks) if collapse(c) == text), None)
+                    if found is None:
+                        return None
+                    del chunks[found]
+                    changed = True
+            raw = {collapse(c): c for c in memory_chunks(baseline.get(ref))}
+            present = Counter(collapse(c) for c in chunks)
+            for text, count in removed.items():
+                for _ in range(max(0, count - present[text])):
+                    chunks.append(raw[text])
+                    changed = True
+            if not chunks and baseline.get(ref) is None:
+                result[ref] = None
+                continue
+            ends = (now or baseline.get(ref) or b"").endswith(b"\n")
+            result[ref] = ("\n§\n".join(chunks) + ("\n" if ends else "")).encode("utf-8")
+        return result if changed else None
+
     def undo(self, agent_id, scope, proposal_id, decision, expected_applied_manifest_digest):
         if not (decision.get("kind") == "human" and str(decision.get("actor") or "").strip()):
             raise ServiceError(
@@ -305,20 +344,28 @@ class LearningCommits:
                 raise ServiceError("manifest changed", status=409, code="digest_mismatch")
             entries = manifest["entries"]
             live = self._read_live(knowledge, [e["ref"] for e in entries])
-            if any(digest(_b64(live[e["ref"]])) != e["after_digest"] for e in entries):
+            checkpoint = self.store.read(directory / "checkpoint.json")["files"]
+            original = {r: _unb64(v) for r, v in checkpoint.items()}
+            if subsystem == "memory":
+                # Later foreground edits are legitimate: reverse only this proposal's entries.
+                candidate = self.store.read(directory / "candidate.json")
+                applied = {r: _unb64(v) for r, v in (candidate or {}).get("files", {}).items()}
+                target = self._revert_memory(live, entries, original, applied)
+            else:
+                matches = all(digest(_b64(live[e["ref"]])) == e["after_digest"] for e in entries)
+                target = original if matches else None
+            if target is None:
                 self._put(
                     root, record, "conflict", "undo_conflict"
                 )  # retry after the user restores
                 raise ServiceError("live knowledge changed", status=409, code="undo_conflict")
-            checkpoint = self.store.read(directory / "checkpoint.json")["files"]
             self.store.write(
                 directory / "undo-checkpoint.json", {"files": {r: _b64(v) for r, v in live.items()}}
             )
             self.store.write(directory / "journal.json", {"state": "undoing"})
             try:
-                original = {r: _unb64(v) for r, v in checkpoint.items()}
-                self._restore(knowledge, original)
-                if self._read_live(knowledge, original) != original:
+                self._restore(knowledge, target)
+                if self._read_live(knowledge, target) != target:
                     raise StoreError("undo verification failed")
                 self._put(
                     root,

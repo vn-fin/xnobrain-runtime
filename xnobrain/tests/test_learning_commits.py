@@ -285,6 +285,47 @@ class CommitTests(LearningFixture):
         self.assertEqual(self.live(MEMORY), b"likes tea\n")
         self.assertTrue((self.root / "proposals" / pid / "undo-checkpoint.json").exists())
 
+    def test_memory_undo_keeps_a_later_unrelated_entry(self):
+        pid = self.propose("memory", {MEMORY: "likes tea\n§\nlikes jazz\n".encode()})
+        digest_ = self.apply(pid)["applied_manifest_digest"]
+        # The in-chat memory tool appends an unrelated entry afterwards.
+        (self.knowledge / MEMORY).write_text("likes tea\n§\nlikes jazz\n§\nlives in Hanoi\n")
+        self.assertEqual(
+            self.commits.undo("agent", self.scope, pid, HUMAN, digest_)["status"], "undone"
+        )
+        self.assertEqual(self.live(MEMORY), "likes tea\n§\nlives in Hanoi\n".encode())
+
+    def test_memory_undo_restores_a_removed_entry_without_duplicating(self):
+        (self.knowledge / MEMORY).write_text("likes tea\n§\nlikes jazz\n")
+        pid = self.propose("memory", {MEMORY: b"likes tea\n"})
+        digest_ = self.apply(pid)["applied_manifest_digest"]
+        (self.knowledge / MEMORY).write_text("likes tea\n§\nnew fact\n")
+        self.commits.undo("agent", self.scope, pid, HUMAN, digest_)
+        self.assertEqual(self.live(MEMORY), "likes tea\n§\nnew fact\n§\nlikes jazz\n".encode())
+
+    def test_memory_undo_conflicts_when_the_added_entry_was_edited(self):
+        pid = self.propose("memory", {MEMORY: "likes tea\n§\nlikes jazz\n".encode()})
+        digest_ = self.apply(pid)["applied_manifest_digest"]
+        edited = "likes tea\n§\nlikes loud jazz\n"
+        (self.knowledge / MEMORY).write_text(edited)
+        with self.assertRaises(ServiceError) as conflict:
+            self.commits.undo("agent", self.scope, pid, HUMAN, digest_)
+        self.assertEqual(conflict.exception.code, "undo_conflict")
+        self.assertEqual(self.live(MEMORY), edited.encode())
+        self.assertEqual(self.record(pid)["reason_code"], "undo_conflict")
+
+    def test_memory_undo_crash_never_leaves_a_mixed_state(self):
+        pid = self.propose("memory", {MEMORY: "likes tea\n§\nlikes jazz\n".encode()})
+        digest_ = self.apply(pid)["applied_manifest_digest"]
+        later = "likes tea\n§\nlikes jazz\n§\nlives in Hanoi\n"
+        (self.knowledge / MEMORY).write_text(later)
+        with patch.object(self.service.store, "write_live", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.commits.undo("agent", self.scope, pid, HUMAN, digest_)
+        self.assertEqual(self.commits.recover(), 1)
+        self.assertEqual(self.record(pid)["status"], "applied")
+        self.assertEqual(self.live(MEMORY), later.encode())
+
     def test_crash_during_undo_returns_to_applied_post_image(self):
         pid = self.propose("memory", {MEMORY: b"likes tea\nlikes jazz\n"})
         applied_digest = self.apply(pid)["applied_manifest_digest"]

@@ -168,13 +168,13 @@ def classify_risk(
     return ("medium", sorted(set(reasons))) if reasons else ("low", [])
 
 
-def _collapse(text: str) -> str:
+def collapse(text: str) -> str:
     """One printable line: control characters become spaces, runs collapse."""
     return _SPACES.sub(" ", _CONTROL.sub(" ", text)).strip()
 
 
 def _summarize(text: str, limit: int = _SUMMARY_LIMIT) -> str | None:
-    value = _collapse(text)
+    value = collapse(text)
     if not value:
         return None
     if len(value) <= limit:
@@ -186,10 +186,16 @@ def _summarize(text: str, limit: int = _SUMMARY_LIMIT) -> str | None:
     return clipped.rstrip(" ,;:") + "…"
 
 
-def _memory_entries(content: bytes | None) -> list[str]:
+def memory_chunks(content: bytes | None) -> list[str]:
+    """Raw non-empty memory entries (whitespace kept), separated by lines of only §."""
+    text = (content or b"").decode("utf-8", "replace")
+    return [chunk.strip("\r\n") for chunk in _MEMORY_SEPARATOR.split(text) if chunk.strip()]
+
+
+def memory_entries(content: bytes | None) -> list[str]:
     """Entries are separated by lines containing only §; empty entries are ignored."""
     text = (content or b"").decode("utf-8", "replace")
-    entries = (_collapse(chunk) for chunk in _MEMORY_SEPARATOR.split(text))
+    entries = (collapse(chunk) for chunk in _MEMORY_SEPARATOR.split(text))
     return [entry for entry in entries if entry]
 
 
@@ -197,8 +203,8 @@ def _memory_summary(
     before: dict[str, bytes | None], files: dict[str, bytes]
 ) -> tuple[str, str] | None:
     for path in sorted(files):
-        candidate = _memory_entries(files[path])
-        original = _memory_entries(before.get(path))
+        candidate = memory_entries(files[path])
+        original = memory_entries(before.get(path))
         known = set(original)
         added = [entry for entry in candidate if entry not in known]
         if added:
@@ -224,7 +230,7 @@ def _front_matter(content: bytes | None) -> dict[str, str]:
         key, separator, value = line.partition(":")
         key = key.strip()
         if separator and key in {"name", "description"} and key not in values:
-            values[key] = _collapse(value.strip().strip("'\""))
+            values[key] = collapse(value.strip().strip("'\""))
     return values
 
 
