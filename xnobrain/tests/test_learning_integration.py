@@ -104,3 +104,101 @@ class KnowledgeSnapshotTests(unittest.TestCase):
             (memory / "linked").symlink_to(memory / "MEMORY.md")
             with self.assertRaises(ValueError):
                 snapshot_knowledge(root)
+
+
+class ForegroundWriteGateTests(unittest.TestCase):
+    def setUp(self):
+        from xnobrain.integrations.learning import (
+            install_knowledge_resolvers,
+            install_native_review_guard,
+        )
+
+        install_native_review_guard()
+        install_knowledge_resolvers()
+
+    def test_install_is_idempotent_and_reports_seams(self):
+        from unittest.mock import patch
+
+        from tools import write_approval
+
+        from xnobrain.integrations.learning import (
+            install_knowledge_resolvers,
+            native_seams_installed,
+        )
+
+        first = write_approval.evaluate_gate
+        self.assertTrue(getattr(first, "_xnobrain_knowledge_resolver", False))
+        install_knowledge_resolvers()
+        self.assertIs(write_approval.evaluate_gate, first)
+        self.assertEqual(native_seams_installed(), (True, True))
+
+        with patch.object(write_approval, "evaluate_gate", lambda *args, **kwargs: None):
+            self.assertEqual(native_seams_installed(), (True, False))
+
+    def test_foreground_bound_scope_blocks_memory_and_skill_writes(self):
+        import json
+        import tempfile
+
+        from tools import memory_tool, write_approval
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = memory_tool.MemoryStore()
+            with knowledge_scope(root):
+                result = json.loads(
+                    memory_tool.memory_tool(
+                        action="add",
+                        target="user",
+                        content="x",
+                        store=store,
+                    )
+                )
+                skill_decision = write_approval.evaluate_gate("skills")
+
+            self.assertFalse(result["success"])
+            self.assertIn("Agent Learning is on for this agent", result["error"])
+            self.assertTrue(skill_decision.blocked)
+            self.assertIn("Agent Learning is on for this agent", skill_decision.message)
+            self.assertEqual(snapshot_knowledge(root / "knowledge"), {})
+
+    def test_review_scope_allows_writes(self):
+        import json
+        import tempfile
+
+        from tools import memory_tool, write_approval
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = memory_tool.MemoryStore()
+            with knowledge_scope(root, review=True):
+                memory_decision = write_approval.evaluate_gate("memory")
+                skill_decision = write_approval.evaluate_gate("skills")
+                result = json.loads(
+                    memory_tool.memory_tool(
+                        action="add",
+                        target="user",
+                        content="x",
+                        store=store,
+                    )
+                )
+
+            self.assertTrue(memory_decision.allow)
+            self.assertTrue(skill_decision.allow)
+            self.assertTrue(result["success"])
+            self.assertIn("memories/USER.md", snapshot_knowledge(root / "knowledge"))
+
+    def test_unbound_scope_preserves_original_gate_behavior(self):
+        import tempfile
+        from unittest.mock import patch
+
+        from tools import write_approval
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"HERMES_HOME": directory}),
+        ):
+            memory_decision = write_approval.evaluate_gate("memory")
+            skill_decision = write_approval.evaluate_gate("skills")
+
+        self.assertTrue(memory_decision.allow)
+        self.assertTrue(skill_decision.allow)

@@ -147,6 +147,24 @@ def _prompt_dispatch(original):
     return build
 
 
+_FOREGROUND_WRITE_BLOCKED_MESSAGE = (
+    "Agent Learning is on for this agent, so memory and skill changes are not saved during a "
+    "conversation. They are proposed to the owner for approval after the conversation. Do not "
+    "retry; continue with the user's request."
+)
+
+
+def _foreground_write_gate_dispatch(original, gate_decision_cls):
+    @wraps(original)
+    def evaluate(*args, **kwargs):
+        if _knowledge_root.get() is not None and _review_root.get() is None:
+            return gate_decision_cls(blocked=True, message=_FOREGROUND_WRITE_BLOCKED_MESSAGE)
+        return original(*args, **kwargs)
+
+    evaluate._xnobrain_knowledge_resolver = True
+    return evaluate
+
+
 def install_knowledge_resolvers():
     """Install task-local dispatch at the pinned engine's dynamic seams.
 
@@ -196,17 +214,25 @@ def install_knowledge_resolvers():
             original, lambda root, subsystem: root / "pending" / subsystem
         ),
     )
+    install(
+        write_approval,
+        "evaluate_gate",
+        lambda original: _foreground_write_gate_dispatch(original, write_approval.GateDecision),
+    )
 
 
 def native_seams_installed() -> tuple[bool, bool]:
     """Whether the native review guard and the knowledge resolvers are installed."""
     try:
         from run_agent import AIAgent
-        from tools import memory_tool
+        from tools import memory_tool, write_approval
 
         return (
             bool(getattr(AIAgent._spawn_background_review, "_xnobrain_learning_guard", False)),
-            bool(getattr(memory_tool.get_memory_dir, "_xnobrain_knowledge_resolver", False)),
+            bool(
+                getattr(memory_tool.get_memory_dir, "_xnobrain_knowledge_resolver", False)
+                and getattr(write_approval.evaluate_gate, "_xnobrain_knowledge_resolver", False)
+            ),
         )
     except Exception:  # noqa: BLE001 - an unimportable engine means unavailable
         return False, False
