@@ -353,20 +353,25 @@ _iteration_lock = threading.Lock()
 
 _MEMORY_RULE = (
     "\nWhen new information refines or extends an existing memory entry, replace that "
-    "entry instead of adding a near-duplicate, and never add an entry that already exists."
+    "entry instead of adding a near-duplicate, and never add an entry that already exists. "
+    "If memory already says it, change nothing: never reword an entry or append filler "
+    "without new information. When two entries say the same thing, merge them into one."
 )
 _SKILL_RULE = (
     "\nCreate skills without a category. Edit only the managed SKILL.md or text "
     "references. Do not delete skills or files, or add scripts. Prefer updating an "
     "existing managed skill that covers the same task over creating a new one. Do not "
     "create a skill for something that is only a user preference or a fact about the "
-    "user; that belongs in memory."
+    "user; that belongs in memory. Only make a skill for a reusable multi-step task the "
+    "user actually did in this conversation, never one about memory, preferences, "
+    "confirming, or how to learn."
 )
 _NOTE_RULE = (
     "\nEnd your final reply with one line per subsystem you changed, exactly "
-    "{lines}. Each is one plain sentence of at most 140 characters, in the language "
-    "the user wrote in, saying how your behavior will change for an ordinary user. "
-    "No file names, no technical words. If you changed nothing, write no such line."
+    "{lines}. Each is one plain sentence of at most 140 characters, in the language of "
+    "the user's messages (not the language of these instructions), telling the user what you learned, in the third person about "
+    'the agent (for example: "Remembers that you want recipes in grams."), never '
+    '"I". No file names, no technical words. If you changed nothing, write no such line.'
 )
 _NOTE_LINE = re.compile(r"(?mi)^[\s>*_`#-]*(MEMORY|SKILL)_NOTE[\s*_`]*:\s*(.+)$")
 
