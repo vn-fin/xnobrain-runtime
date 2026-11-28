@@ -30,6 +30,8 @@ from xnobrain.trusted_context import (
     TRUSTED_NATIVE_PROVIDER_INTENT_HEADER,
     TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER,
     TRUSTED_ORGANIZATION_HEADER,
+    TRUSTED_ORGANIZATION_ROLE_HEADER,
+    TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER,
     TRUSTED_SIGNATURE_HEADER,
     TRUSTED_SUBJECT_HEADER,
     TRUSTED_TENANT_HEADER,
@@ -39,6 +41,7 @@ from xnobrain.trusted_context import (
     principal_signature,
     snapshot_intent,
     snapshot_signature,
+    verified_organization_role,
 )
 from xnobrain.upload_timing import UploadTiming, relay_trace_headers
 
@@ -142,6 +145,34 @@ def _verified_context_headers(
     return [
         (TRUSTED_CONVERSATION_CONTEXT_HEADER, encoded_context),
         (TRUSTED_CONVERSATION_CONTEXT_SIGNATURE_HEADER, signature),
+    ]
+
+
+def _verified_organization_role_headers(
+    values,
+    token: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+) -> list[tuple[str, str]]:
+    """Relay the organization role only when Control's signature verifies."""
+    captured: dict[str, list[str]] = {}
+    for header in values:
+        name = str(header.name or "").strip().lower()
+        if name in {TRUSTED_ORGANIZATION_ROLE_HEADER, TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER}:
+            captured.setdefault(name, []).extend(
+                bytes(value).decode("latin-1") for value in header.values
+            )
+    roles = captured.get(TRUSTED_ORGANIZATION_ROLE_HEADER, [])
+    signatures = captured.get(TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER, [])
+    if len(roles) != 1 or len(signatures) != 1:
+        return []
+    role, signature = roles[0].strip(), signatures[0].strip()
+    if not verified_organization_role(token, subject, tenant_id, organization_id, role, signature):
+        return []
+    return [
+        (TRUSTED_ORGANIZATION_ROLE_HEADER, role),
+        (TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER, signature),
     ]
 
 
@@ -483,6 +514,15 @@ class RuntimeGatewayService(
         organization_id = str(head.principal.organization_id or "")
         relay_headers.extend(
             _verified_context_headers(
+                head.headers,
+                self._token,
+                subject,
+                tenant_id,
+                organization_id,
+            )
+        )
+        relay_headers.extend(
+            _verified_organization_role_headers(
                 head.headers,
                 self._token,
                 subject,

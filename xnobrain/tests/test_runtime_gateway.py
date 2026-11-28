@@ -24,6 +24,7 @@ from xnobrain.runtime.v1 import runtime_gateway_pb2_grpc as gateway_grpc
 from xnobrain.trusted_context import (
     conversation_context_signature,
     encode_conversation_context,
+    organization_role_signature,
     snapshot_signature,
 )
 
@@ -247,6 +248,35 @@ class RuntimeGatewayTests(unittest.IsolatedAsyncioTestCase):
             _ = [response async for response in call]
             relayed = {name.lower(): value for name, value in self.received["headers"]}
             self.assertEqual(relayed.get("x-xnobrain-time-token"), expected)
+
+    async def test_relays_verified_organization_role_only_when_signature_valid(self) -> None:
+        valid_sig = organization_role_signature(TOKEN, "user-1", "tenant-1", "org-1", "owner")
+        for sig, expected_role in ((valid_sig, "owner"), ("bad-signature", None)):
+            self.received.clear()
+            call = self.stub.Proxy(
+                _frames(
+                    _head(
+                        headers=(
+                            http_pb2.Header(
+                                name="x-xnobrain-verified-organization-role", values=[b"owner"]
+                            ),
+                            http_pb2.Header(
+                                name="x-xnobrain-organization-role-signature",
+                                values=[sig.encode()],
+                            ),
+                        )
+                    ),
+                    gateway_pb2.RuntimeGatewayServiceProxyRequest(end=http_pb2.StreamEnd()),
+                ),
+                metadata=(("x-xnobrain-internal-token", TOKEN),),
+            )
+            _ = [response async for response in call]
+            relayed = {name.lower(): value for name, value in self.received["headers"]}
+            self.assertEqual(relayed.get("x-xnobrain-verified-organization-role"), expected_role)
+            if expected_role is None:
+                self.assertNotIn("x-xnobrain-organization-role-signature", relayed)
+            else:
+                self.assertEqual(relayed.get("x-xnobrain-organization-role-signature"), valid_sig)
 
     async def test_relays_only_control_signed_conversation_context_claims(self) -> None:
         context = {

@@ -25,6 +25,9 @@ TRUSTED_CONVERSATION_CONTEXT_HEADER = "x-xnobrain-verified-conversation-context"
 TRUSTED_CONVERSATION_CONTEXT_SIGNATURE_HEADER = "x-xnobrain-conversation-context-signature"
 TRUSTED_CATALOG_RECIPE_HEADER = "x-xnobrain-verified-catalog-recipe"
 TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER = "x-xnobrain-catalog-recipe-signature"
+TRUSTED_ORGANIZATION_ROLE_HEADER = "x-xnobrain-verified-organization-role"
+TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER = "x-xnobrain-organization-role-signature"
+ORGANIZATION_ROLES = frozenset({"owner", "admin", "member"})
 TRUSTED_MCP_GRANT_HEADER = "x-xnobrain-mcp-grant"
 TRUSTED_NATIVE_PROVIDER_INTENT_HEADER = "x-xnobrain-native-provider-intent"
 TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER = "x-xnobrain-native-provider-signature"
@@ -41,6 +44,8 @@ TRUSTED_IDENTITY_HEADERS = frozenset(
         TRUSTED_CONVERSATION_CONTEXT_SIGNATURE_HEADER,
         TRUSTED_CATALOG_RECIPE_HEADER,
         TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
+        TRUSTED_ORGANIZATION_ROLE_HEADER,
+        TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER,
         TRUSTED_NATIVE_PROVIDER_INTENT_HEADER,
         TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER,
     }
@@ -71,6 +76,7 @@ class TrustedRequestContext:
     mcp_grant: str = field(default="", repr=False, compare=False)
     catalog_recipe: Mapping[str, Any] | None = None
     native_provider_intent: Mapping[str, Any] | None = None
+    organization_role: str = ""  # only ever set from a verified Control signature
 
 
 def _principal_material(
@@ -228,6 +234,30 @@ def conversation_context_signature(
     material = _principal_material(subject, tenant_id, organization_id)
     material += b"\x00" + encoded_context.encode("ascii")
     return hmac.new(token.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+
+def organization_role_signature(
+    token: str, subject: str, tenant_id: str, organization_id: str, role: str
+) -> str:
+    """Bind one organization role to the verified principal and Control's credential."""
+    material = _principal_material(subject, tenant_id, organization_id)
+    material += b"\x00organization-role\x00" + role.encode("utf-8")
+    return hmac.new(token.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+
+def verified_organization_role(
+    token: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+    role: str,
+    supplied_signature: str,
+) -> str:
+    """The role when its signature matches the verified principal, otherwise ``""``."""
+    if not (token and subject and organization_id) or role not in ORGANIZATION_ROLES:
+        return ""
+    expected = organization_role_signature(token, subject, tenant_id, organization_id, role)
+    return role if hmac.compare_digest(supplied_signature, expected) else ""
 
 
 def decode_verified_conversation_context(
@@ -516,4 +546,12 @@ def from_request(request: Any) -> TrustedRequestContext:
         str(headers.get(TRUSTED_MCP_GRANT_HEADER) or ""),
         recipe,
         intent,
+        organization_role=verified_organization_role(
+            token,
+            subject,
+            tenant_id,
+            organization_id,
+            _single_header(headers, TRUSTED_ORGANIZATION_ROLE_HEADER),
+            _single_header(headers, TRUSTED_ORGANIZATION_ROLE_SIGNATURE_HEADER),
+        ),
     )

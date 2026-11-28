@@ -13,6 +13,7 @@ from typing import Any
 
 from ..feature_flags import FEATURE_AUTO_SELF_LEARNING
 from ..feature_flags import enabled as feature_enabled
+from ..integrations.organization_funding import owns_organization_context
 from ..repositories.base import StoreError
 from ..repositories.learning import LearningRepository, digest
 from .base import ServiceError, iso, utc_now
@@ -123,17 +124,27 @@ class LearningService:
                 )
         ownership = getattr(trusted, "ownership_context", None) or {}
         if context_id == "personal":
-            if ownership and ownership.get("owner_kind") != "personal":
+            if os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip() == "organization" or (
+                ownership and ownership.get("owner_kind") != "personal"
+            ):
                 raise ServiceError(
                     "context authority required", status=403, code="learning_forbidden"
                 )
         else:
-            organization = str(getattr(trusted, "organization_id", "") or "")
+            organization = str(getattr(trusted, "organization_id", "") or "").strip()
+            role = str(getattr(trusted, "organization_role", "") or "").strip()
             if (
                 not organization
                 or context_id != f"organization:{organization}"
-                or ownership.get("owner_kind") != "organization"
-                or ownership.get("organization_id") != organization
+                or not owns_organization_context(organization)
+                or role not in {"owner", "admin"}
+                or (
+                    ownership
+                    and (
+                        ownership.get("owner_kind") != "organization"
+                        or ownership.get("organization_id") != organization
+                    )
+                )
             ):
                 raise ServiceError(
                     "context authority required", status=403, code="learning_forbidden"
@@ -150,6 +161,9 @@ class LearningService:
         from ..integrations.learning import native_seams_installed
 
         guard, resolvers = native_seams_installed()
+        ctx = str(context_id or "")
+        org_prefix = "organization:"
+        org_ok = not ctx.startswith(org_prefix) or owns_organization_context(ctx[len(org_prefix) :])
         reasons = [
             reason
             for ok, reason in (
@@ -157,11 +171,7 @@ class LearningService:
                 (guard, "native_review_guard_unavailable"),
                 (resolvers, "context_isolation_unavailable"),
                 (self.review_runner is not None, "review_runner_unavailable"),
-                # V1 reviews and their authorization (no role check) are personal-only.
-                (
-                    not str(context_id or "").startswith("organization:"),
-                    "organization_context_unsupported",
-                ),
+                (org_ok, "organization_workspace_required"),
             )
             if not ok
         ]
@@ -308,12 +318,6 @@ class LearningService:
                     updated[name].update(value)
                 else:
                     updated[name] = value
-            if updated["enabled"] and context_id != "personal":
-                raise ServiceError(
-                    "organization learning is unsupported",
-                    status=409,
-                    code="learning_context_unsupported",
-                )
             if updated["enabled"] and not (
                 updated["memory"]["enabled"] or updated["skills"]["enabled"]
             ):
@@ -623,14 +627,30 @@ class LearningService:
         marker = self.store.read(
             self.platform.repository.profile_path(agent_id) / ".community-profile-owner.json"
         )
-        # Ordinary Agents have no marker: the verified scope subject is the owner.
-        owner = marker.get("subject") if isinstance(marker, dict) else scope.get("subject")
+        if scope.get("context_id") == "personal":
+            # Ordinary Agents have no marker: the verified scope subject is the owner.
+            owner = marker.get("subject") if isinstance(marker, dict) else scope.get("subject")
+            actor_ok = bool(owner) and run.get("actor_user_id") == owner
+        else:
+            org_id = str(scope.get("context_id") or "").split(":", 1)[-1]
+            actor_ok = (
+                owns_organization_context(org_id)
+                and bool(run.get("actor_user_id"))
+                and context.get("owner_kind") == "organization"
+                and context.get("organization_id") == org_id
+                and (
+                    not isinstance(marker, dict)
+                    or (
+                        marker.get("organization_id") == org_id
+                        and marker.get("tenant_id") == scope.get("tenant_id")
+                    )
+                )
+            )
         if (
-            not owner
+            not actor_ok
             or run.get("agent_id") != agent_id
             or run.get("conversation_id") != session_id
             or run.get("status") != "completed"
-            or run.get("actor_user_id") != owner
             or run.get("actor_tenant_id") != scope.get("tenant_id")
             or expected_context != scope.get("context_id")
             or not isinstance(stored_context, dict)
@@ -663,14 +683,30 @@ class LearningService:
         review = None
         try:
             agent_id, session = record["agent_id"], str(record["conversation_id"])
+            context = record.get("ownership_context") or {}
+            context_id = self.context_id_of(context)
+            if context_id == "personal":
+                if os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip() == "organization":
+                    return
+                subject = str(record.get("actor_user_id") or "")
+                if not subject:
+                    return
+            else:
+                org_id = str(context.get("organization_id") or "")
+                if (
+                    context.get("owner_kind") != "organization"
+                    or not org_id
+                    or context_id != f"organization:{org_id}"
+                    or not owns_organization_context(org_id)
+                ):
+                    return
+                subject = ""
             scope = {
                 "tenant_id": str(record.get("actor_tenant_id") or ""),
                 "workspace_id": digest(str(self.platform.repository.data_dir)),
-                "context_id": "personal",
-                "subject": str(record.get("actor_user_id") or ""),
+                "context_id": context_id,
+                "subject": subject,
             }
-            if self.context_id_of(record.get("ownership_context") or {}) != "personal":
-                return
             root = self.store.scope_root(agent_id, scope, create=False)
             settings = self.store.read(root / "settings.json", {}) if root.is_dir() else {}
             if not settings.get("enabled"):

@@ -426,12 +426,27 @@ class ConversationRunService:
             # remain unknown; callers cannot supply this marker in the body.
             # `learning_eligible` is a server-side keyword: external API callers sign as
             # their key owner but are not the owner's own internal conversation.
+            from ..integrations.organization_funding import owns_organization_context
+
+            org_id = str(context.get("organization_id") or "")
+            personal_eligible = (
+                context.get("owner_kind") == "personal"
+                and context.get("payer_kind") == "personal"
+                and not org_id
+            )
+            org_eligible = (
+                context.get("owner_kind") == "organization"
+                and context.get("payer_kind") == "organization"
+                and bool(org_id)
+                and owns_organization_context(org_id)
+                and str(getattr(trusted_context, "organization_id", "") or "") == org_id
+                and str(getattr(trusted_context, "organization_role", "") or "")
+                in {"owner", "admin"}
+            )
             if (
                 signed
                 and learning_eligible
-                and context.get("owner_kind") == "personal"
-                and context.get("payer_kind") == "personal"
-                and not context.get("organization_id")
+                and (personal_eligible or org_eligible)
                 and not context.get("sponsor_grant_id")
                 and not ui_assistance
                 and custom_page_datasets is None

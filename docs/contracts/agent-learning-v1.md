@@ -130,7 +130,7 @@ Return capabilities separately from saved settings:
 }
 ```
 
-V1 reviews are Personal-only: for an Organization context capabilities report `available=false` with reason `organization_context_unsupported`, PATCH `enabled=true` and Approve fail with `409 learning_context_unsupported` (there is no Organization role check yet), while reading, Reject, Undo and disabling stay allowed.
+Organization learning requires an organization-owned Runtime (`owns_organization_context`); when the Runtime does not own that organization, capabilities report `available=false` with reason `organization_workspace_required`. Organization management, review, and approval routes require a verified `organization_role` of `owner` or `admin` (`403 learning_forbidden` otherwise), and `personal` context is rejected (`403 learning_forbidden`) in an organization-owned Runtime.
 
 `available=false` preserves saved preferences but blocks admission/commit. A
 backend-disabled feature returns `404 feature_disabled`. Older Runtimes may return
@@ -305,7 +305,7 @@ headers.
 | 401 | `trusted_subject_required` / missing authentication |
 | 403 | `learning_forbidden`, `protected_target`, `source_ineligible`, `safety_blocked` |
 | 404 | `feature_disabled`, `learning_not_found` or out-of-scope resource |
-| 409 | `learning_context_unsupported` (V1: enabling learning or approving a proposal in an Organization context), `revision_conflict`, `baseline_conflict`, `policy_changed`, `agent_busy`, `idempotency_conflict`, `recovery_required` |
+| 409 | `revision_conflict`, `baseline_conflict`, `policy_changed`, `agent_busy`, `idempotency_conflict`, `recovery_required` |
 | 410 | `operation_expired`, `undo_expired` |
 | 413 | `learning_payload_too_large` |
 | 422 | `invalid_learning_settings`, malformed fields/digests/filters |

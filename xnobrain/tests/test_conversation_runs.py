@@ -406,7 +406,9 @@ class ConversationRunServiceTests(unittest.IsolatedAsyncioTestCase):
             reviews=SimpleNamespace(cancel_agent=lambda *args, **kwargs: None),
             review_after_run=lambda *args: None,
         )
-        trusted = TrustedRequestContext("owner", "tenant") if signed else None
+        trusted = extra.pop("trusted_context", None) or (
+            TrustedRequestContext("owner", "tenant") if signed else None
+        )
         with patch.dict(
             os.environ,
             {
@@ -450,6 +452,53 @@ class ConversationRunServiceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(origin=name):
                 record = await self.stamped_run(number, **kwargs)
                 self.assertNotIn("learning_source", record)
+
+    async def test_learning_source_for_organization_runs(self):
+        from xnobrain.trusted_context import TrustedRequestContext
+
+        org_env = {
+            "RUNTIME_WORKSPACE_ID": "ws-org-1",
+            "RUNTIME_WORKSPACE_OWNER_KIND": "organization",
+            "RUNTIME_WORKSPACE_ORGANIZATION_ID": "org-1",
+        }
+        org_context = {
+            "id": "cctx-org-1",
+            "owner_kind": "organization",
+            "organization_id": "org-1",
+            "payer_kind": "organization",
+        }
+        with patch.dict("os.environ", org_env):
+            for idx, role in enumerate(("owner", "admin"), start=30):
+                trusted = TrustedRequestContext("owner", "tenant", "org-1", organization_role=role)
+                record = await self.stamped_run(idx, context=org_context, trusted_context=trusted)
+                self.assertEqual(record["learning_source"]["audience"], "internal")
+
+            denied_cases = {
+                "member": (
+                    org_context,
+                    TrustedRequestContext("owner", "tenant", "org-1", organization_role="member"),
+                ),
+                "missing_role": (
+                    org_context,
+                    TrustedRequestContext("owner", "tenant", "org-1", organization_role=""),
+                ),
+                "sponsor_payer": (
+                    {**org_context, "payer_kind": "organization_sponsor"},
+                    TrustedRequestContext("owner", "tenant", "org-1", organization_role="owner"),
+                ),
+                "sponsor_grant": (
+                    {**org_context, "sponsor_grant_id": "sgr-1"},
+                    TrustedRequestContext("owner", "tenant", "org-1", organization_role="owner"),
+                ),
+                "foreign_org": (
+                    {**org_context, "organization_id": "org-2"},
+                    TrustedRequestContext("owner", "tenant", "org-2", organization_role="owner"),
+                ),
+            }
+            for idx, (name, (ctx, tr)) in enumerate(denied_cases.items(), start=40):
+                with self.subTest(case=name):
+                    record = await self.stamped_run(idx, context=ctx, trusted_context=tr)
+                    self.assertNotIn("learning_source", record)
 
     async def test_agent_maker_identity_comes_from_verified_request_only(self):
         from xnobrain.services.conversations import ConversationsServiceMixin
