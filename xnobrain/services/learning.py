@@ -146,7 +146,7 @@ class LearningService:
             "subject": subject if context_id == "personal" else "",
         }
 
-    def _capabilities(self) -> dict:
+    def _capabilities(self, context_id: str | None = None) -> dict:
         from ..integrations.learning import native_seams_installed
 
         guard, resolvers = native_seams_installed()
@@ -157,6 +157,11 @@ class LearningService:
                 (guard, "native_review_guard_unavailable"),
                 (resolvers, "context_isolation_unavailable"),
                 (self.review_runner is not None, "review_runner_unavailable"),
+                # V1 reviews and their authorization (no role check) are personal-only.
+                (
+                    not str(context_id or "").startswith("organization:"),
+                    "organization_context_unsupported",
+                ),
             )
             if not ok
         ]
@@ -167,7 +172,7 @@ class LearningService:
             "reasons": [*reasons, "automatic_safety_gates_pending"],
         }
 
-    def _present(self, settings: dict, root=None) -> dict:
+    def _present(self, settings: dict, root=None, context_id: str | None = None) -> dict:
         # usage is live, so it is added only to GET; PATCH receipts are replayed verbatim
         now = utc_now()
         reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -185,7 +190,7 @@ class LearningService:
             **usage,
             "settings": settings,
             "capabilities": {
-                **self._capabilities(),
+                **self._capabilities(context_id),
                 "settings_revision": settings["revision"],
             },
         }
@@ -260,7 +265,9 @@ class LearningService:
         root = self.store.scope_root(agent_id, scope)
         with self.platform.repository._lock:
             self._recover_settings(root)
-            return self._present(self.store.read(root / "settings.json", deepcopy(_DEFAULTS)), root)
+            return self._present(
+                self.store.read(root / "settings.json", deepcopy(_DEFAULTS)), root, context_id
+            )
 
     def update_settings(self, agent_id: str, context_id: str, body: dict, trusted: Any) -> dict:
         scope = self._scope(agent_id, context_id, trusted)
@@ -301,6 +308,12 @@ class LearningService:
                     updated[name].update(value)
                 else:
                     updated[name] = value
+            if updated["enabled"] and context_id != "personal":
+                raise ServiceError(
+                    "organization learning is unsupported",
+                    status=409,
+                    code="learning_context_unsupported",
+                )
             if updated["enabled"] and not (
                 updated["memory"]["enabled"] or updated["skills"]["enabled"]
             ):
@@ -346,7 +359,7 @@ class LearningService:
                 )
             updated["revision"] += 1
             self.store.write(root / "settings-snapshots" / f"{current['revision']}.json", current)
-            result = self._present(updated)
+            result = self._present(updated, None, context_id)
             receipt = {"fingerprint": fingerprint, "result": result}
             self.store.write(
                 root / "settings-journal.json",

@@ -131,16 +131,30 @@ class RunnerTests(StagingTests):
         first, _ = self.run_one()
         self.assertEqual(first["status"], "completed")
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        # Actual usage (1500 observed) replaced the reservation; it is counted once.
-        self.assertEqual(self.service.store.day_tokens(self.root, day), 1500)
-        self.assertEqual(self.receipt()["counted_tokens"], 1500)
+        # Actual usage (1230 observed: cache reads weigh 0.1) replaced the reservation; it is counted once.
+        self.assertEqual(self.service.store.day_tokens(self.root, day), 1230)
+        self.assertEqual(self.receipt()["counted_tokens"], 1230)
         self.behavior = lambda request: request.usage.update(input_tokens=11000)
         second, _ = self.run_one(6)
         self.assertEqual(second["status"], "no_op")
-        self.assertEqual(self.service.store.day_tokens(self.root, day), 12500)
+        self.assertEqual(self.service.store.day_tokens(self.root, day), 12230)
         third, _ = self.run_one(7)
         self.assertEqual(third["reason_code"], "learning_budget_exhausted")
         self.assertEqual(len(self.calls), 2)
+
+    def test_cache_reads_count_at_a_tenth_rounded_up(self):
+        self.behavior = lambda request: request.usage.update(
+            input_tokens=19045,
+            output_tokens=2282,
+            cache_read_tokens=96128,
+            api_calls=7,
+        )
+        done, _ = self.run_one()
+        receipt = self.receipt()
+        self.assertEqual(done["status"], "no_op")
+        self.assertEqual(receipt["counted_tokens"], 19045 + 2282 + 9613)  # 30,940
+        self.assertEqual(receipt["usage"]["cache_read_tokens"], 96128)  # raw counter kept
+        self.assertEqual(receipt["weights"], {"cache_read_tokens": 0.1})
 
     def test_unknown_bounds_or_price_fail_closed(self):
         self.context_tokens = 0
@@ -173,7 +187,7 @@ class RunnerTests(StagingTests):
         done, _ = self.run_one()
         self.assertEqual((done["status"], done["reason_code"]), ("failed", "review_failed"))
         receipt = self.receipt()
-        self.assertEqual((receipt["state"], receipt["counted_tokens"]), ("failed", 1500))
+        self.assertEqual((receipt["state"], receipt["counted_tokens"]), ("failed", 1230))
         self.assertFalse((self.root / "proposals").exists())
 
     def test_unreported_usage_keeps_the_reservation_estimated(self):
@@ -195,7 +209,7 @@ class RunnerTests(StagingTests):
         self.assertNotEqual(done["status"], "completed")
         self.assertFalse((self.root / "proposals").exists())
         self.assertEqual(len(self.receipts()), 1)
-        self.assertEqual(self.receipt()["counted_tokens"], 1500)
+        self.assertEqual(self.receipt()["counted_tokens"], 1230)
 
     def test_task_cancellation_releases_the_receipt(self):
         def interrupted(request):

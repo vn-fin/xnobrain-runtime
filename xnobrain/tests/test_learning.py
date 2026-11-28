@@ -37,6 +37,63 @@ class LearningFixture(unittest.TestCase):
         )
 
 
+class OrganizationFailClosedTests(LearningFixture):
+    BODY = {
+        "expected_revision": 1,
+        "idempotency_key": "enable-org",
+        "enabled": True,
+        "memory": {"policy": "require_approval"},
+        "skills": {"policy": "require_approval"},
+    }
+
+    def organization(self):
+        self.trusted.organization_id = "org-a"
+        marker = self.repository.profile_path("agent") / ".community-profile-owner.json"
+        marker.write_text(
+            json.dumps({"subject": "owner", "tenant_id": "tenant", "organization_id": "org-a"})
+        )
+        self.trusted.ownership_context = {
+            "id": "cctx-a",
+            "owner_kind": "organization",
+            "organization_id": "org-a",
+        }
+
+    def test_organization_capabilities_are_unavailable_and_personal_is_unchanged(self):
+        capabilities = self.service._capabilities("organization:org-a")
+        self.assertFalse(capabilities["available"])
+        self.assertIn("organization_context_unsupported", capabilities["reasons"])
+        personal = self.service.get_settings("agent", "personal", self.trusted)["capabilities"]
+        self.assertNotIn("organization_context_unsupported", personal["reasons"])
+        self.organization()
+        shown = self.service.get_settings("agent", "organization:org-a", self.trusted)
+        self.assertFalse(shown["capabilities"]["available"])
+        self.assertIn("organization_context_unsupported", shown["capabilities"]["reasons"])
+
+    def test_enabling_in_an_organization_context_is_rejected(self):
+        self.organization()
+        with self.assertRaises(ServiceError) as denied:
+            self.service.update_settings(
+                "agent", "organization:org-a", dict(self.BODY), self.trusted
+            )
+        self.assertEqual(
+            (denied.exception.status, denied.exception.code), (409, "learning_context_unsupported")
+        )
+        disabled = {**self.BODY, "enabled": False, "idempotency_key": "off"}
+        self.service.update_settings("agent", "organization:org-a", disabled, self.trusted)
+
+    def test_personal_enable_still_works(self):
+        result = self.service.update_settings("agent", "personal", dict(self.BODY), self.trusted)
+        self.assertTrue(result["settings"]["enabled"])
+
+    def test_approving_in_an_organization_context_is_rejected(self):
+        self.organization()
+        with self.assertRaises(ServiceError) as denied:
+            self.service.proposals.approve(
+                "agent", "organization:org-a", "lp_" + "0" * 32, {}, self.trusted
+            )
+        self.assertEqual(denied.exception.code, "learning_context_unsupported")
+
+
 class LearningSettingsTests(LearningFixture):
     def test_settings_are_disabled_and_persist_idempotently(self):
         self.assertFalse(

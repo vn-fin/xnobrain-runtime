@@ -381,6 +381,76 @@ class ConversationRunServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_revision(first["id"], 2)
         self.assertNotIn("_agent_maker_principal", self.agents.received)
 
+    async def stamped_run(self, number, *, context=None, signed=True, **extra):
+        """Start a run with the learning flag on and return the stored record."""
+        from types import SimpleNamespace
+
+        from xnobrain.services.conversations import ConversationsServiceMixin
+        from xnobrain.trusted_context import TrustedRequestContext
+
+        context = {**ConversationsServiceMixin._personal_context(), **(context or {})}
+        session = f"session-{number}"
+        self.repository.create_conversation_context(
+            self.repository.live_profile_path("agent-one"),
+            {
+                **context,
+                "agent_id": "agent-one",
+                "conversation_id": session,
+                "actor_user_id": "owner",
+                "actor_tenant_id": "tenant",
+            },
+        )
+        self.service.learning = SimpleNamespace(
+            knowledge_binding=lambda *args: None,
+            scope_verified=lambda *args: True,
+            reviews=SimpleNamespace(cancel_agent=lambda *args, **kwargs: None),
+            review_after_run=lambda *args: None,
+        )
+        trusted = TrustedRequestContext("owner", "tenant") if signed else None
+        with patch.dict(
+            os.environ,
+            {
+                "FT_ENABLE_AUTO_SELF_LEARNING": "true",
+                "FT_ENABLE_UI_CUSTOMIZATION": "true",
+                "FT_ENABLE_AGENT_CUSTOM_PAGE": "true",
+            },
+        ):
+            run = await self.service.start_run(
+                "agent-one",
+                session,
+                {"input": "Synthetic task"},
+                ownership_context=context,
+                trusted_context=trusted,
+                **extra,
+            )
+        stored = self.repository.get_conversation_run("agent-one", session, run["id"])
+        await self.service.cancel_run("agent-one", session, run["id"])
+        return stored
+
+    async def test_learning_source_is_stamped_only_for_ordinary_personal_runs(self):
+        ordinary = await self.stamped_run(1)
+        self.assertEqual(ordinary["learning_source"]["audience"], "internal")
+
+    async def test_learning_source_is_never_stamped_for_other_origins(self):
+        organization = {
+            "owner_kind": "organization",
+            "organization_id": "org-1",
+            "payer_kind": "organization_sponsor",
+        }
+        cases = {
+            "unsigned": {"signed": False},
+            "organization_owned": {"context": organization},
+            "organization_paid": {"context": {"payer_kind": "organization_sponsor"}},
+            "sponsor_grant": {"context": {"sponsor_grant_id": "sgr-1"}},
+            "ui_assistance": {"ui_assistance": {"surface": "page"}},
+            "custom_page": {"custom_page_datasets": ["articles"], "custom_page_revision": 1},
+            "external_api": {"learning_eligible": False},
+        }
+        for number, (name, kwargs) in enumerate(cases.items(), start=10):
+            with self.subTest(origin=name):
+                record = await self.stamped_run(number, **kwargs)
+                self.assertNotIn("learning_source", record)
+
     async def test_agent_maker_identity_comes_from_verified_request_only(self):
         from xnobrain.services.conversations import ConversationsServiceMixin
         from xnobrain.trusted_context import TrustedRequestContext

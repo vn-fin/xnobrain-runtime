@@ -112,6 +112,7 @@ class ConversationRunService:
         dispatch_guard=None,
         custom_page_schedule: str | None = None,
         ui_assistance: dict | None = None,
+        learning_eligible: bool = True,
     ) -> dict[str, Any]:
         runtime_updates = getattr(self, "runtime_updates", None)
         if runtime_updates is not None:
@@ -423,8 +424,11 @@ class ConversationRunService:
             # Only a newly authorized, ordinary first-party run receives this
             # host-owned provenance. Old records and other execution origins
             # remain unknown; callers cannot supply this marker in the body.
+            # `learning_eligible` is a server-side keyword: external API callers sign as
+            # their key owner but are not the owner's own internal conversation.
             if (
                 signed
+                and learning_eligible
                 and context.get("owner_kind") == "personal"
                 and context.get("payer_kind") == "personal"
                 and not context.get("organization_id")

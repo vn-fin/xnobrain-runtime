@@ -38,7 +38,11 @@ class FakePlatform:
         self.created = (agent_id, body, trusted.subject)
         return {"id": "session-api"}
 
-    async def start_conversation_run(self, agent_id, conversation_id, body, trusted):
+    async def start_conversation_run(
+        self, agent_id, conversation_id, body, trusted, learning_eligible=True
+    ):
+        # External API callers must never be treated as the owner's internal chat.
+        assert learning_eligible is False
         self.started = (agent_id, conversation_id, body, trusted.subject)
         return {"id": "run-api"}
 

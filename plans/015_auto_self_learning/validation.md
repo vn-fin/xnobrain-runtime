@@ -23,7 +23,7 @@ transcripts or secrets into reports.
 | ASL-A11 | R11,R12 | Undo memory add/replace/remove and new/edited skills/references/provenance/discovery; later edits conflict; expired/missing backups cannot succeed; interrupted Undo recovers |
 | ASL-A12 | R13 | One active/one deferred/coalescing; new turn/stop/disable/delete/restart/maintenance; stale workers cannot commit; leases remain valid and clean up |
 | ASL-A13 | R14 | Actual mocked outbound transport retains headers/claims through child/coordinator/smart-route wrappers; inherited/explicit model correct, no payer fallback; receipt survives parent DB closure |
-| ASL-A14 | R14 | Token reservations/iteration/daily caps, cached/reasoning counters, unknown pricing and evaluator budget; exhaustion prevents dispatch; receipts/reconciliation avoid double counting |
+| ASL-A14 | R14 | Token reservations/iteration/daily caps, cached/reasoning counters (cache reads count at weight 0.1, rounded up; other tokens in full; receipt records the weight), unknown pricing and evaluator budget; exhaustion prevents dispatch; receipts/reconciliation avoid double counting |
 | ASL-A15 | R12,R18 | History includes no-op/rejected/blocked/applied/undone; deleted/forbidden sources leak no excerpts; coupled retention/expiry; export/clone/Community excludes private state |
 | ASL-A16 | R16 | Browser Settings/Pending/History/diff/sources/Undo; reload/Back/context changes/errors/network retries; chat unblocked; localization/accessibility and no N+1 |
 | ASL-A17 | R01,R13,R17 | Upgrade/downgrade/mixed consumers, flag off/crafted API/native paths, missing optional dependency; existing foreground and FT0004/Doctor suites pass |

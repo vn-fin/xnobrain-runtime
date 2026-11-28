@@ -102,7 +102,7 @@ effective values, units and counter scope. Do not accept zero as an enable/disab
 workaround.
 
 The token ceilings above are **proposed V1 guardrails**, not benchmarked values.
-Count provider-reported billable input/output/reasoning tokens, not output alone.
+Count provider-reported billable input/output/reasoning tokens, not output alone. Budget weighting: input, cache-write and output tokens count in full; cache-read tokens count at a fixed weight of 0.1, rounded up (`ceil`), because cache reads bill at about a tenth of input and are never free. Receipts keep the raw counters and record `weights: {"cache_read_tokens": 0.1}` so `counted_tokens` can be reconciled.
 Iterations are 1..16; token caps are positive integers and daily caps cannot be
 smaller than per-review caps. Runtime policy owns upper bounds; clients cannot
 exceed them. Daily usage resets at UTC midnight for the same Agent/context/payer
@@ -129,6 +129,8 @@ Return capabilities separately from saved settings:
   "settings_revision": 2
 }
 ```
+
+V1 reviews are Personal-only: for an Organization context capabilities report `available=false` with reason `organization_context_unsupported`, PATCH `enabled=true` and Approve fail with `409 learning_context_unsupported` (there is no Organization role check yet), while reading, Reject, Undo and disabling stay allowed.
 
 `available=false` preserves saved preferences but blocks admission/commit. A
 backend-disabled feature returns `404 feature_disabled`. Older Runtimes may return
@@ -303,7 +305,7 @@ headers.
 | 401 | `trusted_subject_required` / missing authentication |
 | 403 | `learning_forbidden`, `protected_target`, `source_ineligible`, `safety_blocked` |
 | 404 | `feature_disabled`, `learning_not_found` or out-of-scope resource |
-| 409 | `revision_conflict`, `baseline_conflict`, `policy_changed`, `agent_busy`, `idempotency_conflict`, `recovery_required` |
+| 409 | `learning_context_unsupported` (V1: enabling learning or approving a proposal in an Organization context), `revision_conflict`, `baseline_conflict`, `policy_changed`, `agent_busy`, `idempotency_conflict`, `recovery_required` |
 | 410 | `operation_expired`, `undo_expired` |
 | 413 | `learning_payload_too_large` |
 | 422 | `invalid_learning_settings`, malformed fields/digests/filters |

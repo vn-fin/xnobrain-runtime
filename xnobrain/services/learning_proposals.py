@@ -78,6 +78,12 @@ class LearningProposals:
 
     # -- decisions ---------------------------------------------------------
     def approve(self, agent_id, context_id, proposal_id, body, trusted):
+        if context_id != "personal":  # no role check exists for organization contexts yet
+            raise ServiceError(
+                "organization learning is unsupported",
+                status=409,
+                code="learning_context_unsupported",
+            )
         scope, root = self._open(agent_id, context_id, trusted, force=True)
 
         def run():

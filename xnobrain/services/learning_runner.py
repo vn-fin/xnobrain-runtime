@@ -10,6 +10,7 @@ the parent conversation DB) is settled on success, failure and cancel.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import uuid
 from contextlib import nullcontext
@@ -23,6 +24,7 @@ from .base import ServiceError, iso
 from .learning_reviews import LEASE_SECONDS
 
 MAX_OUTPUT_TOKENS = 4096  # our own per-call output cap, passed to the engine as max_tokens
+CACHE_READ_WEIGHT = 0.1  # cache reads bill at about a tenth of input; never free
 PROMPT_OVERHEAD_TOKENS = 4000  # system prompt, tool schemas and the review instruction
 _USAGE_KEYS = (
     "input_tokens",
@@ -172,7 +174,7 @@ class LearningReviewRunner:
         # Hermes counts non-cached input separately; reasoning tokens are part of output.
         observed = (
             usage["input_tokens"]
-            + usage["cache_read_tokens"]
+            + math.ceil(usage["cache_read_tokens"] * CACHE_READ_WEIGHT)
             + usage["cache_write_tokens"]
             + usage["output_tokens"]
         )
@@ -193,6 +195,7 @@ class LearningReviewRunner:
                     state=state,
                     usage=usage,
                     counted_tokens=counted,
+                    weights={"cache_read_tokens": CACHE_READ_WEIGHT},
                     measurement=measurement,
                     settled_at=iso(),
                 )

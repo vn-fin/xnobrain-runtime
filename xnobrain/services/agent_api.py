@@ -118,6 +118,7 @@ class AgentAPIService:
                 conversation_id,
                 run_body,
                 trusted_context,
+                learning_eligible=False,  # API callers are not the owner's internal chat
             )
         return conversation_id, run
 
