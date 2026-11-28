@@ -434,9 +434,11 @@ class ConversationRunService:
                 and context.get("payer_kind") == "personal"
                 and not org_id
             )
+            # Control offers organization chats only a personal (confirmed by the
+            # owner/admin) or sponsor payer; sponsor-funded runs stay excluded below.
             org_eligible = (
                 context.get("owner_kind") == "organization"
-                and context.get("payer_kind") == "organization"
+                and context.get("payer_kind") in {"organization", "personal"}
                 and bool(org_id)
                 and owns_organization_context(org_id)
                 and str(getattr(trusted_context, "organization_id", "") or "") == org_id

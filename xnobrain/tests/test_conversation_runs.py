@@ -472,8 +472,18 @@ class ConversationRunServiceTests(unittest.IsolatedAsyncioTestCase):
                 trusted = TrustedRequestContext("owner", "tenant", "org-1", organization_role=role)
                 record = await self.stamped_run(idx, context=org_context, trusted_context=trusted)
                 self.assertEqual(record["learning_source"]["audience"], "internal")
+            # An owner or admin who confirmed personal funding still teaches the organization.
+            trusted = TrustedRequestContext("owner", "tenant", "org-1", organization_role="admin")
+            record = await self.stamped_run(
+                32, context={**org_context, "payer_kind": "personal"}, trusted_context=trusted
+            )
+            self.assertEqual(record["learning_source"]["audience"], "internal")
 
             denied_cases = {
+                "member_personal_payer": (
+                    {**org_context, "payer_kind": "personal"},
+                    TrustedRequestContext("owner", "tenant", "org-1", organization_role="member"),
+                ),
                 "member": (
                     org_context,
                     TrustedRequestContext("owner", "tenant", "org-1", organization_role="member"),

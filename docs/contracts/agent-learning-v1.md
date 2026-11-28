@@ -130,7 +130,7 @@ Return capabilities separately from saved settings:
 }
 ```
 
-Organization learning requires an organization-owned Runtime (`owns_organization_context`); when the Runtime does not own that organization, capabilities report `available=false` with reason `organization_workspace_required`. Organization management, review, and approval routes require a verified `organization_role` of `owner` or `admin` (`403 learning_forbidden` otherwise), and `personal` context is rejected (`403 learning_forbidden`) in an organization-owned Runtime.
+Organization learning requires an organization-owned Runtime (`owns_organization_context`); when the Runtime does not own that organization, capabilities report `available=false` with reason `organization_workspace_required`. Organization management, review, and approval routes require a verified `organization_role` of `owner` or `admin` (`403 learning_forbidden` otherwise), and `personal` context is rejected (`403 learning_forbidden`) in an organization-owned Runtime. An organization-owned conversation is a learning source only for a verified owner or admin, with payer `organization` or a personal payer the owner/admin confirmed; sponsor-funded runs never are. The review uses the same Router binding as the source run.
 
 `available=false` preserves saved preferences but blocks admission/commit. A
 backend-disabled feature returns `404 feature_disabled`. Older Runtimes may return
