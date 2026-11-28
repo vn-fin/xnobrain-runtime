@@ -583,8 +583,9 @@ class LearningContextBindingTests(LearningFixture):
 
     def test_binding_requires_feature_flag(self):
         self.enable()
-        self.assertIsNone(
-            self.service.knowledge_binding(
-                "agent", {"id": "cctx-1", "owner_kind": "personal"}, self.trusted
+        with patch.dict("os.environ", {"FT_ENABLE_AUTO_SELF_LEARNING": "false"}):
+            self.assertIsNone(
+                self.service.knowledge_binding(
+                    "agent", {"id": "cctx-1", "owner_kind": "personal"}, self.trusted
+                )
             )
-        )
