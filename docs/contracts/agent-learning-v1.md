@@ -169,7 +169,15 @@ localize. `summary_kind` is one of `memory_added`, `memory_removed`,
 `skill_created`, `skill_updated`. Both are deterministic, derived from the staged
 candidate only after the mandatory safety check passes, and never written to
 history event files or logs; history listings resolve them from the proposal
-record at read time and omit them when that record no longer exists. It belongs to one subsystem/context. A
+record at read time and omit them when that record no longer exists. Items may also carry an optional
+`description`: one plain-language sentence (at most 140 characters, in the language
+of the user's conversation) saying how the Agent's behavior will change, written by
+the review model as a final `MEMORY_NOTE:` / `SKILL_NOTE:` line. It is untrusted
+model text: control characters and markup are stripped, the length is capped, it is
+dropped when it contains a credential, URL or anything the mandatory safety scan
+rejects, and it is stored only when the proposal's mandatory safety check passed. It
+follows the same private rules as `summary` (resolved at read time, never in history
+files or logs); clients show it first and fall back to `summary`. It belongs to one subsystem/context. A
 skill manifest may contain multiple files; metadata/provenance/discovery are in
 the same transaction. Never combine Automatic Memory and Require Approval Skills in one
 commit.

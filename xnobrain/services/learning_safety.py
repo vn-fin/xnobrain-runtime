@@ -25,6 +25,8 @@ _ALLOWED = re.compile(
     r"(?:SKILL\.md|references/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(?:md|txt|json|yaml|yml|toml|csv)))"
 )
 _SUMMARY_LIMIT = 120
+_DESCRIPTION_LIMIT = 140
+_MARKUP = re.compile(r"<[^>]*>|[`*#<>\[\]{}|\\]")
 _MEMORY_SEPARATOR = re.compile(r"(?m)^[ \t]*§[ \t]*\r?$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SPACES = re.compile(r"\s+")
@@ -171,13 +173,13 @@ def _collapse(text: str) -> str:
     return _SPACES.sub(" ", _CONTROL.sub(" ", text)).strip()
 
 
-def _summarize(text: str) -> str | None:
+def _summarize(text: str, limit: int = _SUMMARY_LIMIT) -> str | None:
     value = _collapse(text)
     if not value:
         return None
-    if len(value) <= _SUMMARY_LIMIT:
+    if len(value) <= limit:
         return value
-    clipped = value[: _SUMMARY_LIMIT - 1]
+    clipped = value[: limit - 1]
     cut = clipped.rfind(" ")
     if cut > 0:
         clipped = clipped[:cut]
@@ -264,6 +266,28 @@ def summarize_change(
         return None
     text = _summarize(found[1]) if found else None
     return (found[0], text) if text else None
+
+
+def sanitize_description(text: object) -> str | None:
+    """Plain one-line model text for the UI, or None when empty or unsafe.
+
+    Untrusted: markup and control characters are removed, length is capped, and
+    anything the mandatory safety checks would reject (credentials, URLs, prompt
+    injection) drops the whole text. Only called after the candidate's own check passed.
+    """
+    if not isinstance(text, str):
+        return None
+    value = _summarize(_MARKUP.sub(" ", text), _DESCRIPTION_LIMIT)
+    if not value or _URL.search(value) or _secret(value):
+        return None
+    try:
+        from tools.threat_patterns import first_threat_message
+
+        if first_threat_message(value, scope="strict"):
+            return None
+    except Exception:  # noqa: BLE001 - an unavailable checker never lets model text through
+        return None
+    return value
 
 
 def unified_diffs(baseline: dict[str, bytes | None], files: dict[str, bytes]) -> dict[str, str]:

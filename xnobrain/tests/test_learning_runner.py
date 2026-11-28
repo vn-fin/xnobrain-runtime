@@ -270,6 +270,42 @@ class NativeExecutorTests(unittest.TestCase):
         self.assertEqual(request.usage["input_tokens"], 10)
         self.assertEqual(request.usage["api_calls"], 1)
 
+    def test_notes_are_read_from_the_forks_final_reply(self):
+        from agent import background_review
+
+        from xnobrain.integrations.learning import knowledge_scope, native_review_executor
+        from xnobrain.services.learning_runner import ReviewRequest
+
+        class Agent:
+            def __init__(self, **kwargs):
+                pass
+
+        def spawn(parent, messages, **kwargs):
+            def target():
+                fork = [
+                    {"role": "user", "content": "old"},
+                    {"role": "user", "content": "prompt"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+                    {"role": "assistant", "content": "ok\nMEMORY_NOTE: Dùng độ C."},
+                ]
+                background_review.summarize_background_review_actions(fork, messages[:1])
+
+            return target, "prompt"
+
+        before = background_review.summarize_background_review_actions
+        request = ReviewRequest(
+            "lr_1", "agent", "cx/m", [{"role": "user"}], 3, 4096, trigger="memory"
+        )
+        with (
+            patch("run_agent.AIAgent", Agent),
+            patch.object(background_review, "spawn_background_review_thread", spawn),
+            patch.dict("os.environ", {"RUNTIME_LLM_API_KEY": "k"}),
+            knowledge_scope("/fixture", review=True),
+        ):
+            native_review_executor(request)
+        self.assertEqual(request.notes, {"memory": "Dùng độ C."})
+        self.assertIs(background_review.summarize_background_review_actions, before)
+
 
 if __name__ == "__main__":
     unittest.main()

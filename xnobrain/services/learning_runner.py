@@ -46,6 +46,7 @@ class ReviewRequest:
     max_tokens: int
     usage: dict = field(default_factory=dict)
     trigger: str = "memory"
+    notes: dict = field(default_factory=dict)  # untrusted per-subsystem plain-language lines
 
 
 def _unavailable(message="budget enforcement unavailable"):
@@ -247,6 +248,7 @@ class LearningReviewRunner:
             request.usage["started"] = True
             with accounting:
                 self.executor(request)
+            review["notes"] = request.notes
             state = "settled"
         except Exception:
             state = "failed"

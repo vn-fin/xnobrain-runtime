@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
@@ -350,6 +351,62 @@ class _UsageCollector:
 
 _iteration_lock = threading.Lock()
 
+_MEMORY_RULE = (
+    "\nWhen new information refines or extends an existing memory entry, replace that "
+    "entry instead of adding a near-duplicate, and never add an entry that already exists."
+)
+_SKILL_RULE = (
+    "\nCreate skills without a category. Edit only the managed SKILL.md or text "
+    "references. Do not delete skills or files, or add scripts. Prefer updating an "
+    "existing managed skill that covers the same task over creating a new one. Do not "
+    "create a skill for something that is only a user preference or a fact about the "
+    "user; that belongs in memory."
+)
+_NOTE_RULE = (
+    "\nEnd your final reply with one line per subsystem you changed, exactly "
+    "{lines}. Each is one plain sentence of at most 140 characters, in the language "
+    "the user wrote in, saying how your behavior will change for an ordinary user. "
+    "No file names, no technical words. If you changed nothing, write no such line."
+)
+_NOTE_LINE = re.compile(r"(?mi)^[\s>*_`#-]*(MEMORY|SKILL)_NOTE[\s*_`]*:\s*(.+)$")
+
+
+def _prompt_suffixes(trigger: str) -> dict[str, str]:
+    """Prompt attribute -> suffix the executor appends for a review trigger."""
+    memory = trigger in {"memory", "both"}
+    skills = trigger in {"skills", "both"}
+    lines = " and ".join(
+        f"`{name}_NOTE: <sentence>`"
+        for name, wanted in (("MEMORY", memory), ("SKILL", skills))
+        if wanted
+    )
+    note = _NOTE_RULE.format(lines=lines)
+    if memory and skills:
+        return {"_COMBINED_REVIEW_PROMPT": _MEMORY_RULE + _SKILL_RULE + note}
+    if memory:
+        return {"_MEMORY_REVIEW_PROMPT": _MEMORY_RULE + note}
+    return {"_SKILL_REVIEW_PROMPT": _SKILL_RULE + note}
+
+
+def final_reply(messages: list) -> str:
+    """Text of the last assistant message that is not a tool call, else empty."""
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            content = message.get("content")
+            if isinstance(content, str) and not message.get("tool_calls"):
+                return content
+            return ""
+    return ""
+
+
+def parse_notes(text: str) -> dict[str, str]:
+    """`{"memory": ..., "skills": ...}` from MEMORY_NOTE:/SKILL_NOTE: lines; first one wins."""
+    notes: dict[str, str] = {}
+    for match in _NOTE_LINE.finditer(text or ""):
+        key = "memory" if match.group(1).upper() == "MEMORY" else "skills"
+        notes.setdefault(key, match.group(2).strip(" *_`"))
+    return notes
+
 
 def native_review_executor(request, profile_dir=None):
     """Run Hermes' native review fork synchronously on the bound staging scope.
@@ -390,15 +447,8 @@ def native_review_executor(request, profile_dir=None):
             session_id=request.review_id,
         )
         parent._session_db = _UsageCollector(request.usage)
-        if request.trigger in {"skills", "both"}:
-            for name in ("_SKILL_REVIEW_PROMPT", "_COMBINED_REVIEW_PROMPT"):
-                setattr(
-                    parent,
-                    name,
-                    getattr(background_review, name)
-                    + "\nCreate skills without a category. Edit only the managed SKILL.md "
-                    "or text references. Do not delete skills or files, or add scripts.",
-                )
+        for name, suffix in _prompt_suffixes(request.trigger).items():
+            setattr(parent, name, getattr(background_review, name) + suffix)
         target, _prompt = background_review.spawn_background_review_thread(
             parent,
             request.messages,
@@ -407,10 +457,22 @@ def native_review_executor(request, profile_dir=None):
             task_cfg={"enabled": True},
         )
         # The fork's iteration budget is a module constant; bound it for this call only.
+        # The fork's final reply is not returned, so the action summarizer (which receives
+        # the fork's messages) is wrapped for this call to read the plain-language notes.
+        replies = []
         with _iteration_lock:
             original = background_review._REVIEW_MAX_ITERATIONS
+            summarize = background_review.summarize_background_review_actions
+
+            def capture(review_messages, snapshot, *args, **kwargs):
+                replies.append(final_reply(list(review_messages)[len(snapshot) :]))
+                return summarize(review_messages, snapshot, *args, **kwargs)
+
             background_review._REVIEW_MAX_ITERATIONS = request.max_iterations
+            background_review.summarize_background_review_actions = capture
             try:
                 target()
             finally:
                 background_review._REVIEW_MAX_ITERATIONS = original
+                background_review.summarize_background_review_actions = summarize
+        request.notes.update(parse_notes(replies[-1] if replies else ""))

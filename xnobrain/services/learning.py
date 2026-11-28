@@ -416,6 +416,7 @@ class LearningService:
             "settings_revision",
             "summary",
             "summary_kind",
+            "description",
         }
         public = {key: value for key, value in record.items() if key in fields}
         expires = parse_time(public.get("undo_expires_at"))
@@ -504,6 +505,9 @@ class LearningService:
         summary, kind = record.get("summary"), record.get("summary_kind")
         if isinstance(summary, str) and summary and isinstance(kind, str):
             event["summary"], event["summary_kind"] = summary, kind
+        description = record.get("description")
+        if isinstance(description, str) and description:
+            event["description"] = description
 
     def get_record(self, agent_id, context_id, kind, identifier, trusted):
         scope = self._scope(agent_id, context_id, trusted)
@@ -541,8 +545,10 @@ class LearningService:
                     copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     copy.write_bytes(data)
                 (staging / "knowledge").mkdir(mode=0o700, parents=True, exist_ok=True)
+            run = {**review, "scope": scope}
             with knowledge_scope(staging, review=True):
-                self.review_runner({**review, "scope": scope})
+                self.review_runner(run)
+            notes = run.get("notes") if isinstance(run.get("notes"), dict) else {}
             after = snapshot_knowledge(staging / "knowledge")
             if set(live) - set(after):
                 raise ServiceError("deletion unsupported", status=422, code="unsupported_change")
@@ -565,6 +571,7 @@ class LearningService:
                     {"subsystem": subsystem},
                     files,
                     expected_baseline={ref: live.get(ref) for ref in files},
+                    description=notes.get(subsystem),
                 )
                 ids.append(proposal["id"])
                 if proposal["auto_apply_eligible"] and self._capabilities()["automatic_available"]:
@@ -691,9 +698,17 @@ class LearningService:
             if review and review.get("id"):
                 self.reviews._release(review["id"])
 
-    def stage(self, agent_id, scope, review, proposal, files, *, expected_baseline=None):
+    def stage(
+        self, agent_id, scope, review, proposal, files, *, expected_baseline=None, description=None
+    ):
         """Stage a source-bound candidate; only trusted Runtime callers may call this."""
-        from .learning_safety import classify_risk, run_checks, summarize_change, unified_diffs
+        from .learning_safety import (
+            classify_risk,
+            run_checks,
+            sanitize_description,
+            summarize_change,
+            unified_diffs,
+        )
 
         self.reviews.require_fence(agent_id, scope, review)
         subsystem = proposal.get("subsystem")
@@ -756,6 +771,9 @@ class LearningService:
             }
             if changed:
                 record["summary_kind"], record["summary"] = changed
+            # Model-written plain-language sentence: same gate as `summary`, plus its own scan.
+            if not unsafe and (text := sanitize_description(description)):
+                record["description"] = text
             staging = root / (".proposal-" + uuid.uuid4().hex)
             target = root / "proposals" / proposal_id
             try:
