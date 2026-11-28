@@ -50,22 +50,36 @@ class KnowledgeBinding:
     """Internal-only value built after trusted scope authorization."""
 
     root: Path
+    skill_interval: int = 0
 
 
 _knowledge_root = ContextVar("xnobrain_learning_knowledge_root", default=None)
+_review_root = ContextVar("xnobrain_learning_review_root", default=None)
 
 
 @contextmanager
-def knowledge_scope(context_root):
+def knowledge_scope(context_root, *, review=False):
     """Bind a server-derived context root for one execution context."""
     root = Path(context_root)
     if not root.is_absolute():
         raise ValueError("knowledge root must be absolute")
     token = _knowledge_root.set(root / "knowledge")
+    review_token = _review_root.set(root if review else None)
     try:
         yield
     finally:
+        _review_root.reset(review_token)
         _knowledge_root.reset(token)
+
+
+def _review_dispatch(original, select):
+    @wraps(original)
+    def resolve(*args, **kwargs):
+        root = _review_root.get()
+        return original(*args, **kwargs) if root is None else select(root, *args, **kwargs)
+
+    resolve._xnobrain_knowledge_resolver = True
+    return resolve
 
 
 def _path_dispatch(original, suffix):
@@ -140,7 +154,7 @@ def install_knowledge_resolvers():
     """
     import run_agent
     from agent import prompt_builder, skill_utils
-    from tools import memory_tool, skill_manager_tool, skills_tool
+    from tools import memory_tool, skill_manager_tool, skill_usage, skills_tool, write_approval
 
     def install(module, name, factory):
         original = getattr(module, name)
@@ -159,6 +173,28 @@ def install_knowledge_resolvers():
     install(skill_utils, "normalize_skill_lookup_name", _lookup_dispatch)
     # system_prompt calls the alias imported by run_agent, not the definition.
     install(run_agent, "build_skills_system_prompt", _prompt_dispatch)
+    install(
+        prompt_builder,
+        "_skills_prompt_snapshot_path",
+        lambda original: _path_dispatch(original, ("..", ".skills_prompt_snapshot.json")),
+    )
+    install(
+        skill_usage,
+        "_skills_dir",
+        lambda original: _review_dispatch(original, lambda root: root / "skill-usage"),
+    )
+    install(
+        write_approval,
+        "write_approval_enabled",
+        lambda original: _review_dispatch(original, lambda root, subsystem: False),
+    )
+    install(
+        write_approval,
+        "_pending_dir",
+        lambda original: _review_dispatch(
+            original, lambda root, subsystem: root / "pending" / subsystem
+        ),
+    )
 
 
 def native_seams_installed() -> tuple[bool, bool]:
@@ -206,13 +242,7 @@ def transcript_fingerprint(profile: Path, session_id: str) -> tuple[int, str]:
         rows = connection.execute(
             "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,)
         ).fetchall()
-        payload = json.dumps(
-            [dict(row) for row in rows],
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
-        return len(rows), "sha256:" + hashlib.sha256(payload).hexdigest()
+        return len(rows), _message_rows_digest(rows)
     finally:
         connection.close()
 
@@ -238,7 +268,7 @@ def snapshot_knowledge(knowledge: Path) -> dict[str, bytes]:
                 raise ValueError("invalid knowledge directory")
         for name in files:
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 200 * 1024:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 200 * 1024:
                 raise ValueError("invalid knowledge file")
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
             with os.fdopen(fd, "rb") as stream:
@@ -255,7 +285,19 @@ def snapshot_knowledge(knowledge: Path) -> dict[str, bytes]:
     return result
 
 
-def read_source_messages(profile: Path, session_id: str, count: int) -> list[dict]:
+def _message_rows_digest(rows) -> str:
+    payload = json.dumps(
+        [dict(row) for row in rows],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def read_source_messages(
+    profile: Path, session_id: str, count: int, *, expected_digest: str | None = None
+) -> list[dict]:
     """The first `count` native message rows of the source session, read-only."""
     database = profile / "state.db"
     if not database.is_file() or database.is_symlink():
@@ -269,6 +311,10 @@ def read_source_messages(profile: Path, session_id: str, count: int) -> list[dic
         ).fetchall()
     finally:
         connection.close()
+    if expected_digest is not None and (
+        len(rows) != count or _message_rows_digest(rows) != expected_digest
+    ):
+        raise ValueError("source messages changed")
     messages = []
     for row in rows:
         message = {key: row[key] for key in ("role", "content") if key in row.keys()}
@@ -306,18 +352,32 @@ _iteration_lock = threading.Lock()
 
 
 def native_review_executor(request, profile_dir=None):
-    """Run Hermes' native memory-review fork synchronously on the bound staging scope.
+    """Run Hermes' native review fork synchronously on the bound staging scope.
 
     The caller binds `knowledge_scope` and the request-local accounting headers. The
     parent's session DB is a usage collector, so nothing is written to a conversation DB.
     """
     from agent import background_review
     from run_agent import AIAgent
+    from tools import skill_usage
 
     from .conversation_credentials import conversation_profile_scope, workspace_router_key
     from .llm_router_support import LLM_ROUTER_API_BASE_URL, LLM_ROUTER_PROVIDER
 
     with conversation_profile_scope(Path(profile_dir)) if profile_dir else nullcontext():
+        root = _review_root.get()
+        if root is None:
+            raise RuntimeError("review staging scope required")
+        if request.trigger in {"skills", "both"}:
+            usage_dir = root / "skill-usage"
+            usage_dir.mkdir(mode=0o700)
+            managed = {}
+            for marker in (root / "knowledge" / "skills" / "custom").glob("*/.learning-managed"):
+                skill_id = marker.parent.name
+                if json.loads(marker.read_text()) == {"managed_by": "learning", "skill": skill_id}:
+                    managed[skill_id] = {"created_by": "agent"}
+            if not skill_usage.save_usage(managed):
+                raise RuntimeError("could not initialize review skill provenance")
         parent = AIAgent(
             base_url=LLM_ROUTER_API_BASE_URL,
             api_key=workspace_router_key(),
@@ -330,11 +390,20 @@ def native_review_executor(request, profile_dir=None):
             session_id=request.review_id,
         )
         parent._session_db = _UsageCollector(request.usage)
+        if request.trigger in {"skills", "both"}:
+            for name in ("_SKILL_REVIEW_PROMPT", "_COMBINED_REVIEW_PROMPT"):
+                setattr(
+                    parent,
+                    name,
+                    getattr(background_review, name)
+                    + "\nCreate skills without a category. Edit only the managed SKILL.md "
+                    "or text references. Do not delete skills or files, or add scripts.",
+                )
         target, _prompt = background_review.spawn_background_review_thread(
             parent,
             request.messages,
-            review_memory=True,
-            review_skills=False,
+            review_memory=request.trigger in {"memory", "both"},
+            review_skills=request.trigger in {"skills", "both"},
             task_cfg={"enabled": True},
         )
         # The fork's iteration budget is a module constant; bound it for this call only.

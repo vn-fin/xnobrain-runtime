@@ -1,15 +1,19 @@
 """Review staging adapter: durable candidates, fail-closed safety and risk."""
 
+import json
 import unittest
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from xnobrain.services.base import ServiceError
-from xnobrain.services.learning_safety import classify_risk, run_checks
+from xnobrain.services.learning_safety import classify_risk, run_checks, summarize_change, summarize_change
+from xnobrain.services.skill_optimizations import SkillOptimizationService
 from xnobrain.tests.test_learning import LearningFixture
 from xnobrain.tests.test_learning_reviews import source
 
 MEMORY = "memories/MEMORY.md"
+SKILL = "skills/custom/tea/SKILL.md"
 
 
 class StagingTests(LearningFixture):
@@ -107,6 +111,28 @@ class StagingTests(LearningFixture):
         )
         self.assertIn("+prefers short answers", candidate["diff"][MEMORY])
         self.assertEqual(list(self.root.glob(".proposal-*")), [])
+
+    def test_stage_stores_summary_and_history_resolves_it_without_persisting(self):
+        done, _ = self.review_with("likes tea\n§\nprefers short answers\n")
+        proposal_id = done["proposal_ids"][0]
+        proposal = self.service.get_record(
+            "agent", "personal", "proposals", proposal_id, self.trusted
+        )
+        self.assertEqual(proposal["summary"], "prefers short answers")
+        items = self.service.list_records("agent", "personal", "history", {}, self.trusted)["items"]
+        created = [
+            event
+            for event in items
+            if event.get("proposal_id") == proposal_id and event.get("action") == "created"
+        ]
+        self.assertEqual(created[0]["summary"], "prefers short answers")
+        # History files stay metadata-only: the line is resolved at read time.
+        events = list((self.root / "history").glob("*/*.json"))
+        self.assertTrue(events)
+        for path in events:
+            text = path.read_text()
+            self.assertNotIn("prefers short answers", text)
+            self.assertNotIn('"summary"', text)
 
     def test_unchanged_review_is_no_op_and_missing_runner_fails_closed(self):
         done, _ = self.review_with("likes tea\n")
@@ -214,17 +240,226 @@ class StagingTests(LearningFixture):
         self.assertEqual(proposal["checks"][0]["result"], "unavailable")
         self.assertEqual(proposal["checks"][1]["result"], "unavailable")
         self.assertFalse(proposal["auto_apply_eligible"])
+        # No summary when the mandatory safety check did not pass.
+        self.assertNotIn("summary", proposal)
 
-    def test_skill_changes_fail_closed_until_provenance_exists(self):
-        with self.assertRaises(ServiceError) as blocked:
-            self.service.stage(
+    def test_skill_review_stages_then_human_applies_and_undoes(self):
+        platform = self.service.platform
+        platform.agents._find_agent_skill = lambda *args: None
+        platform.agents._skill_sync_lock = RLock()
+        platform.skill_optimizations = SkillOptimizationService(platform)
+        ref = "skills/custom/tea/SKILL.md"
+        content = b"---\nname: tea\ndescription: Brew tea\n---\nHeat water.\n"
+
+        def skill_review(_):
+            from tools.skill_manager_tool import skill_manage
+
+            result = json.loads(skill_manage("create", "tea", content=content.decode()))
+            self.assertTrue(result.get("success"), result.get("error"))
+
+        self.service.review_runner = skill_review
+        review = self.reviews.trigger("agent", self.scope, source(5, kind="skills"))
+        done, _ = self.service.run_review("agent", self.scope, review)
+        self.assertEqual(done["status"], "completed", done.get("reason_code"))
+        live = self.root / "knowledge" / ref
+        self.assertFalse(live.exists())
+        proposal_id = done["proposal_ids"][0]
+        proposals = self.service.proposals
+        proposal = self.service.get_record(
+            "agent", "personal", "proposals", proposal_id, self.trusted
+        )
+        applied = proposals.approve(
+            "agent",
+            "personal",
+            proposal_id,
+            {
+                "expected_revision": proposal["revision"],
+                "candidate_digest": proposal["candidate_digest"],
+                "baseline_manifest_digest": proposal["baseline_manifest_digest"],
+                "checks_digest": proposal["checks_digest"],
+                "idempotency_key": "approve-skill",
+            },
+            self.trusted,
+        )
+        self.assertEqual(live.read_bytes(), content)
+        proposals.undo(
+            "agent",
+            "personal",
+            proposal_id,
+            {
+                "expected_revision": applied["revision"],
+                "expected_applied_manifest_digest": applied["applied_manifest_digest"],
+                "idempotency_key": "undo-skill",
+            },
+            self.trusted,
+        )
+        self.assertFalse(live.exists())
+
+    def test_automatic_dispatch_requires_release_gate_and_current_policy(self):
+        platform = self.service.platform
+        platform.agents._skill_sync_lock = RLock()
+        platform.skill_optimizations = SkillOptimizationService(platform)
+        capabilities = {**self.service._capabilities(), "automatic_available": True}
+        with patch.object(self.service, "_capabilities", return_value=capabilities):
+            self.service.update_settings(
                 "agent",
-                self.scope,
-                self.admit(),
-                {"subsystem": "skills"},
-                {"skills/custom/a/SKILL.md": b"x"},
+                "personal",
+                {
+                    "expected_revision": 2,
+                    "idempotency_key": "automatic",
+                    "memory": {"policy": "automatic"},
+                },
+                self.trusted,
             )
-        self.assertEqual(blocked.exception.code, "learning_capability_unavailable")
+            done, _ = self.review_with("likes tea\nprefers short answers\n")
+        self.assertEqual(done["status"], "completed", done.get("reason_code"))
+        proposal = self.service.get_record(
+            "agent", "personal", "proposals", done["proposal_ids"][0], self.trusted
+        )
+        self.assertEqual(proposal["status"], "applied")
+        self.assertEqual(proposal["decision"]["kind"], "automatic_policy")
+        self.assertIsNone(proposal["decision"]["actor"])
+        self.assertIn("prefers short answers", (self.live / "MEMORY.md").read_text())
+
+    def test_summary_is_stored_public_and_attached_to_history_at_read_time(self):
+        done, _ = self.review_with("likes tea\nprefers short answers\n")
+        proposal_id = done["proposal_ids"][0]
+        proposal = self.service.get_record(
+            "agent", "personal", "proposals", proposal_id, self.trusted
+        )
+        self.assertEqual(proposal["summary"], "likes tea prefers short answers")
+        self.assertEqual(proposal["summary_kind"], "memory_added")
+        items = self.service.list_records("agent", "personal", "history", {}, self.trusted)["items"]
+        mine = [item for item in items if item.get("proposal_id") == proposal_id]
+        self.assertTrue(mine)
+        self.assertTrue(all(item["summary"] == proposal["summary"] for item in mine))
+        self.assertTrue(all(item["summary_kind"] == "memory_added" for item in mine))
+        for path in (self.root / "history").glob("*/*.json"):
+            self.assertNotIn("summary", path.read_text())
+            self.assertNotIn("short answers", path.read_text())
+
+
+class SummaryTests(unittest.TestCase):
+    def test_memory_added_removed_and_edit_only(self):
+        before = {MEMORY: "likes tea\n§\nlives in Hanoi\n".encode()}
+        added = {MEMORY: "likes tea\n§\nlives in Hanoi\n§\nprefers short\nanswers\n".encode()}
+        self.assertEqual(
+            summarize_change("memory", before, added), ("memory_added", "prefers short answers")
+        )
+        removed = {MEMORY: b"likes tea\n"}
+        self.assertEqual(
+            summarize_change("memory", before, removed), ("memory_removed", "lives in Hanoi")
+        )
+        reordered = {MEMORY: b"lives in Hanoi\n\xc2\xa7\nlikes tea\n"}
+        self.assertIsNone(summarize_change("memory", before, reordered))
+        self.assertIsNone(summarize_change("memory", {MEMORY: None}, {MEMORY: b"  \n"}))
+
+    def test_new_and_updated_skill(self):
+        ref = "skills/custom/tea/SKILL.md"
+        body = b"---\nname: tea\ndescription: Brew tea\n---\nHeat water.\n"
+        self.assertEqual(
+            summarize_change("skills", {ref: None}, {ref: body}), ("skill_created", "tea: Brew tea")
+        )
+        same = b"---\nname: tea\ndescription: Brew tea\n---\nHeat water twice.\n"
+        self.assertEqual(
+            summarize_change("skills", {ref: body}, {ref: same}), ("skill_updated", "tea")
+        )
+        new = b"---\nname: tea\ndescription: Brew green tea\n---\nx\n"
+        self.assertEqual(
+            summarize_change("skills", {ref: body}, {ref: new}),
+            ("skill_updated", "tea: Brew green tea"),
+        )
+        other = "skills/custom/pot/references/a.md"
+        self.assertEqual(
+            summarize_change("skills", {other: b"a"}, {other: b"b"}), ("skill_updated", "pot")
+        )
+
+    def test_truncates_on_word_boundary_and_strips_control_characters(self):
+        text = " ".join(["word"] * 60)
+        summary = summarize_change("memory", {MEMORY: None}, {MEMORY: text.encode()})
+        kind, summary = summary
+        self.assertEqual(kind, "memory_added")
+        self.assertLessEqual(len(summary), 120)
+        self.assertTrue(summary.endswith("word…"))
+        dirty = summarize_change("memory", {MEMORY: None}, {MEMORY: b"a\x1b[31m\x00b\tc\n"})
+        self.assertEqual(dirty, ("memory_added", "a [31m b c"))
+
+
+class SummarizeTests(unittest.TestCase):
+    def test_memory_added_entry_is_the_summary(self):
+        before = {MEMORY: b"likes tea\n"}
+        files = {MEMORY: "likes tea\n§\n  prefers   short answers \n".encode()}
+        self.assertEqual(summarize_change("memory", before, files), "prefers short answers")
+
+    def test_memory_first_new_entry_across_files_is_deterministic(self):
+        before = {"memories/USER.md": b"name: Duy\n"}
+        files = {
+            MEMORY: "likes tea\n§\nkeeps answers short\n".encode(),
+            "memories/USER.md": "name: Duy\n§\ntimezone: UTC\n".encode(),
+        }
+        self.assertEqual(summarize_change("memory", before, files), "keeps answers short")
+
+    def test_memory_removal_only(self):
+        before = {MEMORY: "likes tea\n§\nlikes jazz\n".encode()}
+        self.assertEqual(
+            summarize_change("memory", before, {MEMORY: b"likes tea\n"}),
+            "Removed: likes jazz",
+        )
+
+    def test_memory_edit_only_is_none(self):
+        # Whitespace-only edits and reordering add and remove no entries.
+        before = {MEMORY: b"likes tea\nlikes jazz\n"}
+        self.assertIsNone(
+            summarize_change("memory", before, {MEMORY: b"likes  tea\nlikes\tjazz\n"})
+        )
+        ordered = {MEMORY: "likes tea\n§\nlikes jazz\n".encode()}
+        reordered = {MEMORY: "likes jazz\n§\nlikes tea\n".encode()}
+        self.assertIsNone(summarize_change("memory", ordered, reordered))
+
+    def test_new_skill_uses_front_matter(self):
+        files = {SKILL: b"---\nname: Tea Helper\ndescription: Brews loose leaf tea\n---\nHeat.\n"}
+        self.assertEqual(
+            summarize_change("skills", {SKILL: None}, files),
+            "New skill Tea Helper: Brews loose leaf tea",
+        )
+
+    def test_updated_skill_reports_a_changed_description(self):
+        before = {SKILL: b"---\nname: Tea Helper\ndescription: Brews tea\n---\nHeat.\n"}
+        changed = {SKILL: b"---\nname: Tea Helper\ndescription: Brews green tea\n---\nHeat.\n"}
+        self.assertEqual(
+            summarize_change("skills", before, changed),
+            "Updated skill Tea Helper: Brews green tea",
+        )
+        body_only = {SKILL: b"---\nname: Tea Helper\ndescription: Brews tea\n---\nSteep.\n"}
+        self.assertEqual(
+            summarize_change("skills", before, body_only), "Updated skill Tea Helper"
+        )
+
+    def test_skill_without_front_matter_falls_back_to_id(self):
+        self.assertEqual(
+            summarize_change("skills", {SKILL: None}, {SKILL: b"Heat water.\n"}),
+            "New skill tea",
+        )
+
+    def test_summary_is_truncated_on_a_word_boundary(self):
+        description = "word " * 40
+        files = {SKILL: f"---\nname: Tea\ndescription: {description}\n---\n".encode()}
+        summary = summarize_change("skills", {SKILL: None}, files)
+        self.assertLessEqual(len(summary), 120)
+        self.assertTrue(summary.endswith("…"))
+        self.assertFalse(summary[:-1].endswith(" "))
+        self.assertNotIn("  ", summary)
+
+    def test_control_characters_are_stripped(self):
+        files = {MEMORY: "likes tea\n§\nprefers\x00short\x07answers\n".encode()}
+        summary = summarize_change("memory", {MEMORY: b"likes tea\n"}, files)
+        self.assertEqual(summary, "prefers short answers")
+        self.assertTrue(all(character.isprintable() for character in summary))
+
+    def test_empty_or_irrelevant_changes_are_none(self):
+        self.assertIsNone(summarize_change("memory", {MEMORY: None}, {}))
+        self.assertIsNone(summarize_change("memory", {MEMORY: None}, {MEMORY: b"  \n§\n\n"}))
+        self.assertIsNone(summarize_change("memory", {MEMORY: b"a\n"}, {MEMORY: b"a\n"}))
 
 
 class RiskTests(unittest.TestCase):

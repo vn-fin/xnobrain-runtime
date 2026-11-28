@@ -1055,6 +1055,12 @@ class ConversationRunService:
                 "model": payload.get("model"),
             }
         elif isinstance(payload, Mapping) and event_name == "run.completed":
+            skills_due = payload.pop("_learning_skills_due", False)
+            if skills_due is True and next_record.get("learning_source"):
+                next_record["learning_source"] = {
+                    **next_record["learning_source"],
+                    "skills_due": True,
+                }
             next_record.update(
                 {
                     "status": "completed",

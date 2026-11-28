@@ -795,6 +795,9 @@ class ConversationStreamMixin:
                             "run_id": run_id,
                             "timestamp": time.time(),
                             "output": output,
+                            "_learning_skills_due": bool(
+                                getattr(agent_ref[0], "_xnobrain_learning_skills_due", False)
+                            ),
                             "usage": {
                                 "input_tokens": int(usage.get("input_tokens") or 0),
                                 "output_tokens": int(usage.get("output_tokens") or 0),

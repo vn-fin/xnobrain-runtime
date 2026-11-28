@@ -13,6 +13,7 @@ from typing import Any
 
 from ..feature_flags import FEATURE_AUTO_SELF_LEARNING
 from ..feature_flags import enabled as feature_enabled
+from ..repositories.base import StoreError
 from ..repositories.learning import LearningRepository, digest
 from .base import ServiceError, iso, utc_now
 from .learning_commits import LearningCommits
@@ -67,7 +68,10 @@ class LearningService:
             )
             profile = self.platform.repository.profile_path(review["agent_id"])
             return read_source_messages(
-                profile, review["source_session_id"], record.get("source_high_water") or 0
+                profile,
+                review["source_session_id"],
+                record["source_high_water"],
+                expected_digest=record["snapshot_digest"],
             )
 
         def bounds(model):
@@ -227,7 +231,10 @@ class LearningService:
             return None
         if not self.namespace_active(agent_id, scope):
             return None
-        return KnowledgeBinding(self.store.scope_root(agent_id, scope))
+        root = self.store.scope_root(agent_id, scope)
+        settings = self.store.read(root / "settings.json")
+        interval = settings["cadence"]["skills_model_iteration_interval"]
+        return KnowledgeBinding(root, interval if settings["skills"]["enabled"] else 0)
 
     def _recover_settings(self, root):
         journal = self.store.read(root / "settings-journal.json")
@@ -300,9 +307,13 @@ class LearningService:
                 raise ServiceError(
                     "a subsystem must be enabled", status=422, code="invalid_learning_settings"
                 )
-            if updated["enabled"] and any(
-                updated[name]["enabled"] and updated[name]["policy"] == "automatic"
-                for name in ("memory", "skills")
+            if (
+                updated["enabled"]
+                and not self._capabilities()["automatic_available"]
+                and any(
+                    updated[name]["enabled"] and updated[name]["policy"] == "automatic"
+                    for name in ("memory", "skills")
+                )
             ):
                 raise ServiceError(
                     "automatic is unavailable", status=503, code="learning_capability_unavailable"
@@ -403,6 +414,8 @@ class LearningService:
             "undo_expires_at",
             "manifest_summary",
             "settings_revision",
+            "summary",
+            "summary_kind",
         }
         public = {key: value for key, value in record.items() if key in fields}
         expires = parse_time(public.get("undo_expires_at"))
@@ -469,11 +482,28 @@ class LearningService:
                 ) from error
             records = [record for record in records if order(record) < after]
         items = records[:limit]
+        if kind == "history":
+            with self.platform.repository._lock:
+                for item in items:
+                    self._attach_summary(root, item)
         cursor = None
         if len(records) > limit:
             raw = json.dumps([*order(items[-1]), binding]).encode()
             cursor = base64.urlsafe_b64encode(raw).decode().rstrip("=")
         return {"items": items, "next_cursor": cursor}
+
+    def _attach_summary(self, root, event):
+        """Read-time only: history files hold no content, the proposal record owns the summary."""
+        proposal_id = event.get("proposal_id")
+        if not isinstance(proposal_id, str):
+            return
+        try:
+            record = self._record(root, "proposals", proposal_id)
+        except (ServiceError, StoreError):
+            return
+        summary, kind = record.get("summary"), record.get("summary_kind")
+        if isinstance(summary, str) and summary and isinstance(kind, str):
+            event["summary"], event["summary_kind"] = summary, kind
 
     def get_record(self, agent_id, context_id, kind, identifier, trusted):
         scope = self._scope(agent_id, context_id, trusted)
@@ -511,7 +541,7 @@ class LearningService:
                     copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     copy.write_bytes(data)
                 (staging / "knowledge").mkdir(mode=0o700, parents=True, exist_ok=True)
-            with knowledge_scope(staging):
+            with knowledge_scope(staging, review=True):
                 self.review_runner({**review, "scope": scope})
             after = snapshot_knowledge(staging / "knowledge")
             if set(live) - set(after):
@@ -524,9 +554,25 @@ class LearningService:
             }
             for subsystem, prefix in (("memory", "memories/"), ("skills", "skills/")):
                 files = {k: v for k, v in changed.items() if k.startswith(prefix)}
-                if files:
-                    proposal = self.stage(agent_id, scope, review, {"subsystem": subsystem}, files)
-                    ids.append(proposal["id"])
+                if not files:
+                    continue
+                if review["trigger"] not in {subsystem, "both"}:
+                    continue
+                proposal = self.stage(
+                    agent_id,
+                    scope,
+                    review,
+                    {"subsystem": subsystem},
+                    files,
+                    expected_baseline={ref: live.get(ref) for ref in files},
+                )
+                ids.append(proposal["id"])
+                if proposal["auto_apply_eligible"] and self._capabilities()["automatic_available"]:
+                    try:
+                        self.commits.apply_automatic(agent_id, scope, proposal, review)
+                    except ServiceError as error:
+                        if error.code != "policy_changed":
+                            raise
             if not ids:
                 status, reason = "no_op", "nothing_learned"
         except ServiceError as error:
@@ -607,43 +653,52 @@ class LearningService:
                 return
             root = self.store.scope_root(agent_id, scope, create=False)
             settings = self.store.read(root / "settings.json", {}) if root.is_dir() else {}
-            if not settings.get("enabled") or not settings.get("memory", {}).get("enabled"):
+            if not settings.get("enabled"):
                 return
             count = int(source["snapshot_count"])
-            seen = self.reviews._registry(root)["high_water"]
+            seen = self.reviews.source_watermark(root, session, "memory")
             profile = self.platform.repository.live_profile_path(agent_id)
             interval = settings["cadence"]["memory_user_turn_interval"]
-            if user_turns_after(profile, session, seen) < interval:
+            memory_due = settings["memory"]["enabled"] and (
+                user_turns_after(profile, session, seen) >= interval
+            )
+            skills_due = settings["skills"]["enabled"] and source.get("skills_due") is True
+            if not memory_due and not skills_due:
                 return
             review = self.reviews.trigger(
                 agent_id,
                 scope,
                 {
-                    "trigger": "memory",
+                    "trigger": "both"
+                    if memory_due and skills_due
+                    else "memory"
+                    if memory_due
+                    else "skills",
                     "session_id": session,
                     "run_id": record["id"],
                     "high_water": count,
                     "snapshot_digest": source["snapshot_digest"],
                 },
             )
-            if review.get("status") == "running":
-                self.run_review(agent_id, scope, review)
+            while review.get("status") == "running":
+                _, deferred = self.run_review(agent_id, scope, review)
+                if not deferred:
+                    break
+                review = self.reviews.trigger(agent_id, scope, deferred)
         except Exception:  # noqa: BLE001 - learning must never affect the foreground run
             return
         finally:
             if review and review.get("id"):
                 self.reviews._release(review["id"])
 
-    def stage(self, agent_id, scope, review, proposal, files):
+    def stage(self, agent_id, scope, review, proposal, files, *, expected_baseline=None):
         """Stage a source-bound candidate; only trusted Runtime callers may call this."""
-        from .learning_safety import classify_risk, run_checks, unified_diffs
+        from .learning_safety import classify_risk, run_checks, summarize_change, unified_diffs
 
         self.reviews.require_fence(agent_id, scope, review)
         subsystem = proposal.get("subsystem")
-        if subsystem != "memory":
-            raise ServiceError(
-                "skill provenance unavailable", status=503, code="learning_capability_unavailable"
-            )
+        if subsystem not in {"memory", "skills"} or review["trigger"] not in {subsystem, "both"}:
+            raise ServiceError("unexpected review target", status=403, code="protected_target")
         if not isinstance(files, dict):
             raise ServiceError("invalid candidate", status=422, code="invalid_learning_candidate")
         checks = run_checks(subsystem, files)
@@ -654,23 +709,14 @@ class LearningService:
             settings = self.store.read(root / "settings.json", deepcopy(_DEFAULTS))
             if not settings["enabled"] or not settings[subsystem]["enabled"]:
                 raise ServiceError("learning disabled", status=409, code="policy_changed")
-            baseline = {}
-            for relative in files:
-                target = root / "knowledge" / relative
-                part = root
-                for component in ("knowledge", *relative.split("/")):
-                    part = part / component
-                    if part.is_symlink():
-                        raise ServiceError("unsafe target", status=403, code="protected_target")
-                if target.exists():
-                    if not target.is_file() or target.stat().st_nlink != 1:
-                        raise ServiceError("unsafe target", status=403, code="protected_target")
-                    baseline[relative] = base64.b64encode(target.read_bytes()).decode("ascii")
-                else:
-                    baseline[relative] = None
-            before = {
-                key: None if value is None else base64.b64decode(value)
-                for key, value in baseline.items()
+            before = {ref: self.store.read_live(root / "knowledge", ref) for ref in files}
+            if expected_baseline is not None and before != expected_baseline:
+                raise ServiceError("live knowledge changed", status=409, code="baseline_conflict")
+            if subsystem == "skills":
+                self.commits.validate_skills(agent_id, root / "knowledge", files)
+            baseline = {
+                ref: None if value is None else base64.b64encode(value).decode("ascii")
+                for ref, value in before.items()
             }
             if any(value is not None for value in before.values()):
                 run_checks(subsystem, {k: v for k, v in before.items() if v is not None})
@@ -683,6 +729,9 @@ class LearningService:
                 c["check_id"] + ":" + c["result"] for c in checks[:1] if c["result"] != "pass"
             ]
             eligible = risk == "low" and not unsafe
+            # A human-readable what-changed line is derived only after the mandatory
+            # safety check passed; it is private proposal metadata, never history content.
+            changed = summarize_change(subsystem, before, files) if not unsafe else None
             record = {
                 "id": proposal_id,
                 "review_id": review["id"],
@@ -703,7 +752,10 @@ class LearningService:
                 "auto_apply_eligible": eligible,
                 "source_session_id": session_id,
                 "source_run_id": run_id,
+                "snapshot_digest": review["snapshot_digest"],
             }
+            if changed:
+                record["summary_kind"], record["summary"] = changed
             staging = root / (".proposal-" + uuid.uuid4().hex)
             target = root / "proposals" / proposal_id
             try:

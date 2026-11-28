@@ -45,6 +45,7 @@ class ReviewRequest:
     max_iterations: int
     max_tokens: int
     usage: dict = field(default_factory=dict)
+    trigger: str = "memory"
 
 
 def _unavailable(message="budget enforcement unavailable"):
@@ -227,7 +228,13 @@ class LearningReviewRunner:
             root, review, scope, model, settings["limits"], context, messages
         )
         request = ReviewRequest(
-            review["id"], agent_id, model, messages, iterations, MAX_OUTPUT_TOKENS
+            review["id"],
+            agent_id,
+            model,
+            messages,
+            iterations,
+            MAX_OUTPUT_TOKENS,
+            trigger=review.get("trigger", "memory"),
         )
         stop, lost = threading.Event(), threading.Event()
         beat = threading.Thread(

@@ -46,7 +46,10 @@ class LearningReviews:
     # -- persistence -------------------------------------------------------
     def _registry(self, root):
         value = self.learning.store.read(root / "registry.json", {})
-        return {"generation": 0, "active": None, "deferred": None, "high_water": 0, **value}
+        return {"generation": 0, "active": None, "deferred": None, "source_watermarks": {}, **value}
+
+    def source_watermark(self, root, session_id, subsystem):
+        return self._registry(root)["source_watermarks"].get(session_id, {}).get(subsystem, 0)
 
     def _save_registry(self, root, registry):
         self.learning.store.write(root / "registry.json", registry)
@@ -101,12 +104,20 @@ class LearningReviews:
                     self._cancel_root(root, "lease_expired")
                     registry = self._registry(root)
             high_water = source.get("high_water")
-            if not isinstance(high_water, int) or high_water <= registry["high_water"]:
+            session = source.get("session_id")
+            watermarks = registry["source_watermarks"].get(session, {})
+            if not isinstance(high_water, int) or all(
+                high_water <= watermarks.get(name, 0) for name in wanted
+            ):
                 return self._no_op(agent_id, scope, root, source, "nothing_eligible")
             if registry["active"]:
                 # Bounded: one deferred slot, keeping only the newest high-water mark.
                 deferred = registry["deferred"]
-                if not deferred or deferred["high_water"] < high_water:
+                if (
+                    not deferred
+                    or deferred["session_id"] != session
+                    or deferred["high_water"] < high_water
+                ):
                     keys = ("trigger", "session_id", "run_id", "high_water", "snapshot_digest")
                     registry["deferred"] = {key: source.get(key) for key in keys}
                     self._save_registry(root, registry)
@@ -205,9 +216,19 @@ class LearningReviews:
             if registry["generation"] == review.get("fence") and record["status"] == "running":
                 self._put(root, record, status, reason)
                 if status in {"completed", "no_op"}:
-                    registry["high_water"] = max(
-                        registry["high_water"], record.get("source_high_water") or 0
+                    watermarks = registry["source_watermarks"]
+                    session = record["source_session_id"]
+                    previous = watermarks.pop(session, {})
+                    kinds = (
+                        ("memory", "skills")
+                        if record["trigger"] == "both"
+                        else (record["trigger"],)
                     )
+                    for kind in kinds:
+                        previous[kind] = max(previous.get(kind, 0), record["source_high_water"])
+                    watermarks[session] = previous
+                    if len(watermarks) > 256:
+                        del watermarks[next(iter(watermarks))]
                 deferred, registry["deferred"] = registry["deferred"], None
             elif record["status"] == "cancelling":
                 # The fence was bumped by cancel; only the lease was waiting for us.

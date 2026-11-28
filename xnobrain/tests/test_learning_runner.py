@@ -237,7 +237,7 @@ class NativeExecutorTests(unittest.TestCase):
     def test_usage_is_collected_and_the_iteration_bound_is_restored(self):
         from agent import background_review
 
-        from xnobrain.integrations.learning import native_review_executor
+        from xnobrain.integrations.learning import knowledge_scope, native_review_executor
         from xnobrain.services.learning_runner import ReviewRequest
 
         seen = {}
@@ -261,6 +261,7 @@ class NativeExecutorTests(unittest.TestCase):
             patch("run_agent.AIAgent", Agent),
             patch.object(background_review, "spawn_background_review_thread", spawn),
             patch.dict("os.environ", {"RUNTIME_LLM_API_KEY": "k"}),
+            knowledge_scope("/fixture", review=True),
         ):
             native_review_executor(request)
         self.assertEqual(seen["iterations"], 3)

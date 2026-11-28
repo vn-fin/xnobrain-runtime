@@ -120,24 +120,63 @@ class LearningCommits:
                 "safety check unavailable", status=503, code="safety_check_unavailable"
             )
 
-    def _require_managed(self, agent_id, knowledge, files):
+    def validate_skills(self, agent_id, knowledge, files):
         """Only learning-created skills may change; returns the marker files for new ones."""
+        from tools import skill_usage
+
+        agents = self._platform.agents
         profile = self._platform.repository.profile_path(agent_id)
+        shared = getattr(agents, "root_profile", None)
         markers = {}
         for skill_id in sorted({ref.split("/")[2] for ref in files}):
             directory = f"skills/custom/{skill_id}"
             exists = (knowledge / directory).exists() or (knowledge / directory).is_symlink()
-            if skill_id == BIG_BROTHER_SKILL_ID or (
-                exists and self.store.read_live(knowledge, f"{directory}/{_MARKER}") is None
+            marker_ref = f"{directory}/{_MARKER}"
+            marker = json.dumps({"managed_by": "learning", "skill": skill_id}).encode()
+            if (
+                skill_id == BIG_BROTHER_SKILL_ID
+                or skill_usage.is_protected_builtin(skill_id)
+                or agents._find_agent_skill(profile, skill_id) is not None
+                or (shared is not None and agents._find_agent_skill(shared, skill_id) is not None)
+                or (exists and self.store.read_live(knowledge, marker_ref) != marker)
             ):
                 raise ServiceError("protected skill", status=403, code="protected_target")
+            entry = f"{directory}/SKILL.md"
+            content = files.get(entry)
+            if content is None:
+                content = self.store.read_live(knowledge, entry)
+            if content is None:
+                raise ServiceError("SKILL.md required", status=422, code="invalid_skill_candidate")
+            self._platform.skill_optimizations._validate_candidate(skill_id, content)
             if not exists:
-                if self._platform.agents._find_agent_skill(profile, skill_id) is not None:
-                    raise ServiceError("protected skill", status=403, code="protected_target")
-                markers[f"{directory}/{_MARKER}"] = json.dumps(
-                    {"managed_by": "learning", "skill": skill_id}
-                ).encode()
+                markers[marker_ref] = marker
         return markers
+
+    @staticmethod
+    def _automatic_grant(proposal, review):
+        return digest(
+            {
+                "proposal": proposal["id"],
+                "review": review["id"],
+                "fence": review["fence"],
+                "settings_revision": proposal["settings_revision"],
+                "candidate_digest": proposal["candidate_digest"],
+                "checks_digest": proposal["checks_digest"],
+                "baseline_manifest_digest": proposal["baseline_manifest_digest"],
+            }
+        )
+
+    def apply_automatic(self, agent_id, scope, proposal, review):
+        return self.apply(
+            agent_id,
+            scope,
+            proposal["id"],
+            {
+                "kind": "automatic_policy",
+                "review": review,
+                "grant_id": self._automatic_grant(proposal, review),
+            },
+        )
 
     # -- apply -------------------------------------------------------------
     def apply(self, agent_id: str, scope: dict, proposal_id: str, decision: dict) -> dict:
@@ -155,6 +194,16 @@ class LearningCommits:
             settings = self.store.read(root / "settings.json", {})
             if not settings.get("enabled") or not settings.get(subsystem, {}).get("enabled"):
                 raise ServiceError("learning disabled", status=409, code="policy_changed")
+            if actor["kind"] == "automatic_policy" and (
+                not self.learning._capabilities()["automatic_available"]
+                or settings[subsystem].get("policy") != "automatic"
+                or settings["revision"] != record["settings_revision"]
+                or decision["review"]["id"] != record["review_id"]
+                or actor["grant_id"] != self._automatic_grant(record, decision["review"])
+            ):
+                raise ServiceError("automatic policy changed", status=409, code="policy_changed")
+            if record.get("snapshot_digest"):
+                self.learning.check_source(agent_id, scope, record)
             candidate = self.store.read(self._dir(root, proposal_id) / "candidate.json")
             if (
                 not isinstance(candidate, dict)
@@ -171,7 +220,7 @@ class LearningCommits:
                     self._put(root, record, "blocked", "safety_blocked")
                 raise
             markers = (
-                self._require_managed(agent_id, knowledge, after) if subsystem == "skills" else {}
+                self.validate_skills(agent_id, knowledge, after) if subsystem == "skills" else {}
             )
             live = self._read_live(knowledge, after)
             if digest({ref: _b64(value) for ref, value in live.items()}) != digest(

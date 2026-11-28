@@ -24,6 +24,12 @@ _ALLOWED = re.compile(
     r"(?:memories/(?:MEMORY|USER)\.md|skills/custom/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/"
     r"(?:SKILL\.md|references/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(?:md|txt|json|yaml|yml|toml|csv)))"
 )
+_SUMMARY_LIMIT = 120
+_MEMORY_SEPARATOR = re.compile(r"(?m)^[ \t]*§[ \t]*\r?$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_SPACES = re.compile(r"\s+")
+_SKILL_PATH = re.compile(r"^skills/custom/([A-Za-z0-9][A-Za-z0-9_-]{0,63})/")
+_FRONT_MATTER = re.compile(r"(?s)^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)")
 
 
 def _secret(text: str) -> bool:
@@ -158,6 +164,106 @@ def classify_risk(
         if len(content) - len(old or b"") > _GROWTH_LIMIT:
             reasons.append("large_change")
     return ("medium", sorted(set(reasons))) if reasons else ("low", [])
+
+
+def _collapse(text: str) -> str:
+    """One printable line: control characters become spaces, runs collapse."""
+    return _SPACES.sub(" ", _CONTROL.sub(" ", text)).strip()
+
+
+def _summarize(text: str) -> str | None:
+    value = _collapse(text)
+    if not value:
+        return None
+    if len(value) <= _SUMMARY_LIMIT:
+        return value
+    clipped = value[: _SUMMARY_LIMIT - 1]
+    cut = clipped.rfind(" ")
+    if cut > 0:
+        clipped = clipped[:cut]
+    return clipped.rstrip(" ,;:") + "…"
+
+
+def _memory_entries(content: bytes | None) -> list[str]:
+    """Entries are separated by lines containing only §; empty entries are ignored."""
+    text = (content or b"").decode("utf-8", "replace")
+    entries = (_collapse(chunk) for chunk in _MEMORY_SEPARATOR.split(text))
+    return [entry for entry in entries if entry]
+
+
+def _memory_summary(
+    before: dict[str, bytes | None], files: dict[str, bytes]
+) -> tuple[str, str] | None:
+    for path in sorted(files):
+        candidate = _memory_entries(files[path])
+        original = _memory_entries(before.get(path))
+        known = set(original)
+        added = [entry for entry in candidate if entry not in known]
+        if added:
+            return "memory_added", added[0]
+        kept = set(candidate)
+        removed = [entry for entry in original if entry not in kept]
+        if removed:
+            return "memory_removed", removed[0]
+    return None
+
+
+def _front_matter(content: bytes | None) -> dict[str, str]:
+    """Read simple top-level `name:` / `description:` front matter, no YAML dependency."""
+    if content is None:
+        return {}
+    match = _FRONT_MATTER.match(content.decode("utf-8", "replace"))
+    if not match:
+        return {}
+    values: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        if line[:1].isspace():
+            continue
+        key, separator, value = line.partition(":")
+        key = key.strip()
+        if separator and key in {"name", "description"} and key not in values:
+            values[key] = _collapse(value.strip().strip("'\""))
+    return values
+
+
+def _skill_summary(
+    before: dict[str, bytes | None], files: dict[str, bytes]
+) -> tuple[str, str] | None:
+    ids = sorted({match.group(1) for path in files if (match := _SKILL_PATH.match(path))})
+    if not ids:
+        return None
+    skill = ids[0]
+    target = f"skills/custom/{skill}/SKILL.md"
+    candidate = files.get(target)
+    original = before.get(target)
+    after_meta = _front_matter(candidate)
+    before_meta = _front_matter(original)
+    name = after_meta.get("name") or before_meta.get("name") or skill
+    description = after_meta.get("description")
+    if target in files and original is None:
+        return "skill_created", f"{name}: {description}" if description else name
+    if description and description != before_meta.get("description"):
+        return "skill_updated", f"{name}: {description}"
+    return "skill_updated", name
+
+
+def summarize_change(
+    subsystem: str, before: dict[str, bytes | None], files: dict[str, bytes]
+) -> tuple[str, str] | None:
+    """(kind, content fragment) of what changed, with no prose so the UI can localize.
+
+    Deterministic; only called after the mandatory safety check passed.
+    """
+    if not isinstance(files, dict) or not files:
+        return None
+    if subsystem == "memory":
+        found = _memory_summary(before, files)
+    elif subsystem == "skills":
+        found = _skill_summary(before, files)
+    else:
+        return None
+    text = _summarize(found[1]) if found else None
+    return (found[0], text) if text else None
 
 
 def unified_diffs(baseline: dict[str, bytes | None], files: dict[str, bytes]) -> dict[str, str]:

@@ -161,9 +161,17 @@ failed with `runtime_restarted`; do not automatically repeat model work.
 A proposal contains `id=lp_*`, `review_id`, `revision`, `subsystem`, status,
 timestamps, settings/policy/checker revisions, `candidate_digest`,
 `baseline_manifest_digest`, `checks_digest`, source refs/digest, bounded rationale,
-risk, checks and decision. It belongs to one subsystem/context. A skill manifest
-may contain multiple files; metadata/provenance/discovery are in the same
-transaction. Never combine Automatic Memory and Require Approval Skills in one
+risk, checks and decision. Proposals and history list items may also carry an
+optional `summary` and `summary_kind`. `summary` is only a content fragment (at
+most 120 characters): the added or removed Memory entry, or a skill
+`<name>: <description>` / `<name>`. It carries no English prose, so the UI can
+localize. `summary_kind` is one of `memory_added`, `memory_removed`,
+`skill_created`, `skill_updated`. Both are deterministic, derived from the staged
+candidate only after the mandatory safety check passes, and never written to
+history event files or logs; history listings resolve them from the proposal
+record at read time and omit them when that record no longer exists. It belongs to one subsystem/context. A
+skill manifest may contain multiple files; metadata/provenance/discovery are in
+the same transaction. Never combine Automatic Memory and Require Approval Skills in one
 commit.
 
 Each check contains `check_id`, `checker_version`, `result=pass|fail|unavailable`,
@@ -255,7 +263,9 @@ an operation.
 
 Events contain ID, time, review/proposal reference, revision, subsystem,
 action/outcome, decision kind, safe reason/check summary, usage reference,
-`undo_available` and `undo_expires_at`. Lists contain no memory/skill content.
+`undo_available` and `undo_expires_at`. Lists contain no memory/skill content
+except the optional `summary`/`summary_kind` defined above, which is attached to items at read
+time from the proposal record and never persisted in history event files or logs.
 Diffs expose private content only to the correct scope, capped at 256 KiB with
 `truncated` and total-byte metadata. Truncated previews cannot be approved until a
 complete authorized bounded review/diff is available.

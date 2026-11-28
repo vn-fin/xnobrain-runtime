@@ -64,7 +64,7 @@ class TranscriptFingerprintTests(unittest.TestCase):
         import sqlite3
         import tempfile
 
-        from xnobrain.integrations.learning import transcript_fingerprint
+        from xnobrain.integrations.learning import read_source_messages, transcript_fingerprint
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,9 +80,15 @@ class TranscriptFingerprintTests(unittest.TestCase):
                 )
             count, digest = transcript_fingerprint(root, "session")
             self.assertEqual(count, 1)
+            self.assertEqual(
+                read_source_messages(root, "session", count, expected_digest=digest),
+                [{"content": "synthetic"}],
+            )
             with sqlite3.connect(root / "state.db") as connection:
                 connection.execute("UPDATE messages SET content = ?", ("changed",))
             self.assertNotEqual(transcript_fingerprint(root, "session")[1], digest)
+            with self.assertRaisesRegex(ValueError, "source messages changed"):
+                read_source_messages(root, "session", count, expected_digest=digest)
 
 
 class KnowledgeSnapshotTests(unittest.TestCase):

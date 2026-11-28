@@ -81,6 +81,8 @@ class LearningRepository:
 
     def read_live(self, knowledge: Path, ref: str) -> bytes | None:
         """Bytes of one live knowledge file, None when absent; links are never followed."""
+        if knowledge.is_symlink() or any(part in {"", ".", ".."} for part in ref.split("/")):
+            raise StoreError("unsafe target", status=403, code="protected_target")
         path = knowledge
         for part in ref.split("/"):
             path = path / part

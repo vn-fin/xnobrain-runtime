@@ -970,6 +970,17 @@ class ConversationRunnerMixin:
 
             def _create_agent(self, *args: Any, **kwargs: Any) -> Any:
                 agent = super()._create_agent(*args, **kwargs)
+                binding = prepared.get("_learning_binding")
+                if binding is not None and binding.skill_interval:
+                    agent._skill_nudge_interval = binding.skill_interval
+
+                    def capture_review(
+                        messages_snapshot, review_memory=False, review_skills=False, focus=None
+                    ):
+                        if focus is None and review_skills:
+                            agent._xnobrain_learning_skills_due = True
+
+                    agent._spawn_background_review = capture_review
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
