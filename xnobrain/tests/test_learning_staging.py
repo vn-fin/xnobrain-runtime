@@ -372,6 +372,43 @@ class StagingTests(LearningFixture):
         )
         self.assertNotIn("description", proposal)
 
+    def test_run_review_skips_ungrounded_and_stages_grounded_subsystem(self):
+        def ungrounded_run(review):
+            from tools import memory_tool
+
+            directory = memory_tool.get_memory_dir()
+            (directory / "MEMORY.md").write_text("likes tea\ninferred preference\n")
+            review["grounded"] = set()
+
+        review = self.admit()
+        self.service.review_runner = ungrounded_run
+        done, _ = self.service.run_review("agent", self.scope, review)
+        self.assertEqual(done["status"], "no_op")
+        self.assertEqual(done["reason_code"], "nothing_learned")
+        self.assertFalse((self.root / "proposals").exists())
+
+        def partial_grounded(review):
+            from tools import memory_tool
+            from tools.skill_manager_tool import skill_manage
+
+            (memory_tool.get_memory_dir() / "MEMORY.md").write_text("likes tea\ngrounded fact\n")
+            skill_manage(
+                "create",
+                "tea",
+                content="---\nname: tea\ndescription: Brew tea\n---\nHeat water.\n",
+            )
+            review["grounded"] = {"memory"}
+
+        both = self.reviews.trigger("agent", self.scope, source(6, kind="both"))
+        self.service.review_runner = partial_grounded
+        done_both, _ = self.service.run_review("agent", self.scope, both)
+        self.assertEqual(done_both["status"], "completed")
+        self.assertEqual(len(done_both["proposal_ids"]), 1)
+        staged = self.service.get_record(
+            "agent", "personal", "proposals", done_both["proposal_ids"][0], self.trusted
+        )
+        self.assertEqual(staged["subsystem"], "memory")
+
     def test_description_with_a_secret_is_dropped(self):
         leaked = "Dùng khóa api_key=abcdefghijklmnop123456 khi gọi"
         done, _ = self.review_with("likes tea\nprefers short answers\n", {"memory": leaked})
@@ -380,6 +417,43 @@ class StagingTests(LearningFixture):
         )
         self.assertNotIn("description", proposal)
 
+    def test_run_review_skips_ungrounded_and_stages_grounded_subsystem(self):
+        def ungrounded_run(review):
+            from tools import memory_tool
+
+            directory = memory_tool.get_memory_dir()
+            (directory / "MEMORY.md").write_text("likes tea\ninferred preference\n")
+            review["grounded"] = set()
+
+        review = self.admit()
+        self.service.review_runner = ungrounded_run
+        done, _ = self.service.run_review("agent", self.scope, review)
+        self.assertEqual(done["status"], "no_op")
+        self.assertEqual(done["reason_code"], "nothing_learned")
+        self.assertFalse((self.root / "proposals").exists())
+
+        def partial_grounded(review):
+            from tools import memory_tool
+            from tools.skill_manager_tool import skill_manage
+
+            (memory_tool.get_memory_dir() / "MEMORY.md").write_text("likes tea\ngrounded fact\n")
+            skill_manage(
+                "create",
+                "tea",
+                content="---\nname: tea\ndescription: Brew tea\n---\nHeat water.\n",
+            )
+            review["grounded"] = {"memory"}
+
+        both = self.reviews.trigger("agent", self.scope, source(6, kind="both"))
+        self.service.review_runner = partial_grounded
+        done_both, _ = self.service.run_review("agent", self.scope, both)
+        self.assertEqual(done_both["status"], "completed")
+        self.assertEqual(len(done_both["proposal_ids"]), 1)
+        staged = self.service.get_record(
+            "agent", "personal", "proposals", done_both["proposal_ids"][0], self.trusted
+        )
+        self.assertEqual(staged["subsystem"], "memory")
+
     def test_description_is_dropped_when_the_safety_check_is_unavailable(self):
         with patch("tools.threat_patterns.first_threat_message", side_effect=RuntimeError):
             done, _ = self.review_with("likes tea\nlikes jam\n", {"memory": "Trả lời ngắn gọn."})
@@ -387,6 +461,43 @@ class StagingTests(LearningFixture):
             "agent", "personal", "proposals", done["proposal_ids"][0], self.trusted
         )
         self.assertNotIn("description", proposal)
+
+    def test_run_review_skips_ungrounded_and_stages_grounded_subsystem(self):
+        def ungrounded_run(review):
+            from tools import memory_tool
+
+            directory = memory_tool.get_memory_dir()
+            (directory / "MEMORY.md").write_text("likes tea\ninferred preference\n")
+            review["grounded"] = set()
+
+        review = self.admit()
+        self.service.review_runner = ungrounded_run
+        done, _ = self.service.run_review("agent", self.scope, review)
+        self.assertEqual(done["status"], "no_op")
+        self.assertEqual(done["reason_code"], "nothing_learned")
+        self.assertFalse((self.root / "proposals").exists())
+
+        def partial_grounded(review):
+            from tools import memory_tool
+            from tools.skill_manager_tool import skill_manage
+
+            (memory_tool.get_memory_dir() / "MEMORY.md").write_text("likes tea\ngrounded fact\n")
+            skill_manage(
+                "create",
+                "tea",
+                content="---\nname: tea\ndescription: Brew tea\n---\nHeat water.\n",
+            )
+            review["grounded"] = {"memory"}
+
+        both = self.reviews.trigger("agent", self.scope, source(6, kind="both"))
+        self.service.review_runner = partial_grounded
+        done_both, _ = self.service.run_review("agent", self.scope, both)
+        self.assertEqual(done_both["status"], "completed")
+        self.assertEqual(len(done_both["proposal_ids"]), 1)
+        staged = self.service.get_record(
+            "agent", "personal", "proposals", done_both["proposal_ids"][0], self.trusted
+        )
+        self.assertEqual(staged["subsystem"], "memory")
 
 
 class DescriptionTests(unittest.TestCase):
@@ -418,7 +529,149 @@ class DescriptionTests(unittest.TestCase):
         self.assertIn("only a user preference", both)
         self.assertIn("MEMORY_NOTE", both)
         self.assertIn("SKILL_NOTE", both)
+        self.assertIn("MEMORY_EVIDENCE", both)
+        self.assertIn("SKILL_EVIDENCE", both)
         self.assertNotIn("SKILL_NOTE", _prompt_suffixes("memory")["_MEMORY_REVIEW_PROMPT"])
+        self.assertNotIn("SKILL_EVIDENCE", _prompt_suffixes("memory")["_MEMORY_REVIEW_PROMPT"])
+        for trigger, key in (
+            ("memory", "_MEMORY_REVIEW_PROMPT"),
+            ("skills", "_SKILL_REVIEW_PROMPT"),
+            ("both", "_COMBINED_REVIEW_PROMPT"),
+        ):
+            without_new = _prompt_suffixes(trigger)[key]
+            self.assertIn("Evidence gate.", without_new)
+            self.assertNotIn("already reviewed and decided", without_new)
+            with_new = _prompt_suffixes(trigger, new_messages=["hello   world", "{x} 100% %s"])[key]
+            self.assertIn("already reviewed and decided", with_new)
+            self.assertIn('["hello world", "{x} 100% %s"]', with_new)
+        capped = _prompt_suffixes(
+            "memory", new_messages=[f"msg-{i} " + ("a" * 200) for i in range(25)]
+        )["_MEMORY_REVIEW_PROMPT"]
+        self.assertNotIn("msg-4", capped)
+        self.assertIn("msg-5", capped)
+        self.assertNotIn("a" * 161, capped)
+
+    def test_parse_evidence_collects_every_line_per_subsystem(self):
+        from xnobrain.integrations.learning import parse_evidence
+
+        text = (
+            "Done.\n"
+            '**MEMORY_EVIDENCE:** "always use Celsius"\n'
+            "skill_evidence: run tests first\n"
+            "MEMORY_EVIDENCE: prefer short answers\n"
+        )
+        self.assertEqual(
+            parse_evidence(text),
+            {
+                "memory": ['"always use Celsius"', "prefer short answers"],
+                "skills": ["run tests first"],
+            },
+        )
+        self.assertEqual(parse_evidence("Nothing."), {"memory": [], "skills": []})
+
+    def test_grounded_subsystems_checks_user_messages_and_watermarks(self):
+        import unicodedata
+
+        from xnobrain.integrations.learning import grounded_subsystems
+
+        messages = [
+            {"role": "user", "content": "Old rule: always use Fahrenheit"},
+            {"role": "assistant", "content": "I will always use Kelvin"},
+            {"role": "tool", "content": "always use Kelvin"},
+            {"role": "system", "content": "always use Kelvin"},
+            {"role": "user", "content": unicodedata.normalize("NFD", "Tiếng   Việt   nhé")},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "url": "https://example.com/x.png"},
+                    {"type": "text", "text": "Run lint  then  tests"},
+                ],
+            },
+        ]
+        # Exact/NFC/case/whitespace match at or above watermark.
+        self.assertEqual(
+            grounded_subsystems(
+                {
+                    "memory": ['"TIẾNG VIỆT NHÉ"'],
+                    "skills": ["`run lint then tests`"],
+                },
+                messages,
+                {"memory": 4, "skills": 5},
+            ),
+            {"memory", "skills"},
+        )
+        # Assistant/tool/system only -> not grounded.
+        self.assertEqual(
+            grounded_subsystems(
+                {"memory": ["always use Kelvin"]},
+                messages,
+                {"memory": 0},
+            ),
+            set(),
+        )
+        # Old message below watermark -> not grounded.
+        self.assertEqual(
+            grounded_subsystems(
+                {"memory": ["always use Fahrenheit"]},
+                messages,
+                {"memory": 1},
+            ),
+            set(),
+        )
+        # One bad quote among two -> not grounded.
+        self.assertEqual(
+            grounded_subsystems(
+                {"memory": ["tiếng việt nhé", "always use Fahrenheit"]},
+                messages,
+                {"memory": 4},
+            ),
+            set(),
+        )
+        # Too short after stripping quotes/markdown (< 6 chars) -> not grounded.
+        self.assertEqual(
+            grounded_subsystems(
+                {"memory": ['"short"']},
+                [{"role": "user", "content": "short"}],
+                {},
+            ),
+            set(),
+        )
+        # Per-subsystem watermark: memory at 0 passes, skills at 6 fails.
+        self.assertEqual(
+            grounded_subsystems(
+                {
+                    "memory": ["always use Fahrenheit"],
+                    "skills": ["Run lint then tests"],
+                },
+                messages,
+                {"memory": 0, "skills": 6},
+            ),
+            {"memory"},
+        )
+        # Overlapping memory and skills quotes -> drop memory, keep skills.
+        self.assertEqual(
+            grounded_subsystems(
+                {
+                    "memory": ["Run lint then tests"],
+                    "skills": ["lint then tests"],
+                },
+                messages,
+                {"memory": 0, "skills": 0},
+            ),
+            {"skills"},
+        )
+        # Distinct memory and skills quotes -> both stay grounded.
+        self.assertEqual(
+            grounded_subsystems(
+                {
+                    "memory": ["always use Fahrenheit"],
+                    "skills": ["Run lint then tests"],
+                },
+                messages,
+                {"memory": 0, "skills": 0},
+            ),
+            {"memory", "skills"},
+        )
 
 
 class SummaryTests(unittest.TestCase):

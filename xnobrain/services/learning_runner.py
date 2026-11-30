@@ -49,6 +49,8 @@ class ReviewRequest:
     usage: dict = field(default_factory=dict)
     trigger: str = "memory"
     notes: dict = field(default_factory=dict)  # untrusted per-subsystem plain-language lines
+    reviewed: dict = field(default_factory=dict)
+    grounded: set = field(default_factory=set)
 
 
 def _unavailable(message="budget enforcement unavailable"):
@@ -231,6 +233,11 @@ class LearningReviewRunner:
         receipt, iterations = self._reserve(
             root, review, scope, model, settings["limits"], context, messages
         )
+        session_id = str(review.get("source_session_id") or "")
+        reviewed = {
+            subsystem: learning.reviews.source_watermark(root, session_id, subsystem)
+            for subsystem in ("memory", "skills")
+        }
         request = ReviewRequest(
             review["id"],
             agent_id,
@@ -239,6 +246,7 @@ class LearningReviewRunner:
             iterations,
             MAX_OUTPUT_TOKENS,
             trigger=review.get("trigger", "memory"),
+            reviewed=reviewed,
         )
         stop, lost = threading.Event(), threading.Event()
         beat = threading.Thread(
@@ -252,6 +260,7 @@ class LearningReviewRunner:
             with accounting:
                 self.executor(request)
             review["notes"] = request.notes
+            review["grounded"] = request.grounded
             state = "settled"
         except Exception:
             state = "failed"

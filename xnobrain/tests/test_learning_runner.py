@@ -62,6 +62,7 @@ class RunnerTests(StagingTests):
             raise AssertionError("knowledge scope is not bound to staging")
         (directory / "MEMORY.md").write_text("likes tea\nprefers short answers\n")
         request.usage.update(USAGE)
+        request.grounded = {"memory"}
 
     def receipts(self):
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -241,6 +242,24 @@ class RunnerTests(StagingTests):
         self.assertGreater(record["lease_expires_at"], before + 1)
         self.assertEqual(self.receipt()["state"], "settled")
 
+    def test_runner_passes_watermarks_and_grounded_through(self):
+        registry = self.reviews._registry(self.root)
+        registry["source_watermarks"]["session-1"] = {"memory": 2, "skills": 4}
+        self.reviews._save_registry(self.root, registry)
+        seen = {}
+
+        def capture(request):
+            seen["reviewed"] = dict(request.reviewed)
+            self.learn(request)
+            request.grounded = set()
+
+        self.behavior = capture
+        done, _ = self.run_one()
+        self.assertEqual(seen["reviewed"], {"memory": 2, "skills": 4})
+        self.assertEqual(done["status"], "no_op")
+        self.assertEqual(done["reason_code"], "nothing_learned")
+        self.assertFalse((self.root / "proposals").exists())
+
 
 for _name in dir(StagingTests):  # reuse only the fixture, not the staging tests
     if _name.startswith("test_"):
@@ -308,16 +327,55 @@ class NativeExecutorTests(unittest.TestCase):
 
         before = background_review.summarize_background_review_actions
         request = ReviewRequest(
-            "lr_1", "agent", "cx/m", [{"role": "user"}], 3, 4096, trigger="memory"
+            "lr_1",
+            "agent",
+            "cx/m",
+            [
+                {"role": "user", "content": "old preference"},
+                {"role": "user", "content": "Please always use Celsius"},
+            ],
+            3,
+            4096,
+            trigger="memory",
+            reviewed={"memory": 1, "skills": 0},
         )
+        seen = {}
+
+        class CapturingAgent(Agent):
+            def __init__(self, **kwargs):
+                seen["agent"] = self
+
+        def spawn_with_evidence(parent, messages, **kwargs):
+            seen["prompt_suffix"] = parent._MEMORY_REVIEW_PROMPT
+
+            def target():
+                fork = [
+                    {"role": "user", "content": "old"},
+                    {"role": "user", "content": "prompt"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "ok\nMEMORY_NOTE: Dùng độ C.\n"
+                            'MEMORY_EVIDENCE: "Please always use Celsius"'
+                        ),
+                    },
+                ]
+                background_review.summarize_background_review_actions(fork, messages[:1])
+
+            return target, "prompt"
+
         with (
-            patch("run_agent.AIAgent", Agent),
-            patch.object(background_review, "spawn_background_review_thread", spawn),
+            patch("run_agent.AIAgent", CapturingAgent),
+            patch.object(background_review, "spawn_background_review_thread", spawn_with_evidence),
             patch.dict("os.environ", {"RUNTIME_LLM_API_KEY": "k"}),
             knowledge_scope("/fixture", review=True),
         ):
             native_review_executor(request)
         self.assertEqual(request.notes, {"memory": "Dùng độ C."})
+        self.assertEqual(request.grounded, {"memory"})
+        self.assertIn('"Please always use Celsius"', seen["prompt_suffix"])
+        self.assertNotIn("old preference", seen["prompt_suffix"])
         self.assertIs(background_review.summarize_background_review_actions, before)
 
 

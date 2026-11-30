@@ -179,7 +179,7 @@ model text: control characters and markup are stripped, the length is capped, it
 dropped when it contains a credential, URL or anything the mandatory safety scan
 rejects, and it is stored only when the proposal's mandatory safety check passed. It
 follows the same private rules as `summary` (resolved at read time, never in history
-files or logs); clients show it first and fall back to `summary`. It belongs to one subsystem/context. A
+files or logs); clients show it first and fall back to `summary`. It belongs to one subsystem/context. Reviews also require `MEMORY_EVIDENCE:` / `SKILL_EVIDENCE:` lines quoting exact words from a new user message (at or after the subsystem's source watermark); these lines are untrusted, checked deterministically against new user messages before staging, and the evidence text is never stored or logged. A
 skill manifest may contain multiple files; metadata/provenance/discovery are in
 the same transaction. Never combine Automatic Memory and Require Approval Skills in one
 commit.

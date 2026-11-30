@@ -566,6 +566,8 @@ class LearningService:
             with knowledge_scope(staging, review=True):
                 self.review_runner(run)
             notes = run.get("notes") if isinstance(run.get("notes"), dict) else {}
+            has_grounded = "grounded" in run
+            grounded = run.get("grounded") or set()
             after = snapshot_knowledge(staging / "knowledge")
             if set(live) - set(after):
                 raise ServiceError("deletion unsupported", status=422, code="unsupported_change")
@@ -580,6 +582,8 @@ class LearningService:
                 if not files:
                     continue
                 if review["trigger"] not in {subsystem, "both"}:
+                    continue
+                if has_grounded and subsystem not in grounded:
                     continue
                 proposal = self.stage(
                     agent_id,
