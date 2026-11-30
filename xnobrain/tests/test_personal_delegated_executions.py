@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, patch
 
 from xnobrain.integrations.organization_team_executions import OrganizationTeamExecutionClient
 from xnobrain.services.personal_delegated_executions import PersonalDelegatedExecutions
-from xnobrain.tests.test_organization_team_executions import OrganizationExecutionTests
+from xnobrain.tests.test_organization_team_executions import _SignedTeamExecutionBase
 
 
-class PersonalExecutionTests(OrganizationExecutionTests):
+class PersonalExecutionTests(_SignedTeamExecutionBase):
     def payload(self):
-        payload = OrganizationExecutionTests.payload(self)
+        payload = super().payload()
         payload["source_revision"] = "sha256:" + "a" * 64
         payload["source_kind"] = "agent_team"
         payload["team"]["members"][0]["external_agent"] = {
@@ -20,6 +20,58 @@ class PersonalExecutionTests(OrganizationExecutionTests):
             "grant_id": "grant_test",
         }
         return payload
+
+    async def test_signed_team_definition_updates_room_without_native_grants(self):
+        base = "/xnobrain/api/runtime/v1"
+        payload = self.payload()["team"]
+        with patch.dict(
+            os.environ,
+            {
+                "RUNTIME_INTERNAL_SERVICE_TOKEN": "private-test",
+                "RUNTIME_WORKSPACE_ID": "",
+                "FT_ENABLE_PERSONAL_ORG_WORKSPACE_EXPERIENCE": "true",
+                "FT_ENABLE_TEAM_ROOM_CONVERSATIONS": "true",
+            },
+        ):
+            async with self.client() as client:
+                create = f"{base}/personal-agent-teams/new"
+                response = await client.put(create, **self.signed("PUT", create, payload))
+                self.assertEqual(response.status_code, 200, response.text)
+                team = response.json()["data"]
+                path = f"{base}/personal-agent-teams/{team['id']}"
+                room = f"{base}/teams/{team['id']}/room"
+                before = (await client.get(room)).json()["data"]
+                self.assertEqual(before["revision"], 0)
+                updated = {**payload, "name": "Renamed external Team"}
+
+                denied = await client.put(path, json=updated)
+                self.assertEqual(denied.status_code, 403, denied.text)
+                denied = await client.put(f"{base}/teams/{team['id']}", json=updated)
+                self.assertEqual(denied.status_code, 403, denied.text)
+                self.assertEqual((await client.get(room)).json()["data"], before)
+
+                response = await client.put(path, **self.signed("PUT", path, updated))
+                self.assertEqual(response.status_code, 200, response.text)
+                saved = response.json()["data"]
+                self.assertEqual(saved["members"], team["members"])
+                self.assertNotEqual(saved["source_revision"], team["source_revision"])
+                after = (await client.get(room)).json()["data"]
+                self.assertEqual(after["revision"], 1)
+                self.assertEqual(after["room"]["room_id"], before["room"]["room_id"])
+                self.assertEqual(after["room"]["name"], updated["name"])
+
+                source_path = f"{base}/personal-resource-definitions/agent_team/{team['id']}"
+                source = await client.post(source_path, **self.signed("POST", source_path, {}))
+                self.assertEqual(source.status_code, 200, source.text)
+                self.assertEqual(source.json()["data"]["source_revision"], saved["source_revision"])
+                alias = payload["members"][0]["agent_id"]
+                denied = await client.post(
+                    room + "/messages",
+                    json={"client_message_id": "delegate", "text": "hi", "mention_agent_id": alias},
+                )
+                self.assertEqual(denied.status_code, 403, denied.text)
+                self.assertEqual(denied.json()["data"]["code"], "room_agent_not_runnable")
+                self.assertEqual((await client.get(room)).json()["data"], after)
 
     async def test_personal_definition_save_and_remote_execution_are_bound(self):
         service = self.composition.service

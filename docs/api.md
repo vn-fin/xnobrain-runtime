@@ -1711,21 +1711,150 @@ Authenticated runner commands may include `funding.workspace=true` with
 commands still require their existing `org/...` model names. Organization
 workspace data and credentials must be separate from member Runtime storage.
 
+### Personal Team Rooms
+
+With `FT_ENABLE_TEAM_ROOM_CONVERSATIONS` enabled, each saved Personal Team has
+one room. The flag defaults on and an unrecognized value disables it. The paths
+below are relative to `/xnobrain/api/runtime/v1`.
+
+| Method and path | Response |
+| --- | --- |
+| `GET /teams/rooms` | Room summaries with the latest saved user or agent message |
+| `GET /teams/{team_id}/room` | Snapshot with the room, revision, messages, turns, and pinned message IDs |
+| `POST /teams/{team_id}/room/messages` | Snapshot after message admission |
+| `GET /teams/{team_id}/room/events?after={revision}` | `room.updated` SSE events with `room_id` and `revision`. The event ID is the revision and supports `Last-Event-ID` |
+| `POST /teams/{team_id}/room/turns/{turn_id}/cancel` | Snapshot after requesting cancellation of that turn |
+| `PUT` or `DELETE /teams/{team_id}/room/pins/{message_id}` | Snapshot after setting or removing a pin |
+
+Saving a changed Team definition advances the revision of its room, even if
+the room is empty. After `room.updated`, fetch the snapshot for the latest Team
+name and membership. Team edits preserve the room ID, history, and pins.
+
+Send `client_message_id`, `text`, and optional `mention_agent_id`,
+`reply_to_message_id`, and `artifact_ref {id, version?}`. The same sender and
+key with the same payload can recover the current snapshot. A changed payload
+returns `409` with `data.code=room_idempotency_conflict`. When an edit can refer
+to multiple results, `409 room_target_ambiguous` includes `data.candidates` so
+the user can send a new message with an explicit source. A successful revision
+preserves the source result and its version. Pins prioritize selected history
+for inference. Recent unpinned messages and results remain part of room memory.
+
+The leader handles direct messages, and the selected final-answer agent writes
+the reply to a completed workflow. Both roles use local workspace profiles.
+New role selections require an enabled agent.
+Big Brother participates when assigned a role or listed as an enabled member.
+A mention targets one Team agent and fails before saving the message if that
+agent is outside the Team.
+Questions about pending reviews read live Team work from Kanban. Multi-step
+turns use Team Run and carry its `run_id`. `active_agent_ids` reflects stages
+that have entered the native executor. The current Team membership and tools
+apply at execution. Room runs use isolated Hermes sessions and room-scoped
+file tools. Agent messages update the room without dispatching another turn.
+
+#### Personal Team workspace
+
+The workspace base is `/teams/{team_id}/room/workspace`. Its paths are relative
+to the Team's shared file tree. An empty path lists the root. The Personal
+workspace API and the Room agent tools use the same files.
+
+An edit that names one existing workspace file uses that file as its source.
+Use a relative path with an optional `workspace/` prefix. Put paths containing
+spaces in double quotes or backticks. An explicit message or artifact reply
+still takes precedence.
+
+| Method and suffix | Request and response |
+| --- | --- |
+| `GET` | `?path=` lists `entries` with `name`, `path`, `type` (`file` or `directory`), `size_bytes`, and `can_write`. The response also includes `team_id`, `path`, and `can_write`. |
+| `GET /file` | `?path=` streams file bytes. |
+| `POST /create` | `{path,type,content?}` creates a file or directory. |
+| `POST /write` | `{path,content}` saves UTF-8 text. |
+| `POST /rename` | `{path,new_name}` renames the entry in its current folder. |
+| `POST /delete` | `{path}` removes a file or folder. |
+| `POST /upload/chunk` | Multipart `path` (folder), `file_name`, `upload_id`, `chunk_index`, `total_chunks`, `total_size`, and `chunk`. A completed upload returns `201` and a receipt with `complete`, `team_id`, `path`, and `size_bytes`. |
+| `GET /preview` and `GET /workbook` | `?path=` converts supported Office and spreadsheet files using the workspace preview formats. |
+
+Room file tools list folders and read or write UTF-8 text up to 2 MiB per file.
+The browser upload and download routes also handle binary files. Uploads use
+the existing workspace chunk size of 768 KiB.
+
+A nonempty Personal role or workflow tool allowlist must include `file` for
+that stage to use the workspace. Steps can narrow the role's tool policy.
+Empty lists inherit the surrounding policy or the Room file default, as
+before. Runtime rechecks the Team definition before stages and file operations.
+
 ### Private organization team executions
 
 Control signs POST/GET/DELETE `/organization-team-executions/{organization_id}/{team_id}/{run_id}`
 with HMAC-SHA256 of `METHOD + "\n" + full_path + "\n" + sha256(raw_body)`
 in `X-XNOBrain-Team-Signature` using the configured internal service token.
 The browser Runtime proxy denies these paths. POST receives an immutable team
-snapshot, run input, and execution-scoped callback capability. BigBrother is
-local; member registration IDs dispatch through Control's runner queue.
+snapshot, run input, and execution-scoped callback capability. The coordinator
+and synthesizer can be native Big Brother or enabled Team members with
+registered runners. Big Brother can also be an enabled member assigned to a
+workflow step. Each registered stage dispatches through Control's runner
+queue. Native stages use the signed `coordinator_tokens` for their models,
+with `native_default_model` available for a native stage with no model pin.
 Snapshots are stored below `DATA_DIR/organization-team-executions/{org}` and
 never appear in personal `/teams`. Capabilities remain in memory only. Repeated
 starts of the same run return its existing record; restart recovery marks
 unfinished work interrupted instead of replaying it.
 
-On managed workspaces, organization coordinators use the workspace admission
-queue before starting BigBrother. Pending responses include `capacity.state=waiting`
+Control owns Organization room history, permissions, workload reservations,
+and result projection. A signed room POST has `room` in place of the legacy
+top-level `input`. The room includes `turn_id`, `mode`, `input`, `messages`,
+`pinned_message_ids`, and an optional selected reply and artifact. Direct mode
+requires `target_agent_id` and executes a single stage. Team mode reuses the
+workflow and synthesis stages. Earlier message text is bounded to 20,000 UTF-8
+bytes. Each stage receives this curated history within an isolated session.
+
+Under Control's `/agent-team-executions/{execution_id}`, Runtime binds worker
+dispatch and native authority to `stage` and, for `step` or `review`, to
+`step_id`. Runtime calls `POST /authorize` with the local agent ID and
+execution capability before native inference. For an exact source file,
+`include_input_artifact=true`
+requests a version-specific descriptor. Runtime verifies the ID, version,
+size, and digest, then provides the agent a path in a temporary workspace.
+Approved file results use `POST /output-uploads` and
+`POST /output-uploads/{upload_id}/complete`. Both carry stable idempotency keys.
+The callback record includes an artifact reference only after Control returns
+the ID and version of a confirmed output. A Create replay can return a ready
+`completed_artifact` receipt, which Runtime can use directly without sending
+the file or completing the upload again.
+
+Before creating a native room output, Runtime saves a private
+`pending_room_output` marker with its stage, reply, Create idempotency key,
+and output checksum and size. Only the signed GET record for an execution
+interrupted by restart returns this marker. Control can reconcile a committed
+version for the exact upload, including a completed intermediate step.
+
+Runners supporting room isolation advertise `room_isolation_supported=true`
+when polling. A room command is marked `room_isolated=true` and binds the
+Organization payer. While the native stage waits, lease renewals report
+`acknowledged`. Once the assigned stage starts, renewals report `running`
+until it finishes. Worker and status callbacks preserve the exact stage and
+carry safe summaries and artifact references.
+
+With `room.workspace=true`, a stage authorized for the `file` toolset can
+access the Organization Team tree through the `workspace/` tool path. Control
+serves each directory page from `POST /workspace/manifest` and authorizes each
+selected file and version through `POST /workspace/read`. Native requests use
+the execution capability and `agent_id`. Runner requests use the device token,
+`X-XNOBrain-Runner-Lease-ID`, and the matching JSON `lease_id` on the manifest
+and read requests. Supporting runners advertise `room_workspace_supported=true`
+and receive `room_workspace=true` on workspace-enabled commands.
+
+Listings include file metadata without downloading bytes. For a read, Runtime
+verifies the authorized version, size, and digest in disposable storage.
+Writing `workspace/` uses the existing output upload callbacks with
+`workspace_path` and `base_version_id` on Create. An empty base allows creation
+only. Control checks the existing version before commit, and the next stage
+can read the committed version. Runner publication uses the same lease header
+and the assigned registration ID. Runner results carry the verified size and
+SHA-256 digest for each published version. Transfer capabilities stay inside
+Runtime.
+
+On managed workspaces, organization Team executions use the workspace admission
+queue before dispatching stages. Pending responses include `capacity.state=waiting`
 and its retry reason, using the same waiting/cancellation UI as personal teams.
 One admitted root covers coordinator and synthesis calls; member work continues
 through Control's independently authorized runner queue. Admission records carry

@@ -171,8 +171,13 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         return self._public_context(self.repository.create_conversation_context(profile, record))
 
     def authorize_conversation(self, agent_id, conversation_id, trusted_context, *, active=False):
+        from ..integrations.team_room_isolation import SESSION_PREFIX
         from .conversation_authority import require_binding
 
+        if str(conversation_id).startswith(SESSION_PREFIX):
+            raise ServiceError(
+                "Conversation unavailable", status=404, code="conversation_not_found"
+            )
         if getattr(trusted_context, "subject", ""):
             return require_binding(
                 self.repository, agent_id, conversation_id, trusted_context, active=active
@@ -191,7 +196,13 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
                 "limit": bounded_limit,
             },
         )
-        conversations = payload["conversations"]
+        from ..integrations.team_room_isolation import SESSION_PREFIX
+
+        conversations = [
+            item
+            for item in payload["conversations"]
+            if not str(item.get("id") or item.get("session_id") or "").startswith(SESSION_PREFIX)
+        ]
         if getattr(trusted_context, "subject", ""):
             visible = []
             for item in conversations:
@@ -219,7 +230,11 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         agent_id: str,
         body: Mapping[str, Any],
         trusted_context: Any = None,
+        *,
+        room_isolated: bool = False,
     ) -> dict[str, Any]:
+        from ..integrations.team_room_isolation import SESSION_PREFIX
+
         context = self._normalize_context(body, trusted_context)
         if context["state"] != "active":
             raise ServiceError(
@@ -229,6 +244,8 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         if bound_id:
             return create_bound(self, agent_id, bound_id, body, context, trusted_context)
         conversation_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        if room_isolated:
+            conversation_id = SESSION_PREFIX + uuid.uuid4().hex
         bound = self._bind_conversation_context(
             agent_id,
             conversation_id,
@@ -533,6 +550,8 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         dispatch_guard=None,
         custom_page_schedule: str | None = None,
         ui_assistance: dict | None = None,
+        execution_id: str | None = None,
+        room_authorize=None,
     ) -> dict[str, Any]:
         if trusted_context is not None and getattr(trusted_context, "subject", ""):
             from .conversation_authority import require_binding
@@ -556,6 +575,8 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             dispatch_guard=dispatch_guard,
             custom_page_schedule=custom_page_schedule,
             ui_assistance=ui_assistance,
+            execution_id=execution_id,
+            room_authorize=room_authorize,
         )
 
     def _with_context(

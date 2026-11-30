@@ -15,7 +15,7 @@ from xnobrain.services.organization_team_executions import OrganizationTeamExecu
 from xnobrain.tests.test_team_runs import _TeamRunBase
 
 
-class OrganizationExecutionTests(_TeamRunBase):
+class _SignedTeamExecutionBase(_TeamRunBase):
     def signed(self, method, path, payload=None):
         raw = json.dumps(payload).encode()
         digest = hashlib.sha256(raw).hexdigest()
@@ -39,6 +39,8 @@ class OrganizationExecutionTests(_TeamRunBase):
             "capability": "a" * 64,
         }
 
+
+class OrganizationExecutionTests(_SignedTeamExecutionBase):
     async def test_signed_run_routes_workers_remotely_and_never_creates_personal_team(self):
         service = self.composition.service
         path = "/xnobrain/api/runtime/v1/organization-team-executions/org_test/atm_test/atr_test"
@@ -46,6 +48,9 @@ class OrganizationExecutionTests(_TeamRunBase):
         payload = self.payload()
         payload["team"].update(coordinator_model="cc/org-model", synthesis_model="cc/org-model")
         payload["coordinator_tokens"] = {"cc/org-model": "xno-org-run.test"}
+        payload["input"]["workflow"] = [
+            {"id": "work", "role": "coordinator", "task": "Synthetic task"}
+        ]
 
         async def coordinated(agent_id, request):
             self.assertEqual(accounting_binding(agent_id)["user_key"], "xno-org-run.test")
@@ -111,6 +116,78 @@ class OrganizationExecutionTests(_TeamRunBase):
                     if file.is_file():
                         self.assertNotIn("a" * 64, file.read_text())
                         self.assertNotIn("xno-org-run.test", file.read_text())
+
+    async def test_signed_non_room_team_uses_registered_coordinator_and_synthesis(self):
+        service = self.composition.service
+        path = "/xnobrain/api/runtime/v1/organization-team-executions/org_test/atm_test/atr_roles"
+        payload = self.payload()
+        payload["team"].update(
+            orchestrator_id="lead_registration",
+            synthesis_agent_id="final_registration",
+            coordinator_model="lead/model",
+            coordinator_allowed_tools=["file"],
+            synthesis_model="final/model",
+            synthesis_allowed_tools=["todo"],
+            members=[
+                {"agent_id": "lead_registration", "role": "lead", "allowed_tools": ["todo"]},
+                {"agent_id": "final_registration", "role": "writer"},
+            ],
+            communication_level=0,
+        )
+        payload["input"]["workflow"] = [
+            {"id": "work", "agent_id": "lead_registration", "model": "work/model", "task": "Work"}
+        ]
+        calls = []
+
+        async def callback(_client, method, suffix, body=None):
+            if suffix == "/record":
+                return {}
+            if method == "POST" and suffix == "/workers":
+                calls.append(body)
+                return {"id": body["call_id"]}
+            self.assertEqual(method, "GET")
+            return {
+                "status": "completed",
+                "steps": [{"status": "completed", "safe_summary": {"output": "result"}}],
+            }
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "RUNTIME_INTERNAL_SERVICE_TOKEN": "private-test",
+                    "RUNTIME_CONTROL_URL": "http://control",
+                },
+            ),
+            patch.object(service.analytics, "require_execution_budget", new=AsyncMock()) as budget,
+            patch.object(service.agents, "chat", new=AsyncMock()) as local,
+            patch.object(OrganizationTeamExecutionClient, "request", new=callback),
+        ):
+            async with self.client() as client:
+                response = await client.post(path, **self.signed("POST", path, payload))
+                self.assertEqual(response.status_code, 200, response.text)
+                async with asyncio.timeout(10):
+                    while True:
+                        response = await client.request("GET", path, **self.signed("GET", path))
+                        state = response.json()["data"]
+                        if state["status"] in {"completed", "failed"}:
+                            break
+                        await asyncio.sleep(0.01)
+            self.assertEqual(state["status"], "completed", state)
+            self.assertEqual(state["orchestrator_id"], "lead_registration")
+            local.assert_not_awaited()
+            budget.assert_not_awaited()
+
+        self.assertEqual(
+            [(call["stage"], call["agent_id"], call["model"], call["toolsets"]) for call in calls],
+            [
+                ("plan", "lead_registration", "lead/model", ["file"]),
+                ("step", "lead_registration", "work/model", ["todo"]),
+                ("synthesis", "final_registration", "final/model", ["todo"]),
+            ],
+        )
+        self.assertTrue(all("room_isolated" not in call for call in calls))
+        self.assertEqual(calls[1]["step_id"], "work")
 
     async def test_coordinator_funding_is_request_local_and_rejects_foreign_models(self):
         from xnobrain.integrations.accounting_context import accounting_binding

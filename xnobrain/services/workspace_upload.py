@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 WORKSPACE_UPLOAD_CHUNK_BYTES = 768 * 1024
 DEFAULT_MAX_WORKSPACE_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024
@@ -71,6 +71,8 @@ class WorkspaceUploadService:
         total_size: int,
         payload: bytes,
         publish_context: Callable[[], Any] | None = None,
+        publish: Callable[[Callable[[BinaryIO], None]], None] | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         upload_id = str(upload_id or "").strip()
         if not _SAFE_UPLOAD_ID.fullmatch(upload_id):
@@ -96,8 +98,9 @@ class WorkspaceUploadService:
                 code="invalid_workspace_chunk",
             )
 
-        workspace_root = workspace_root.resolve()
-        target = target.resolve()
+        if publish is None:
+            workspace_root = workspace_root.resolve()
+            target = target.resolve()
         if target == workspace_root or workspace_root not in target.parents:
             raise WorkspaceUploadError("upload path escapes the agent workspace")
         relative_target = target.relative_to(workspace_root).as_posix()
@@ -109,7 +112,10 @@ class WorkspaceUploadService:
         }
 
         with self._lock:
-            session = self.root / upload_id
+            session_id = upload_id
+            if namespace is not None:
+                session_id = hashlib.sha256(f"{namespace}\0{upload_id}".encode()).hexdigest()
+            session = self.root / session_id
             parts = session / "parts"
             stored = self._read_metadata(session)
             if stored is not None and stored != metadata:
@@ -144,9 +150,12 @@ class WorkspaceUploadService:
                     "complete": False,
                 }
 
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
-            with publish_context() if publish_context is not None else nullcontext():
-                self._assemble(parts, target, total_chunks, total_size)
+            if publish is not None:
+                publish(lambda output: self._copy_parts(parts, output, total_chunks, total_size))
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+                with publish_context() if publish_context is not None else nullcontext():
+                    self._assemble(parts, target, total_chunks, total_size)
             shutil.rmtree(session)
             self._sync_dir(self.root)
             return {
@@ -209,28 +218,31 @@ class WorkspaceUploadService:
     def _assemble(parts: Path, target: Path, total_chunks: int, total_size: int) -> None:
         fd, temporary_name = tempfile.mkstemp(prefix=".upload-", dir=target.parent)
         temporary = Path(temporary_name)
-        written = 0
         try:
             with os.fdopen(fd, "wb") as output:
-                for number in range(total_chunks):
-                    part = parts / f"{number:08d}.part"
-                    with part.open("rb") as source:
-                        while block := source.read(64 * 1024):
-                            output.write(block)
-                            written += len(block)
+                WorkspaceUploadService._copy_parts(parts, output, total_chunks, total_size)
                 output.flush()
                 os.fsync(output.fileno())
-            if written != total_size:
-                raise WorkspaceUploadError(
-                    "assembled file size does not match total_size",
-                    status=409,
-                    code="workspace_upload_conflict",
-                )
             os.chmod(temporary, 0o640)
             os.replace(temporary, target)
             WorkspaceUploadService._sync_dir(target.parent)
         finally:
             temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _copy_parts(parts: Path, output: BinaryIO, total_chunks: int, total_size: int) -> None:
+        written = 0
+        for number in range(total_chunks):
+            with (parts / f"{number:08d}.part").open("rb") as source:
+                while block := source.read(64 * 1024):
+                    output.write(block)
+                    written += len(block)
+        if written != total_size:
+            raise WorkspaceUploadError(
+                "assembled file size does not match total_size",
+                status=409,
+                code="workspace_upload_conflict",
+            )
 
     @staticmethod
     def _atomic_write_json(path: Path, value: dict[str, Any]) -> None:

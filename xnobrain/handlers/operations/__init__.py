@@ -27,6 +27,8 @@ from .sandboxes import operations as sandboxes_operations
 from .skill_doctor import operations as skill_doctor_operations
 from .skill_optimizations import operations as skill_optimizations_operations
 from .system import operations as system_operations
+from .team_room_workspace import operations as team_room_workspace_operations
+from .team_rooms import operations as team_room_operations
 from .teams import operations as teams_operations
 from .time_control import operations as time_control_operations
 from .ui_composition import operations as ui_composition_operations
@@ -60,6 +62,8 @@ OPERATION_GROUPS = (
     skill_doctor_operations,
     skill_optimizations_operations,
     system_operations,
+    team_room_workspace_operations,
+    team_room_operations,
     teams_operations,
     time_control_operations,
     workspaces_operations,

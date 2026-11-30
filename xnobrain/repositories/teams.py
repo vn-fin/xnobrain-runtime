@@ -14,6 +14,8 @@ import yaml
 
 from .base import TEAM_RUN_RETENTION, StoreError
 
+_ROOM_DEFINITION_REVISION = "_room_definition_revision"
+
 
 class TeamRepositoryMixin:
     """Team definition and execution record operations."""
@@ -27,12 +29,16 @@ class TeamRepositoryMixin:
             try:
                 item = self._read_yaml(path)
                 if isinstance(item, dict):
+                    item.pop(_ROOM_DEFINITION_REVISION, None)
                     result.append(item)
             except (OSError, yaml.YAMLError):
                 continue
         return result
 
     def get_team(self, team_id: Any) -> dict[str, Any]:
+        return self.get_team_with_room_revision(team_id)[0]
+
+    def get_team_with_room_revision(self, team_id: Any) -> tuple[dict[str, Any], int]:
         team_id = self._id(team_id, "team id")
         store = getattr(self, "portability_task_store", None)
         if store is not None and not store.resource_visible("TEAM", str(team_id)):
@@ -43,16 +49,30 @@ class TeamRepositoryMixin:
         item = self._read_yaml(path)
         if not isinstance(item, dict):
             raise StoreError("team is invalid", status=500, code="invalid_team")
-        return item
+        revision = item.pop(_ROOM_DEFINITION_REVISION, 0)
+        return item, revision
 
-    def put_team(self, item: Mapping[str, Any]) -> dict[str, Any]:
+    def put_team(
+        self, item: Mapping[str, Any], *, track_room_revision: bool = False
+    ) -> dict[str, Any]:
         team = dict(item)
+        team.pop(_ROOM_DEFINITION_REVISION, None)
         team["id"] = self._id(team.get("id"), "team id")
         store = getattr(self, "portability_task_store", None)
         if store is not None and not store.resource_visible("TEAM", str(team.get("id"))):
             raise StoreError("team is reserved", status=409, code="transfer_in_use")
         path = self.teams_root / f"{self._id(team.get('id'), 'team id')}.yaml"
-        self.atomic_yaml(path, team)
+        with self._lock:
+            persisted = dict(team)
+            if track_room_revision and path.is_file():
+                previous, revision = self.get_team_with_room_revision(team["id"])
+                previous.pop("updated_at", None)
+                definition = {key: value for key, value in team.items() if key != "updated_at"}
+                if previous != definition:
+                    revision += 1
+                # Commit the definition and its revision in the same file, including for empty rooms.
+                persisted[_ROOM_DEFINITION_REVISION] = revision
+            self.atomic_yaml(path, persisted)
         return team
 
     def delete_team(self, team_id: Any) -> bool:

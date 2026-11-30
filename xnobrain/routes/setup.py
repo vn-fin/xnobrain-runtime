@@ -9,6 +9,7 @@ from ..feature_flags import (
     FEATURE_AGENT_CUSTOM_PAGE,
     FEATURE_AGENT_EXTENSIONS,
     FEATURE_AGENT_PORTABILITY,
+    FEATURE_TEAM_ROOM_CONVERSATIONS,
     FEATURE_UI_CUSTOMIZATION,
 )
 from ..feature_flags import (
@@ -44,6 +45,8 @@ from . import (
     skill_doctor,
     skill_optimizations,
     system,
+    team_room_workspace,
+    team_rooms,
     teams,
     time_control,
     ui_composition,
@@ -93,6 +96,8 @@ def route_groups() -> tuple[tuple[Route, ...], ...]:
         optional += (ui_composition.ROUTES,)
     if feature_enabled(FEATURE_AGENT_EXTENSIONS):
         optional += (extensions.ROUTES,)
+    if feature_enabled(FEATURE_TEAM_ROOM_CONVERSATIONS):
+        optional += (team_rooms.ROUTES, team_room_workspace.ROUTES)
     groups = optional + BASE_ROUTE_GROUPS
     if not feature_enabled("PROFILE_EXAMPLES"):
         groups = tuple(
@@ -166,6 +171,11 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.workspace_workbook(request)
+
+    elif route.special == "room_workspace_transfer":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.team_room_workspace_transfer(request)
     elif route.special == "community_skill_export":
 
         async def endpoint(request: Request):
@@ -224,6 +234,10 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.kanban_event_stream(request)
+    elif route.special == "team_room_stream":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.team_room_event_stream(request)
     elif route.special == "team_run_stream":
 
         async def endpoint(request: Request) -> Response:
@@ -271,6 +285,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "workspace_file",
             "workspace_preview",
             "workspace_workbook",
+            "room_workspace_transfer",
             "community_snapshot",
             "bundle_export",
             "bundle_upload",
@@ -281,6 +296,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "agent_activity_stream",
             "kanban_stream",
             "team_run_stream",
+            "team_room_stream",
             "conversation_run_stream",
             "agent_chat_completions",
         }

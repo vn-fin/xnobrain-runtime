@@ -15,7 +15,10 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import httpx
@@ -23,6 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ..integrations import organization_funding
+from ..integrations.team_room_isolation import available as room_isolation_available
 from ..repositories.base import StoreError
 from ..repositories.organization_connector import (
     ORGANIZATION_ID,
@@ -31,6 +35,13 @@ from ..repositories.organization_connector import (
 from ..repositories.runtime_update_gate import workspace_activity
 from ..trusted_context import TrustedRequestContext
 from .base import ServiceError
+from .organization_artifacts import artifact_io, import_command_artifact, upload_command_artifact
+from .organization_room_workspace import (
+    LEASE_HEADER,
+    WORKSPACE_TOOL_INSTRUCTIONS,
+    OrganizationRoomWorkspace,
+    request_room_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +62,14 @@ class EnrollmentRejected(Exception):
 
 class DeviceRevoked(Exception):
     """Control no longer accepts this device's refresh token."""
+
+
+def runner_poll_request():
+    request = {"max_commands": 20, "wait_seconds": 0}
+    if room_isolation_available():
+        request["room_isolation_supported"] = True
+        request["room_workspace_supported"] = True
+    return request
 
 
 def _now() -> str:
@@ -436,27 +455,30 @@ class OrganizationLink:
             if response.status_code < 300:
                 self.store.complete(item["idempotency_key"])
 
-    async def renew(self, client, state, cmd, stop):
+    async def renew(self, client, state, cmd, stop, *, progress=None):
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=10)
                 continue
             except asyncio.TimeoutError:
                 pass
-            response = await client.post(
-                f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}/runner/commands/{cmd['command_id']}/lease",
-                headers=self.headers(state),
-                json={
-                    "lease_id": cmd["lease_id"],
-                    "extend_seconds": 30,
-                    "progress_state": "running",
-                },
-            )
-            if response.status_code in {401, 403, 404, 409, 410}:
-                raise asyncio.CancelledError
-            response.raise_for_status()
+            await self.renew_command(client, state, cmd, progress() if progress else "running")
 
-    async def import_inputs(self, client, state, cmd, agent_id):
+    async def renew_command(self, client, state, cmd, progress):
+        response = await client.post(
+            f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}/runner/commands/{cmd['command_id']}/lease",
+            headers=self.headers(state),
+            json={
+                "lease_id": cmd["lease_id"],
+                "extend_seconds": 30,
+                "progress_state": progress,
+            },
+        )
+        if response.status_code in {401, 403, 404, 409, 410}:
+            raise asyncio.CancelledError
+        response.raise_for_status()
+
+    async def import_inputs(self, client, state, cmd, agent_id, *, workspace=None):
         response = await client.get(
             f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}/runner/commands/{cmd['command_id']}/artifacts",
             headers=self.headers(state),
@@ -465,20 +487,14 @@ class OrganizationLink:
         imported = []
         for item in response.json().get("data", {}).get("items", []):
             destination = f"organization-runs/{cmd['run_id']}/inputs/{item['name']}"
-            result = self.platform.import_organization_artifact(
+            result = await artifact_io(
+                import_command_artifact,
+                self.platform,
                 agent_id,
-                {
-                    "file_id": item["artifact_id"],
-                    "version_id": item["version_id"],
-                    "name": item["name"],
-                    "size_bytes": item["size_bytes"],
-                    "sha256": item["digest"],
-                    "media_type": item["media_type"],
-                    "transfer": item["transfer"],
-                    "destination": destination,
-                    "collision": "cancel",
-                    "run_id": cmd["run_id"],
-                },
+                item,
+                destination,
+                cmd["run_id"],
+                workspace=workspace,
             )
             imported.append(
                 {
@@ -489,78 +505,75 @@ class OrganizationLink:
             )
         return imported
 
-    async def publish_outputs(self, client, state, cmd, agent_id):
-        root = (
-            self.platform.agents.workspace_dir(agent_id)
-            / "organization-runs"
-            / cmd["run_id"]
-            / "outputs"
-        ).resolve()
-        workspace = self.platform.agents.workspace_dir(agent_id).resolve()
+    async def room_workspace_request(
+        self, client, state, cmd, suffix, body, *, idempotency_key=None
+    ):
+        url = (
+            f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}"
+            f"/runner/commands/{cmd['command_id']}"
+        )
+        headers = {**self.headers(state), LEASE_HEADER: cmd["lease_id"]}
+        if suffix.startswith("/workspace/"):
+            body = {**body, "lease_id": cmd["lease_id"]}
+        elif suffix == "/output-uploads" and body.get("workspace_path"):
+            body = {**body, "agent_id": cmd["registration_id"]}
+        return await request_room_workspace(
+            client, url, headers, suffix, body, idempotency_key=idempotency_key
+        )
+
+    async def publish_outputs(self, client, state, cmd, agent_id, *, workspace=None):
+        base = (
+            workspace
+            if workspace is not None
+            else self.platform.agents.workspace_dir(agent_id).resolve()
+        )
+        root = (base / "organization-runs" / cmd["run_id"] / "outputs").resolve()
         artifacts = []
         if not root.is_dir():
             return artifacts
+        url = (
+            f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}"
+            f"/runner/commands/{cmd['command_id']}/output-uploads"
+        )
+
         for source in sorted(root.rglob("*")):
             if source.is_symlink() or not source.is_file():
                 continue
-            relative = source.relative_to(workspace).as_posix()
-            info = self.platform.inspect_organization_artifact(agent_id, {"path": relative})
-            key = f"{cmd['idempotency_key']}:{hashlib.sha256(relative.encode()).hexdigest()}"
-            response = await client.post(
-                f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}/runner/commands/{cmd['command_id']}/output-uploads",
-                headers={**self.headers(state), "Idempotency-Key": key},
-                json={
-                    # Control records the agent as the executor of the upload.
-                    "agent_id": agent_id,
-                    "name": source.name,
-                    "size_bytes": info["size_bytes"],
-                    "media_type": "application/octet-stream",
-                    "sha256": info["sha256"],
-                    "classification": "normal",
-                },
-            )
-            response.raise_for_status()
-            upload = response.json()["data"]
-            parts = []
-            if upload.get("multipart_parts"):
-                part_size = int(upload.get("part_size_bytes") or 0)
-                if part_size <= 0:
-                    raise ValueError("invalid multipart upload authorization")
-                with source.open("rb") as stream:
-                    for authorization in upload["multipart_parts"]:
-                        chunk = stream.read(part_size)
-                        if not chunk:
-                            raise ValueError("multipart upload authorization has too many parts")
-                        transfer = {
-                            "url": authorization["url"],
-                            "method": "PUT",
-                            "expires_at": authorization["expires_at"],
-                            "headers": {"Content-Length": str(len(chunk))},
-                        }
-                        etag = self.platform.publish_organization_artifact_part(transfer, chunk)
-                        parts.append(
-                            {"part_number": int(authorization["part_number"]), "etag": etag}
-                        )
-                    if stream.read(1):
-                        raise ValueError("multipart upload authorization has too few parts")
-            else:
-                self.platform.publish_organization_artifact(
-                    agent_id,
-                    {
-                        "path": relative,
-                        "file_id": upload["file"]["id"],
-                        "version_id": upload["version"]["id"],
-                        "transfer": upload["transfer"],
-                        "approved": True,
-                    },
+            relative = source.relative_to(base).as_posix().encode()
+            key = f"{cmd['idempotency_key']}:{hashlib.sha256(relative).hexdigest()}"
+
+            async def authorize(body, key=key):
+                if cmd.get("room_workspace") is True:
+                    return await self.room_workspace_request(
+                        client, state, cmd, "/output-uploads", body, idempotency_key=key
+                    )
+                response = await client.post(
+                    url, headers={**self.headers(state), "Idempotency-Key": key}, json=body
                 )
-            response = await client.post(
-                f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}/runner/commands/{cmd['command_id']}/output-uploads/{upload['upload_id']}/complete",
-                headers=self.headers(state),
-                json={"size_bytes": info["size_bytes"], "sha256": info["sha256"], "parts": parts},
+                response.raise_for_status()
+                return response.json()["data"]
+
+            async def complete(upload_id, body, key=key):
+                if cmd.get("room_workspace") is True:
+                    return await self.room_workspace_request(
+                        client,
+                        state,
+                        cmd,
+                        f"/output-uploads/{upload_id}/complete",
+                        body,
+                        idempotency_key=f"{key}:complete",
+                    )
+                response = await client.post(
+                    f"{url}/{upload_id}/complete", headers=self.headers(state), json=body
+                )
+                response.raise_for_status()
+                return response.json()["data"]
+
+            artifacts.append(
+                await upload_command_artifact(
+                    self.platform, agent_id, source, authorize, complete, workspace=workspace
+                )
             )
-            response.raise_for_status()
-            artifacts.append(response.json()["data"])
         return artifacts
 
     @workspace_activity(lambda self: self.platform.repository.data_dir, independent=True)
@@ -620,13 +633,37 @@ class OrganizationLink:
         self, client, state, cmd, digest, agent_id, instruction, deadline
     ):
         """Import inputs, run the agent and enqueue the command result."""
-        cid = cmd["command_id"]
         context_id = str(cmd.get("work_context_id") or "").strip()
         sponsor_grant_id = str(cmd.get("sponsor_grant_id") or "").strip()
         if not context_id:
             raise ValueError("organization command has no work context")
         funding = dict(cmd.get("funding") or {})
-        if funding.get("router_token"):
+        room_isolated = cmd.get("room_isolated") is True
+        if "room_isolated" in cmd and type(cmd["room_isolated"]) is not bool:
+            raise ValueError("invalid room isolation marker")
+        if "room_workspace" in cmd and (
+            type(cmd["room_workspace"]) is not bool or cmd["room_workspace"] and not room_isolated
+        ):
+            self.refuse(cmd, digest, "room_isolation_unavailable")
+            return
+        if room_isolated and not room_isolation_available():
+            self.refuse(cmd, digest, "room_isolation_unavailable")
+            return
+        if room_isolated and (
+            cmd.get("work_owner_kind") != "organization"
+            or cmd.get("work_payer_organization_id") != self.organization
+            or funding.get("mode") != organization_funding.ORGANIZATION
+            or (
+                not str(funding.get("router_token") or "").startswith("xno-org-run.")
+                and not (
+                    funding.get("workspace") is True
+                    and organization_funding.owns_organization_context(self.organization)
+                )
+            )
+        ):
+            self.refuse(cmd, digest, "room_agent_not_runnable")
+            return
+        if room_isolated or funding.get("router_token"):
             from ..integrations.accounting_context import accounting_enabled
 
             if not accounting_enabled():
@@ -664,8 +701,43 @@ class OrganizationLink:
             if cmd.get("work_payer_organization_id") != self.organization:
                 raise ValueError("personal command has no bound organization payer")
             ownership["payer_organization_id"] = self.organization
+        sandbox = (
+            TemporaryDirectory(prefix="xnobrain-room-worker-") if room_isolated else nullcontext()
+        )
+        with sandbox as directory:
+            await self._run_command(
+                client,
+                state,
+                cmd,
+                digest,
+                agent_id,
+                instruction,
+                deadline,
+                funding,
+                ownership,
+                workspace=Path(directory).resolve() if directory else None,
+            )
+
+    async def _run_command(
+        self,
+        client,
+        state,
+        cmd,
+        digest,
+        agent_id,
+        instruction,
+        deadline,
+        funding,
+        ownership,
+        *,
+        workspace,
+    ):
+        cid = cmd["command_id"]
+        personal = ownership["owner_kind"] == "personal"
+        room_isolated = workspace is not None
+        file_scope = {"workspace": workspace} if room_isolated else {}
         if not personal:
-            inputs = await self.import_inputs(client, state, cmd, agent_id)
+            inputs = await self.import_inputs(client, state, cmd, agent_id, **file_scope)
             instruction += (
                 f"\n\nWrite organization deliverables only under organization-runs/{cmd['run_id']}/outputs/. "
                 "Files there will be published after completion."
@@ -676,6 +748,7 @@ class OrganizationLink:
                     else ""
                 )
             )
+        room_options = {"room_isolated": True} if room_isolated else {}
         conversation = self.platform.create_conversation(
             agent_id,
             {
@@ -687,28 +760,63 @@ class OrganizationLink:
                 organization_id="" if personal else self.organization,
                 ownership_context=ownership,
             ),
+            **room_options,
         )
         organization_funding.register(
             conversation["id"],
-            mode,
-            model,
+            str(funding["mode"]),
+            str(funding.get("model") or ""),
             workspace=funding.get("workspace") is True,
             router_token=str(funding.get("router_token") or ""),
         )
         body = self.execution_body(cmd, instruction, deadline)
-        if model:
+        execution_options = {}
+        file_tools = None
+        if room_isolated:
+            body.update(
+                _room_isolated=True,
+                _room_file_root=f"organization-runs/{cmd['run_id']}",
+                _room_file_workspace=str(workspace),
+                skills=[],
+            )
+            if cmd.get("room_workspace") is True and "file" in body["toolsets"]:
+
+                async def request(suffix, payload, *, idempotency_key=None):
+                    return await self.room_workspace_request(
+                        client, state, cmd, suffix, payload, idempotency_key=idempotency_key
+                    )
+
+                file_tools = OrganizationRoomWorkspace(
+                    self.platform,
+                    agent_id,
+                    cmd["run_id"],
+                    request,
+                    f"{self.organization}/{cmd['run_id']}/{cid}:{agent_id}",
+                )
+                body["_room_workspace_operation"] = file_tools
+                body["input"] += WORKSPACE_TOOL_INSTRUCTIONS
+            execution_options["room_authorize"] = lambda: self.renew_command(
+                client, state, cmd, "acknowledged"
+            )
+        if funding.get("model"):
             # Both funding modes honor an authorized stage pin.
-            body["model"] = model
+            body["model"] = str(funding["model"])
         self.platform.runtime_updates.register_organization_command(cid)
         try:
-            run = await self.platform.start_conversation_run(agent_id, conversation["id"], body)
-        except Exception:
+            run = await self.platform.start_conversation_run(
+                agent_id, conversation["id"], body, **execution_options
+            )
+        except (asyncio.CancelledError, Exception):
             organization_funding.release(conversation["id"])
             await self.platform.runtime_updates.release_organization_command(cid)
             raise
         self.active_commands[cid] = (agent_id, conversation["id"], run["id"])
         done = asyncio.Event()
-        renew = asyncio.create_task(self.renew(client, state, cmd, done))
+        running = False
+        renew_options = (
+            {"progress": lambda: "running" if running else "acknowledged"} if room_isolated else {}
+        )
+        renew = asyncio.create_task(self.renew(client, state, cmd, done, **renew_options))
         try:
             while True:
                 current = self.platform.conversation_runs.get_run(
@@ -718,9 +826,16 @@ class OrganizationLink:
                     break
                 if renew.done():
                     await renew
-                await asyncio.sleep(0.25)
-        except asyncio.CancelledError:
-            current = await self.platform.stop_run(agent_id, conversation["id"], run["id"])
+                if room_isolated and current["status"] == "running" and not running:
+                    await self.renew_command(client, state, cmd, "running")
+                    running = True
+                await asyncio.sleep(0.1 if room_isolated else 0.25)
+        except (asyncio.CancelledError, httpx.HTTPError):
+            try:
+                await self.platform.stop_run(agent_id, conversation["id"], run["id"])
+            except ServiceError as error:
+                if error.code != "run_already_finished":
+                    raise
             raise
         finally:
             done.set()
@@ -737,28 +852,37 @@ class OrganizationLink:
             "conversation_id": conversation["id"],
             "output": str(current.get("output") or "")[:4000],
         }
-        if personal:
+        if personal or room_isolated:
             summary.pop("conversation_id", None)
-        artifacts = []
+        artifacts = list(file_tools.artifacts.values()) if file_tools else []
+        code = ""
         if completed and not personal:
             try:
-                artifacts = await self.publish_outputs(client, state, cmd, agent_id)
+                artifacts.extend(
+                    await self.publish_outputs(client, state, cmd, agent_id, **file_scope)
+                )
             except (ServiceError, httpx.HTTPError, ValueError, KeyError) as error:
-                # The agent's answer still reaches the team; only its files
-                # stay in the member workspace.
                 code = str(getattr(error, "code", "") or "output_publish_failed")
                 summary["output_publish_error"] = code
+                if room_isolated:
+                    completed = False
                 logger.warning(
                     "organization outputs not published",
                     extra={"command_id": cid, "error": code},
                 )
         result = {
-            "state": "completed" if completed else "failed",
+            "state": (
+                "completed"
+                if completed
+                else "cancelled"
+                if room_isolated and current["status"] == "cancelled"
+                else "failed"
+            ),
             "occurred_at": datetime.now(timezone.utc).isoformat(),
             "safe_summary": summary,
             "usage": dict(current.get("usage") or {}),
             "artifacts": artifacts,
-            "error_code": "" if completed else "runtime_execution_failed",
+            "error_code": "" if completed else code or "runtime_execution_failed",
             "result_digest": hashlib.sha256(
                 (cid + digest + str(current.get("output") or "")).encode()
             ).hexdigest(),
@@ -845,7 +969,7 @@ class OrganizationLink:
         response = await client.post(
             f"{self.endpoint}/xnobrain/api/control/v1/organizations/{self.organization}/runner/commands:poll",
             headers=self.headers(state),
-            json={"max_commands": 20, "wait_seconds": 0},
+            json=runner_poll_request(),
         )
         response.raise_for_status()
         for cmd in response.json().get("data", {}).get("commands", []):

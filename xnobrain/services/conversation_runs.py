@@ -64,6 +64,7 @@ class ConversationRunService:
         self.repository = repository
         self.agents = agents
         self.analytics = analytics
+        self.room_authorizations = {}
         self._active: dict[str, _ActiveConversationRun] = {}
         self._by_conversation: dict[tuple[str, str], str] = {}
 
@@ -109,7 +110,18 @@ class ConversationRunService:
         dispatch_guard=None,
         custom_page_schedule: str | None = None,
         ui_assistance: dict | None = None,
+        execution_id: str | None = None,
+        room_authorize=None,
     ) -> dict[str, Any]:
+        from ..integrations.team_room_isolation import SESSION_PREFIX, available
+
+        room_isolated = body.get("_room_isolated") is True
+        if room_isolated != conversation_id.startswith(SESSION_PREFIX) or (
+            room_isolated and not available()
+        ):
+            raise ServiceError(
+                "Room isolation is unavailable", status=403, code="room_isolation_unavailable"
+            )
         runtime_updates = getattr(self, "runtime_updates", None)
         if runtime_updates is not None:
             runtime_updates.require_dispatch()
@@ -271,7 +283,9 @@ class ConversationRunService:
             )
         # This is the only enforcement point. Once accepted, a run is allowed
         # to finish even when its cost pushes the weekly total over 100%.
-        if self.analytics is not None:
+        if self.analytics is not None and not (
+            room_isolated and context.get("owner_kind") == "organization"
+        ):
             from ..integrations.accounting_context import accounting_enabled
 
             if accounting_enabled():
@@ -306,7 +320,7 @@ class ConversationRunService:
         capacity = getattr(self, "capacity", None)
         from ..integrations.run_admission import current_admission
 
-        if custom_page_schedule is not None and current_admission() is not None:
+        if (custom_page_schedule is not None or room_isolated) and current_admission() is not None:
             capacity = None
         lease = None if capacity else ExecutionLease(self.repository.data_dir, str(agent_id))
         registered = False
@@ -335,12 +349,12 @@ class ConversationRunService:
             mode = self._mode(body)
             timeout_seconds = session_timeout_seconds(body.get("timeout_seconds"))
             now = time.time()
-            run_id = "run_" + uuid.uuid4().hex
+            run_id = execution_id or "run_" + uuid.uuid4().hex
             from .conversation_reasoning import FEATURE, snapshot
 
             reasoning = (
                 snapshot(self, agent_id, conversation_id, model=body.get("model"))
-                if feature_enabled(FEATURE)
+                if feature_enabled(FEATURE) and not room_isolated
                 else None
             )
             if reasoning is not None and reasoning["source"] == "conversation":
@@ -459,17 +473,21 @@ class ConversationRunService:
             if capacity is not None:
                 from ..integrations.run_admission import requires_immediate
 
-                if not ui_assistance and custom_page_datasets is None:
+                if not room_isolated and not ui_assistance and custom_page_datasets is None:
                     record["queued_input"] = str(body.get("input") or body.get("message") or "")
                 # Release the submission lock before the coordinator acquires its
                 # dispatch fence. The persisted queued record now owns the slot.
                 queued = capacity.enqueue(record, payload, trusted_context, dispatch_guard)
+                if room_authorize is not None:
+                    self.room_authorizations[run_id] = room_authorize
                 if requires_immediate():
                     conversation_lease.close()
                     conversation_lease = None
                     return await capacity.admit_immediate(queued)
                 return queued
             self.repository.put_conversation_run(record)
+            if room_authorize is not None:
+                self.room_authorizations[run_id] = room_authorize
             entry = _ActiveConversationRun(
                 run_id,
                 str(agent_id),
@@ -848,6 +866,24 @@ class ConversationRunService:
             return
         run_id = str(record["id"])
         try:
+            if body.get("_room_isolated"):
+                if (record.get("ownership_context") or {}).get("owner_kind") == "organization":
+                    from ..integrations.accounting_context import accounting_enabled
+                    from ..integrations.organization_funding import funding_for
+
+                    authorize = self.room_authorizations.get(run_id)
+                    if (
+                        authorize is None
+                        or not accounting_enabled()
+                        or not funding_for(record["conversation_id"])
+                    ):
+                        raise ServiceError(
+                            "Organization room authority unavailable",
+                            status=403,
+                            code="organization_execution_revoked",
+                        )
+                    await authorize()
+                    body = {**body, "_room_authorize": authorize}
             async with AsyncExitStack() as scope:
                 if initial.get("ui_assistance") or initial.get("custom_page_datasets") is not None:
                     await scope.enter_async_context(
@@ -880,8 +916,12 @@ class ConversationRunService:
                 self._mark_terminal(record, "cancelled", "run cancelled")
             raise
         except Exception as error:
-            self._mark_terminal(record, "failed", str(error) or "conversation run failed")
+            message = str(error) or "conversation run failed"
+            if body.get("_room_isolated"):
+                message = getattr(error, "code", "room_execution_failed")
+            self._mark_terminal(record, "failed", message)
         finally:
+            self.room_authorizations.pop(run_id, None)
             entry = self._active.get(run_id)
             if entry is not None:
                 entry.changed.set()
@@ -1119,6 +1159,7 @@ class ConversationRunService:
             raise
 
     def _deregister(self, run_id: str) -> None:
+        self.room_authorizations.pop(run_id, None)
         entry = self._active.pop(run_id, None)
         if entry is not None:
             if entry.conversation_lease is not None:
