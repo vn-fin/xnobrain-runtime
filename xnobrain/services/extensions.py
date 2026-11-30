@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from ..integrations import (
+    control_mcp,
     extension_engine,
     extension_policy,
     extension_recovery,
@@ -1019,6 +1020,21 @@ class ExtensionsService:
                 str(mcp.get("endpoint_mode", "static")),
                 True,
             )
+        if auth.get("kind") == "platform":
+            # XNO-hosted: Control authorizes by grant and injects its own token.
+            if fields or connection_id or mcp.get("endpoint_mode") != "platform":
+                raise ServiceError(
+                    "Catalog fields do not match this recipe",
+                    status=422,
+                    code="invalid_catalog_fields",
+                )
+            try:
+                server = control_mcp.platform_server(str(entry.get("id", "")))
+            except ValueError as error:
+                raise ServiceError(
+                    "Control MCP proxy is unavailable", status=503, code="mcp_unavailable"
+                ) from error
+            return (server, "platform", True)
         if mcp.get("endpoint_mode") == "user_configured":
             expected.add("endpoint_url")
             url = fields.get("endpoint_url", "")

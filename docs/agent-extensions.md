@@ -438,3 +438,25 @@ Custom HTTP MCP entries may store `xnobrain_connection_id`. The settings UI
 moves literal header values to Control before saving that ID. Runtime keeps the
 displayed upstream URL and ID, rebuilds the proxy URL for chat, and drops
 headers during sync. Stdio entries remain unchanged.
+
+## XNO-hosted platform MCP
+
+Catalog entries whose recipe declares `auth.kind = platform` and
+`endpoint_mode = platform` (currently `xno-financial-statements`) install with
+no fields and no `connection_id`; either is rejected with
+`422 invalid_catalog_fields`. The stored server holds only `url` and
+`xnobrain_platform_id` (a lowercase catalog ID, never combined with headers,
+a command, or `xnobrain_connection_id`). For chat, Runtime always rebuilds the
+URL as `RUNTIME_CONTROL_URL` +
+`/xnobrain/api/control/internal/v1/mcp/platform/{xnobrain_platform_id}` and
+sends only the current Control MCP grant; Control injects the hosted server's
+credential, which never reaches Runtime. Without `RUNTIME_CONTROL_URL`, the
+install fails with `503 mcp_unavailable`.
+
+Organization workspaces (`RUNTIME_WORKSPACE_OWNER_KIND=organization`) cannot
+install catalog entries, so with `FT_ENABLE_XNO_MCP` on (the default) and a
+Control URL configured, Runtime adds `xnobrain-xno-financial-statements` to
+each profile's managed servers in memory as an optional server. It is not
+written to the profile, and an installed server of the same name wins. Like
+other Control-proxied servers, it reports `needs_sign_in` until a chat run
+supplies a grant.

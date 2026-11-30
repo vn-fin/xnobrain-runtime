@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .control_mcp import is_control_proxy, organization_platform_servers, proxy_url
 from .extension_policy import (
     MANAGED_MCP_KEY,
     PLUGIN_ID,
@@ -1107,6 +1108,14 @@ def _valid_connection_id(value: Any) -> bool:
         return False
 
 
+def _valid_control_proxy(server: Any) -> bool:
+    try:
+        proxy_url(server)
+        return True
+    except ValueError:
+        return False
+
+
 def refresh_profile_mcp(profile: Path) -> None:
     """Reconcile this profile's MCP connections before constructing an agent.
 
@@ -1121,11 +1130,7 @@ def refresh_profile_mcp(profile: Path) -> None:
     custom = {
         name: server
         for name, server in custom.items()
-        if not (
-            isinstance(server, dict)
-            and server.get("xnobrain_connection_id")
-            and not _valid_connection_id(server.get("xnobrain_connection_id"))
-        )
+        if not (is_control_proxy(server) and not _valid_control_proxy(server))
     }
     plugin_servers = _portable_plugin_mcp_servers(profile)
     plugin_state = state.get("plugins") or {}
@@ -1166,8 +1171,10 @@ def refresh_profile_mcp(profile: Path) -> None:
             value == "" or "${" in str(value) for value in (server.get("headers") or {}).values()
         ):
             plugin_servers.pop(engine_name, None)
+    # Organization workspaces run XNO-hosted servers without a catalog install.
+    platform = organization_platform_servers()
     generation = str(state.get("profile_generation") or "")
-    if not servers and not custom and not plugin_servers and not generation:
+    if not servers and not custom and not plugin_servers and not platform and not generation:
         return
     if not isinstance(servers, dict):
         fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
@@ -1177,6 +1184,8 @@ def refresh_profile_mcp(profile: Path) -> None:
         if servers:
             fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
         generation = ensure_profile_generation(profile)
+    # An installed server of the same name keeps its own declaration.
+    servers = {**platform, **servers}
 
     with profile_context(profile), _profile_secret_context(profile):
         sync_profile_mcp(profile, generation, servers, custom, plugin_servers)
@@ -1208,7 +1217,7 @@ def mcp_probe(profile: Path, server_name: str) -> dict[str, Any]:
         server = (read_config(profile).get(MANAGED_MCP_KEY) or {}).get(server_name)
     except Exception:
         return {"connected": False, "status": "unavailable", "tools_count": 0}
-    if isinstance(server, dict) and server.get("xnobrain_connection_id"):
+    if is_control_proxy(server):
         # Control-proxied servers use a private http:// URL that is rebuilt
         # from the in-memory grant; public HTTPS validation is meaningless here.
         # The live managed task in this process is the authoritative probe.
@@ -1246,14 +1255,8 @@ async def _probe_mcp(profile: Path, server_name: str) -> dict[str, Any]:
     server = (read_config(profile).get(MANAGED_MCP_KEY) or {}).get(server_name)
     if not isinstance(server, dict) or not server.get("url"):
         return {"connected": False, "status": "unavailable", "tools_count": 0}
-    connection_id = server.get("xnobrain_connection_id")
-    control_url = os.environ.get("RUNTIME_CONTROL_URL", "").rstrip("/")
     # Only the exact Control proxy URL may skip public HTTPS pinning.
-    control_proxy = (
-        isinstance(connection_id, str)
-        and bool(control_url)
-        and server["url"] == f"{control_url}/xnobrain/api/control/internal/v1/mcp/{connection_id}"
-    )
+    control_proxy = _valid_control_proxy(server) and server["url"] == proxy_url(server)
     if not control_proxy:
         public_https(server["url"])
 

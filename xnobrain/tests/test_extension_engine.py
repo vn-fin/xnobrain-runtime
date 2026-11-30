@@ -16,6 +16,7 @@ import yaml
 from xnobrain.integrations import extension_engine, plugin_formats
 from xnobrain.integrations import extension_engine as engine
 from xnobrain.integrations.extension_policy import (
+    MANAGED_MCP_KEY,
     load_state,
     save_state,
     tree_digest,
@@ -185,6 +186,71 @@ class ExtensionEngineTests(unittest.TestCase):
                 {},
                 {"mine": {"url": "https://mine.example.test/mcp"}},
                 {},
+            )
+
+    def test_refresh_enables_platform_mcp_only_in_organization_workspaces(self):
+        from xnobrain.integrations import managed_mcp
+
+        route = "http://control.internal/xnobrain/api/control/internal/v1/mcp/platform/"
+        platform = {
+            "xnobrain-xno-financial-statements": {
+                "url": route + "xno-financial-statements",
+                "xnobrain_platform_id": "xno-financial-statements",
+            }
+        }
+        base = {"RUNTIME_CONTROL_URL": "http://control.internal/"}
+        cases = (
+            ({**base, "RUNTIME_WORKSPACE_OWNER_KIND": "organization"}, platform),
+            (
+                {
+                    **base,
+                    "RUNTIME_WORKSPACE_OWNER_KIND": "organization",
+                    "FT_ENABLE_XNO_MCP": "false",
+                },
+                None,
+            ),
+            ({**base, "RUNTIME_WORKSPACE_OWNER_KIND": "personal"}, None),
+            ({"RUNTIME_CONTROL_URL": "", "RUNTIME_WORKSPACE_OWNER_KIND": "organization"}, None),
+        )
+        for environment, expected in cases:
+            with self.subTest(environment=environment), tempfile.TemporaryDirectory() as root:
+                profile = self.profile(root)
+                with (
+                    patch.dict(os.environ, {"FT_ENABLE_XNO_MCP": ""}),
+                    patch.dict(os.environ, environment),
+                    patch.object(managed_mcp, "sync_profile_mcp") as sync,
+                ):
+                    engine.refresh_profile_mcp(profile)
+                if expected is None:
+                    sync.assert_not_called()
+                    continue
+                generation = load_state(profile)["profile_generation"]
+                sync.assert_called_once_with(profile, generation, expected, {}, {})
+
+    def test_refresh_keeps_installed_platform_server_in_organization_workspace(self):
+        from xnobrain.integrations import managed_mcp
+
+        installed = {"url": "https://stale.example.test/mcp", "xnobrain_platform_id": "other"}
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            (profile / "config.yaml").write_text(
+                yaml.safe_dump({MANAGED_MCP_KEY: {"xnobrain-xno-financial-statements": installed}})
+            )
+            save_state(profile, {**load_state(profile), "profile_generation": "a" * 32})
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "RUNTIME_CONTROL_URL": "http://control.internal",
+                        "RUNTIME_WORKSPACE_OWNER_KIND": "organization",
+                        "FT_ENABLE_XNO_MCP": "true",
+                    },
+                ),
+                patch.object(managed_mcp, "sync_profile_mcp") as sync,
+            ):
+                engine.refresh_profile_mcp(profile)
+            self.assertEqual(
+                sync.call_args.args[2], {"xnobrain-xno-financial-statements": installed}
             )
 
     def test_public_https_pins_ipv4_before_ipv6(self):

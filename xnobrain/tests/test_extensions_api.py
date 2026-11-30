@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+import yaml
 from fastapi import FastAPI
 
 from xnobrain.handlers import APIHandlers
@@ -558,6 +559,51 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rejected.status_code, 422)
             self.assertEqual(rejected.json()["error"]["code"], "invalid_catalog_fields")
             self.assertNotIn("private-value", rejected.text)
+
+    async def test_catalog_platform_install_uses_platform_route_without_credentials(self):
+        entry = {
+            "id": "xno-financial-statements",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "platform", "auth": {"kind": "platform"}},
+        }
+        path = f"{API_PREFIX}/agents-plugins/research/install-catalog"
+        body = {"catalog_id": "xno-financial-statements", "recipe_revision": 1, "fields": {}}
+        route = "http://control.internal/xnobrain/api/control/internal/v1/mcp/platform/"
+        with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
+            response = await self.client.post(path, headers=self.headers(recipe=entry), json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["data"]["auth_configured"])
+            config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+            server = config[extension_policy.MANAGED_MCP_KEY]["xnobrain-xno-financial-statements"]
+            self.assertEqual(
+                server,
+                {
+                    "url": route + "xno-financial-statements",
+                    "xnobrain_platform_id": "xno-financial-statements",
+                },
+            )
+            for invalid in (
+                {**body, "fields": {"token": "private-value"}},
+                {**body, "connection_id": "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"},
+            ):
+                rejected = await self.client.post(
+                    path, headers=self.headers(recipe=entry), json=invalid
+                )
+                self.assertEqual(rejected.status_code, 422)
+                self.assertEqual(rejected.json()["error"]["code"], "invalid_catalog_fields")
+                self.assertNotIn("private-value", rejected.text)
+            mismatched = {**entry, "mcp": {**entry["mcp"], "endpoint_mode": "static"}}
+            rejected = await self.client.post(
+                path, headers=self.headers(recipe=mismatched), json=body
+            )
+            self.assertEqual(rejected.status_code, 422)
+            with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": ""}):
+                unavailable = await self.client.post(
+                    path, headers=self.headers(recipe=entry), json=body
+                )
+            self.assertEqual(unavailable.status_code, 503)
+            self.assertEqual(unavailable.json()["error"]["code"], "mcp_unavailable")
 
     async def test_extension_operation_callback_runs_off_event_loop(self):
         loop_thread = threading.get_ident()

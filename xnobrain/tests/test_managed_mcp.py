@@ -713,6 +713,33 @@ class ManagedMCPTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "proxy URL"):
                 managed_mcp._resolved_config(self.profiles[0], config)
 
+    def test_platform_config_is_exactly_pinned_to_control_platform_route(self):
+        expected = (
+            "http://control.internal/xnobrain/api/control/internal/v1/mcp/platform/"
+            "xno-financial-statements"
+        )
+        config = {"url": expected, "xnobrain_platform_id": "xno-financial-statements"}
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal/"}):
+            for stored_url in (expected, "https://attacker.example.test/mcp", expected + "/x"):
+                resolved = managed_mcp._resolved_config(
+                    self.profiles[0], {**config, "url": stored_url, "headers": {"A": "b"}}
+                )
+                self.assertEqual(resolved["url"], expected)
+                self.assertNotIn("headers", resolved)
+            for bad_id in ("../8b1a8e93", "XNO", "a/b", "", "a" * 65, 7):
+                with self.assertRaisesRegex(ValueError, "platform"):
+                    managed_mcp._resolved_config(
+                        self.profiles[0], {**config, "xnobrain_platform_id": bad_id}
+                    )
+            with self.assertRaisesRegex(ValueError, "both"):
+                managed_mcp._resolved_config(
+                    self.profiles[0],
+                    {**config, "xnobrain_connection_id": "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"},
+                )
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": ""}):
+            with self.assertRaisesRegex(ValueError, "platform"):
+                managed_mcp._resolved_config(self.profiles[0], config)
+
     def test_control_grant_auth_reads_current_scope_grant(self):
         import httpx
 

@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 import httpx
 from tools.mcp_tool import MCPServerTask
 
+from .control_mcp import is_control_proxy, proxy_url
 from .extension_engine import profile_context, public_https
 from .extension_policy import load_state, profile_lifecycle_gate, save_state
 
@@ -251,21 +252,13 @@ def _resolved_config(
     if not isinstance(config, dict) or not isinstance(config.get("url"), str):
         raise ValueError("Managed MCP integrations require an HTTPS endpoint")
     oauth = str(config.get("auth") or "").lower() == "oauth"
-    connection_id = config.get("xnobrain_connection_id")
-    control_proxy = connection_id is not None
+    control_proxy = is_control_proxy(config)
     if "command" in config or oauth:
         raise ValueError("Managed MCP integrations support remote header authentication only")
     if control_proxy:
-        try:
-            canonical_id = str(uuid.UUID(str(connection_id)))
-        except (TypeError, ValueError, AttributeError) as error:
-            raise ValueError("Managed MCP Control connection ID is invalid") from error
-        control_url = os.environ.get("RUNTIME_CONTROL_URL", "").rstrip("/")
-        if str(connection_id) != canonical_id or not control_url:
-            raise ValueError("Managed MCP Control proxy URL is invalid")
         # Always dial Control; a custom entry's url only shows the upstream it stands for.
         config = dict(config)
-        config["url"] = f"{control_url}/xnobrain/api/control/internal/v1/mcp/{canonical_id}"
+        config["url"] = proxy_url(config)
     else:
         public_https(config["url"])
     parsed = urlsplit(config["url"])
@@ -313,7 +306,7 @@ class _PinnedHTTPSMCPServerTask:
         from tools import mcp_tool
 
         url = config["url"]
-        control_proxy = isinstance(config.get("xnobrain_connection_id"), str)
+        control_proxy = is_control_proxy(config)
         if not control_proxy:
             public_https(url)
         default_headers = dict(config.get("headers") or {})
@@ -601,19 +594,15 @@ def sync_profile_mcp(
             try:
                 resolved = _accepted_config(profile, generation, logical_name, raw_config)
             except Exception:
-                is_control_proxy = (
-                    isinstance(raw_config, dict) and "xnobrain_connection_id" in raw_config
-                )
-                if not is_control_proxy:
+                proxied = is_control_proxy(raw_config)
+                if not proxied:
                     raise
                 _CUSTOM_STATUS[key] = {"status": "unavailable"}
                 rejected.add(key)
                 continue
             desired[key] = (_config_digest(resolved), resolved)
-            is_control_proxy = (
-                isinstance(raw_config, dict) and "xnobrain_connection_id" in raw_config
-            )
-            if is_control_proxy:
+            proxied = is_control_proxy(raw_config)
+            if proxied:
                 optional.add(key)
         optional_sources = (
             (CUSTOM_PREFIX, custom_servers, True),
@@ -635,11 +624,9 @@ def sync_profile_mcp(
                         profile, generation, logical_name, raw_config, interpolate=interpolate
                     )
                 except Exception:
-                    is_control_proxy = (
-                        isinstance(raw_config, dict) and "xnobrain_connection_id" in raw_config
-                    )
+                    proxied = is_control_proxy(raw_config)
                     _CUSTOM_STATUS[key] = {
-                        "status": "needs_sign_in" if is_control_proxy else "rejected",
+                        "status": "needs_sign_in" if proxied else "rejected",
                         "source": sources[key],
                     }
                     rejected.add(key)
@@ -676,7 +663,7 @@ def sync_profile_mcp(
                     server_id = _server_id(profile, generation, key[2])
                     task = ManagedMCPServerTask(server_id, scope, generation, key[2])
                     task._config_digest = config_digest
-                    task._control_proxy = isinstance(config.get("xnobrain_connection_id"), str)
+                    task._control_proxy = is_control_proxy(config)
                     try:
                         _register_task(task)
                         _MANAGED_TASKS[key] = task
@@ -693,10 +680,10 @@ def sync_profile_mcp(
                         ) + 1
                         delay = min(_RETRY_BASE_SECONDS * 2 ** (failures - 1), _RETRY_MAX_SECONDS)
                         raw = managed_servers.get(key[2])
-                        is_control_proxy = isinstance(raw, dict) and "xnobrain_connection_id" in raw
+                        proxied = is_control_proxy(raw)
                         _CUSTOM_STATUS[key] = {
                             "status": _status_from_control_error(error)
-                            if is_control_proxy
+                            if proxied
                             else "needs_sign_in"
                             if key[2].startswith(PLUGIN_PREFIX) and _is_unauthorized(error)
                             else "unavailable",
@@ -806,7 +793,7 @@ def native_mcp_status(profile: Path, servers: dict[str, Any]) -> dict[str, str]:
         if not mcp_tool._parse_boolish(config.get("enabled", True), default=True):
             result[name] = "disabled"
         elif _unsupported_in_chat(config):
-            result[name] = "needs_sign_in" if config.get("xnobrain_connection_id") else "rejected"
+            result[name] = "needs_sign_in" if is_control_proxy(config) else "rejected"
         elif (
             (entry := live.get(name))
             and entry.get("source") == _source_digest(config)
