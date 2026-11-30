@@ -648,6 +648,15 @@ class DescriptionTests(unittest.TestCase):
             ),
             {"memory"},
         )
+        # Different parts of one message -> drop memory, keep skills.
+        self.assertEqual(
+            grounded_subsystems(
+                {"memory": ["Run lint"], "skills": ["then tests"]},
+                messages,
+                {},
+            ),
+            {"skills"},
+        )
         # Overlapping memory and skills quotes -> drop memory, keep skills.
         self.assertEqual(
             grounded_subsystems(
@@ -660,7 +669,7 @@ class DescriptionTests(unittest.TestCase):
             ),
             {"skills"},
         )
-        # Distinct memory and skills quotes -> both stay grounded.
+        # Quotes from different messages -> both stay grounded.
         self.assertEqual(
             grounded_subsystems(
                 {

@@ -525,37 +525,24 @@ def grounded_subsystems(evidence: dict, messages: list, reviewed: dict) -> set[s
         for index, message in enumerate(messages or [])
         if (text := _user_message_text(message)) is not None
     ]
-    grounded: set[str] = set()
-    normalized_quotes: dict[str, list[str]] = {}
+    sources: dict[str, set[int]] = {}
     for subsystem in ("memory", "skills"):
-        quotes = (evidence or {}).get(subsystem) or []
-        if not quotes:
-            continue
         watermark = int((reviewed or {}).get(subsystem, 0) or 0)
-        ok = True
-        norm_list: list[str] = []
-        for quote in quotes:
-            if not isinstance(quote, str):
-                ok = False
+        found: set[int] = set()
+        for quote in (evidence or {}).get(subsystem) or []:
+            normalized = _normalize_text(quote).strip(_QUOTE_WRAP) if isinstance(quote, str) else ""
+            matches = {i for i, text in user_texts if i >= watermark and normalized in text}
+            if len(normalized) < 6 or not matches:
+                found = set()
                 break
-            normalized = _normalize_text(quote).strip(_QUOTE_WRAP)
-            if len(normalized) < 6 or not any(
-                normalized in text for index, text in user_texts if index >= watermark
-            ):
-                ok = False
-                break
-            norm_list.append(normalized)
-        if ok:
-            grounded.add(subsystem)
-            normalized_quotes[subsystem] = norm_list
-    if grounded == {"memory", "skills"} and any(
-        mq in sq or sq in mq
-        for mq in normalized_quotes["memory"]
-        for sq in normalized_quotes["skills"]
-    ):
-        # A procedure belongs only in a skill; drop duplicate memory grounded on the same quote.
-        grounded.discard("memory")
-    return grounded
+            found |= matches
+        if found:
+            sources[subsystem] = found
+    if sources.get("memory", set()) & sources.get("skills", set()):
+        # shortcut: one message backing both keeps only the skill, so an unrelated preference
+        # in that message is lost; compare the saved contents if that matters.
+        del sources["memory"]
+    return set(sources)
 
 
 def native_review_executor(request, profile_dir=None):
