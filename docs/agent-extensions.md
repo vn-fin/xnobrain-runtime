@@ -157,8 +157,11 @@ Hermes' native one-shot path.
 Public HTTPS Git installation is staged outside Hermes discovery, records the
 resolved commit, scans every supported text file without honoring a supplied
 `.skillignore`, and publishes the plugin disabled. Optional `ref` selects a branch
-or tag. Unsupported binary/bytecode files, incomplete scans and dangerous
-findings block activation. The scanner is a review aid, not a Python sandbox.
+or tag. The review includes the scanned file count and any unsupported paths.
+High or critical findings and incomplete coverage block approval and execution.
+Policy failures also block publication, including unsupported executable kinds,
+invalid package declarations, private MCP endpoints, and unsafe artifact files.
+The scanner helps with review and does not sandbox Python.
 
 Before the digest and scan, the clone drops top-level content the plugin loader
 never reads: `.github/`, `.gitlab/`, `.circleci/`, `tests/`, `test/`, `docs/`,
@@ -166,8 +169,14 @@ never reads: `.github/`, `.gitlab/`, `.circleci/`, `tests/`, `test/`, `docs/`,
 SECURITY/CODE_OF_CONDUCT/ROADMAP/AGENTS/CLAUDE markdown, `conftest.py`,
 `pytest.ini`, `tox.ini`, `.pre-commit-config.yaml`, `.editorconfig`, and
 `.gitattributes`. Documentation examples and CI scripts therefore no longer
-block a plugin, and those files are absent from the installed artifact. A
-symlink with one of these names is kept so the digest still rejects it.
+block a plugin, and those files are absent from the installed artifact. After
+pruning, relative symlinks in a cloned Git tree that resolve strictly inside the
+selected plugin directory (for example `.cursor/skills -> ../skills`) are
+materialized into regular files or directories before `tree_digest` runs, so the
+final installed tree contains no symlinks. Absolute or escaping symlinks,
+missing targets, cycles, special files, and expansions beyond the node/file/byte
+limits fail closed with `plugin_unsafe` or `plugin_scan_incomplete`. ZIP archive
+uploads continue to reject symlinks during archive header inspection.
 
 Approval binds the exact artifact digest and record revision. Enable and native
 or CLI execution check that approval and current bytes still match. Mutations
@@ -472,11 +481,15 @@ upload.
 
 Personal workspace owners can register up to 20 public Git marketplaces. Runtime
 clones each repository synchronously, reads a bounded Claude or Codex marketplace
-manifest, and stores its parsed entries below `DATA_DIR/extensions/marketplaces.json`.
-Each marketplace is capped at 200 manifest entries. Unsupported package managers,
-invalid names, and invalid Git sources appear in `skipped` with a reason code.
-Relative entries are installed from the marketplace repository at the exact commit
-that was read, with their validated subdirectory passed as `path`.
+manifest (up to 1 MiB), and stores its parsed entries below
+`DATA_DIR/extensions/marketplaces.json`. Each marketplace is capped at 1,000
+manifest entries; any excess entries are recorded in `skipped` with reason
+`entry_limit` (preserving each entry's name when present). Unsupported package
+managers (`npm`, command sources), invalid names, and invalid Git sources appear
+in `skipped` with a reason code. Relative and `local` entries are installed from
+the marketplace repository at the exact commit that was read, with their
+validated subdirectory passed as `path`; `github`, `url`, and `git-subdir`
+source objects preserve any declared `path` subdirectory.
 
 - `GET /plugins/marketplaces` returns `{ "marketplaces": [...] }`.
 - `POST /plugins/marketplaces` accepts `{ "source": "owner/repo[#ref]" }` and returns
@@ -487,6 +500,18 @@ that was read, with their validated subdirectory passed as `path`.
 Marketplace discovery does not install code. The UI submits a selected entry to the
 existing extension install operation with its source, path, and pinned ref. It therefore
 uses the same scan, approval, and enable lifecycle as any other Git install.
+
+When converting a Claude Code plugin (`.claude-plugin/plugin.json`), Runtime
+normalizes custom `skills` paths declared in the manifest when they resolve
+safely inside the package root, and accepts both wrapped
+`{"mcpServers": {"name": {...}}}` and direct `{"name": {...}}` shapes in
+`.mcp.json`. Remote HTTP transports (`http`, `streamable-http`,
+`streamable_http`, `streamablehttp`, or URL entries without a `command`) are
+normalized to `streamable-http` and may include public HTTPS query strings (for
+example `https://mcp.context7.com/mcp?client=claude-code-plugin`). Unsupported
+entries (such as `stdio`/`sse` MCP servers, hooks, agents, commands, or invalid
+skill paths) are dropped and listed in `dropped_components`. A package with no
+supported skills or remote HTTPS MCP servers is rejected.
 
 ## MCP credentials for plugins and custom servers
 

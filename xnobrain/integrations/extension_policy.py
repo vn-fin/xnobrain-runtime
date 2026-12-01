@@ -317,6 +317,140 @@ _CPYTHON_CACHE_FILE = re.compile(
 )
 _BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 _MAX_TREE_NODES = 2000
+_MAX_TREE_FILES = 500
+_MAX_TREE_BYTES = 8 * 1024 * 1024
+_MAX_FILE_BYTES = 1024 * 1024
+
+
+def _resolve_in_root_link(root: Path, link_path: Path, seen: set[Path] | None = None) -> Path:
+    """Resolve a relative symlink target that stays strictly inside ``root``."""
+    seen = set() if seen is None else set(seen)
+    current = link_path
+    while True:
+        try:
+            info = current.lstat()
+        except OSError:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        if not stat.S_ISLNK(info.st_mode):
+            return current
+        if current in seen or len(seen) >= 16:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        seen.add(current)
+        try:
+            raw_target = os.readlink(current)
+        except OSError:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        if not raw_target or os.path.isabs(raw_target) or "\\" in raw_target:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        candidate = current.parent
+        for part in raw_target.split("/"):
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                if candidate == root:
+                    fail("Plugin symlinks are not supported", "plugin_unsafe")
+                candidate = candidate.parent
+                continue
+            candidate = candidate / part
+            if part.casefold() == ".git":
+                fail("Plugin symlinks are not supported", "plugin_unsafe")
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                fail("Plugin symlinks are not supported", "plugin_unsafe")
+            if candidate.is_symlink():
+                candidate = _resolve_in_root_link(root, candidate, seen)
+        current = candidate
+
+
+def _materialize_symlink_target(
+    root: Path,
+    source: Path,
+    destination: Path,
+    active_dirs: set[Path],
+    counts: list[int],
+) -> None:
+    """Copy a validated in-root target into ``destination`` without symlinks."""
+    resolved = _resolve_in_root_link(root, source) if source.is_symlink() else source
+    try:
+        info = resolved.lstat()
+    except OSError:
+        fail("Plugin symlinks are not supported", "plugin_unsafe")
+    counts[0] += 1
+    if counts[0] > _MAX_TREE_NODES:
+        fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
+    if stat.S_ISREG(info.st_mode):
+        counts[1] += 1
+        counts[2] += info.st_size
+        if (
+            counts[1] > _MAX_TREE_FILES
+            or counts[2] > _MAX_TREE_BYTES
+            or info.st_size > _MAX_FILE_BYTES
+        ):
+            fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copy2(resolved, destination, follow_symlinks=False)
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        fail("Plugin special files are not supported", "plugin_unsafe")
+    try:
+        destination.relative_to(resolved)
+    except ValueError:
+        pass
+    else:
+        fail("Plugin symlinks are not supported", "plugin_unsafe")
+    if resolved in active_dirs:
+        fail("Plugin symlinks are not supported", "plugin_unsafe")
+    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+    next_active = {*active_dirs, resolved}
+    for child in sorted(resolved.iterdir(), key=lambda entry: entry.name):
+        if child.name.casefold() == ".git":
+            continue
+        _materialize_symlink_target(root, child, destination / child.name, next_active, counts)
+
+
+def normalize_plugin_symlinks(path: Path) -> None:
+    """Replace safe in-package relative symlinks with regular files or directories.
+
+    Rejects root symlinks, absolute or escaping targets, missing targets,
+    cycles, special files, and any expansion that exceeds tree node, file-count,
+    or byte limits. The final staged tree contains no symlinks.
+    """
+    if not path.is_dir() or path.is_symlink():
+        fail("Plugin artifact is unavailable", "plugin_not_found", 404)
+    counts = [0, 0, 0]
+    pending: list[tuple[Path, set[Path]]] = [(path, {path})]
+    while pending:
+        directory, active_dirs = pending.pop()
+        for item in sorted(directory.iterdir(), key=lambda entry: entry.name):
+            relative = item.relative_to(path)
+            if ".git" in relative.parts:
+                continue
+            try:
+                info = item.lstat()
+            except OSError:
+                fail("Plugin artifact is unavailable", "plugin_not_found", 404)
+            if stat.S_ISLNK(info.st_mode):
+                target = _resolve_in_root_link(path, item)
+                item.unlink()
+                _materialize_symlink_target(path, target, item, active_dirs, counts)
+                continue
+            counts[0] += 1
+            if counts[0] > _MAX_TREE_NODES:
+                fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append((item, {*active_dirs, item}))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                fail("Plugin special files are not supported", "plugin_unsafe")
+            counts[1] += 1
+            counts[2] += info.st_size
+            if (
+                counts[1] > _MAX_TREE_FILES
+                or counts[2] > _MAX_TREE_BYTES
+                or info.st_size > _MAX_FILE_BYTES
+            ):
+                fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
 
 
 def _source_for_cache_entry(cache: Path, name: str) -> Path | None:

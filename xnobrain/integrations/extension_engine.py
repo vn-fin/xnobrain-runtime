@@ -38,6 +38,7 @@ from .extension_policy import (
     fail,
     load_state,
     normalize_plugin_bytecode,
+    normalize_plugin_symlinks,
     prune_plugin_artifact,
     read_config,
     safe_child,
@@ -292,6 +293,8 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
     findings = []
     complete = True
     files = 0
+    files_scanned = 0
+    unsupported_files: list[str] = []
     for file in sorted(path.rglob("*")):
         relative = file.relative_to(path)
         if ".git" in relative.parts or not file.is_file():
@@ -301,62 +304,54 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
             continue  # Listing images are never loaded or executed.
         # Never honor a plugin-provided .skillignore: it could hide its code.
         suffix = file.suffix.lower()
+        readable = True
         try:
             file.read_text(encoding="utf-8")
         except (UnicodeError, OSError):
             complete = False
+            readable = False
         scannable = suffix in skills_guard.SCANNABLE_EXTENSIONS
         # Control-owned provider.json is reviewed data and must never escape
         # normal text scanning just because a scanner build omits JSON.
         normalize_text = suffix == ".json" and not scannable
-        if not scannable and not normalize_text:
-            # Documentation/license dotfiles have no executable semantics.
-            if file.name not in {
-                "LICENSE",
-                "LICENSE.md",
-                "NOTICE",
-                ".gitignore",
-                ".skillignore",
-                ".clawhubignore",
-            }:
-                complete = False
-        if (
-            scannable
-            or normalize_text
-            or file.name
-            in {
-                "LICENSE",
-                "LICENSE.md",
-                "NOTICE",
-                ".gitignore",
-                ".skillignore",
-                ".clawhubignore",
-            }
-        ):
-            if scannable:
-                native_findings = skills_guard.scan_file(file, relative.as_posix())
-            else:
-                # The native scanner dispatches by extension. Normalize only
-                # whitelisted plain-text metadata to scan its full bytes too.
-                with tempfile.TemporaryDirectory() as scratch:
-                    text_file = Path(scratch) / "metadata.txt"
-                    text_file.write_bytes(file.read_bytes())
-                    native_findings = skills_guard.scan_file(text_file, relative.as_posix())
-            for finding in native_findings:
-                findings.append(
-                    {
-                        "severity": finding.severity,
-                        "code": finding.pattern_id,
-                        "category": finding.category,
-                        "file": relative.as_posix(),
-                        "line": finding.line,
-                        "message": finding.description,
-                    }
-                )
+        whitelisted_meta = file.name in {
+            "LICENSE",
+            "LICENSE.md",
+            "NOTICE",
+            ".gitignore",
+            ".skillignore",
+            ".clawhubignore",
+        }
+        if not scannable and not normalize_text and not whitelisted_meta:
+            complete = False
+        if not readable or (not scannable and not normalize_text and not whitelisted_meta):
+            unsupported_files.append(relative.as_posix())
+            continue
+        files_scanned += 1
+        if scannable:
+            native_findings = skills_guard.scan_file(file, relative.as_posix())
+        else:
+            # The native scanner dispatches by extension. Normalize only
+            # whitelisted plain-text metadata to scan its full bytes too.
+            with tempfile.TemporaryDirectory() as scratch:
+                text_file = Path(scratch) / "metadata.txt"
+                text_file.write_bytes(file.read_bytes())
+                native_findings = skills_guard.scan_file(text_file, relative.as_posix())
+        for finding in native_findings:
+            findings.append(
+                {
+                    "severity": finding.severity,
+                    "code": finding.pattern_id,
+                    "category": finding.category,
+                    "file": relative.as_posix(),
+                    "line": finding.line,
+                    "message": finding.description,
+                }
+            )
     if package_format == PORTABLE:
         complete = _check_portable_package(path, findings) and complete
     else:
-        complete = _check_native_package(path) and complete
+        complete = _check_native_package(path, findings) and complete
     if package_format != PORTABLE and plugin_registration_policy.static_forbidden_calls(path):
         fail(
             plugin_registration_policy.FORBIDDEN_MESSAGE,
@@ -370,6 +365,8 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
             "status": "COMPLETED" if complete and not dangerous else "BLOCKED",
             "verdict": verdict,
             "coverage": "complete_text" if complete else "incomplete",
+            "files_scanned": files_scanned,
+            "unsupported_files": unsupported_files,
             "files": files,
             "findings": findings[:200],
             "scanner_version": skills_guard.SCANNER_VERSION,
@@ -405,6 +402,11 @@ def _check_portable_package(path: Path, findings: list[dict[str, Any]]) -> bool:
             }
         )
         complete = False
+    if not package.skills and not package.mcp_servers and complete:
+        fail(
+            "Plugin package has no supported skills or remote HTTPS MCP servers",
+            "plugin_components_unsupported",
+        )
     return complete
 
 
@@ -417,7 +419,7 @@ _UNSUPPORTED_NATIVE_KINDS = {
 _NATIVE_PLUGIN_KINDS = frozenset({"standalone", *_UNSUPPORTED_NATIVE_KINDS})
 
 
-def _check_native_package(path: Path) -> bool:
+def _check_native_package(path: Path, findings: list[dict[str, Any]] | None = None) -> bool:
     """Validate a Hermes Python plugin; return whether coverage is complete."""
     complete = True
     try:
@@ -464,6 +466,17 @@ def _check_native_package(path: Path) -> bool:
             or parsed.requires_plugins
         ):
             complete = False  # Dependencies require a separate reviewed installation.
+            if findings is not None:
+                findings.append(
+                    {
+                        "severity": "medium",
+                        "code": "plugin_dependencies_unreviewed",
+                        "category": "policy",
+                        "file": "plugin.yaml",
+                        "line": 0,
+                        "message": "Plugin declares external package or plugin dependencies that are not scanned",
+                    }
+                )
         if manifest.get("allow_tool_override") or "tools.override" in (
             manifest.get("capabilities") or []
         ):
@@ -630,6 +643,7 @@ def clone_plugin(
         os.replace(keep, stage)
     if artifact:
         prune_plugin_artifact(stage)
+        normalize_plugin_symlinks(stage)
         tree_digest(stage)
     return result
 
@@ -791,6 +805,15 @@ _CHILD_ERRORS = {
         409,
     ),
     "plugin_egress_invalid": ("Plugin egress declaration is invalid", 409),
+    "plugin_components_unsupported": (
+        "Plugin package has no supported skills or remote HTTPS MCP servers",
+        409,
+    ),
+    "plugin_code_blocked": ("Portable plugin code outside skills/ is not allowed", 409),
+    "plugin_unexpected_entry": ("Entry is not part of a portable package", 409),
+    "plugin_stdio_mcp_blocked": ("MCP server runs a local command, which is blocked", 409),
+    "plugin_mcp_unsupported": ("MCP server configuration is unsupported", 409),
+    "plugin_mcp_invalid": ("Portable plugin mcp.json is invalid", 409),
     "invalid_path": ("Unsafe extension storage", 409),
     "plugin_unsafe": ("Plugin artifact is unsafe", 409),
     "plugin_scan_incomplete": ("Plugin exceeds scan limits", 409),

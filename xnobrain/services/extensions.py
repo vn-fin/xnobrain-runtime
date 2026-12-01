@@ -48,6 +48,7 @@ _MARKETPLACE_MANIFESTS = (
     Path(".claude-plugin") / "marketplace.json",
     Path(".agents") / "plugins" / "marketplace.json",
 )
+_MAX_MARKETPLACE_ENTRIES = 1000
 
 
 class ExtensionsService:
@@ -402,7 +403,7 @@ class ExtensionsService:
         if not isinstance(plugins, list):
             plugins = []
         entries, skipped = [], []
-        for item in plugins[:200]:
+        for item in plugins[:_MAX_MARKETPLACE_ENTRIES]:
             if not isinstance(item, dict):
                 skipped.append({"name": "", "reason": "invalid_source"})
                 continue
@@ -443,15 +444,19 @@ class ExtensionsService:
                     if not isinstance(repo, str):
                         raise ValueError("invalid_source")
                     entry_source, entry_ref, path = self._validate_git_source(
-                        f"https://github.com/{repo}.git", spec.get("sha") or spec.get("ref")
+                        f"https://github.com/{repo}.git",
+                        spec.get("sha") or spec.get("ref"),
+                        spec.get("path"),
                     )
                 elif isinstance(spec, dict) and spec.get("source") in {"url", "git-subdir"}:
                     if not isinstance(spec.get("url"), str):
                         raise ValueError("invalid_source")
+                    if spec.get("source") == "git-subdir" and not isinstance(spec.get("path"), str):
+                        raise ValueError("invalid_source")
                     entry_source, entry_ref, path = self._validate_git_source(
                         spec.get("url"),
                         spec.get("sha") or spec.get("ref"),
-                        spec.get("path") if spec.get("source") == "git-subdir" else None,
+                        spec.get("path"),
                     )
                 else:
                     raise ValueError("unsupported_source")
@@ -475,8 +480,14 @@ class ExtensionsService:
                     "ref": entry_ref or None,
                 }
             )
-        if len(plugins) > 200:
-            skipped.extend({"name": "", "reason": "entry_limit"} for _ in range(len(plugins) - 200))
+        for item in plugins[_MAX_MARKETPLACE_ENTRIES:]:
+            raw_name = item.get("name") if isinstance(item, dict) else ""
+            skipped.append(
+                {
+                    "name": str(raw_name)[:128] if isinstance(raw_name, str) else "",
+                    "reason": "entry_limit",
+                }
+            )
         return entries, skipped
 
     def list_marketplaces(self, trusted: Any) -> dict[str, Any]:
@@ -803,18 +814,25 @@ class ExtensionsService:
     def _public_scan(scan: dict[str, Any]) -> dict[str, Any]:
         coverage = scan.get("coverage") or {}
         if not isinstance(coverage, dict):
+            complete = coverage == "complete_text"
             coverage = {
-                "files_scanned": int(scan.get("files", 0)),
-                "unsupported_files": []
-                if coverage == "complete_text"
-                else ["unscanned_or_nontext"],
+                "complete": complete,
+                "files_scanned": int(scan.get("files_scanned", scan.get("files", 0))),
+                "unsupported_files": scan.get(
+                    "unsupported_files", [] if complete else ["unscanned_or_nontext"]
+                ),
             }
+        unsupported_files = [
+            str(item) for item in coverage.get("unsupported_files", []) if isinstance(item, str)
+        ]
+        complete = bool(coverage.get("complete", not unsupported_files)) and not unsupported_files
         return {
             "status": scan.get("status", "BLOCKED"),
             "verdict": scan.get("verdict", "unknown"),
             "coverage": {
+                "complete": complete,
                 "files_scanned": int(coverage.get("files_scanned", 0)),
-                "unsupported_files": list(coverage.get("unsupported_files", [])),
+                "unsupported_files": unsupported_files,
             },
             "findings": [
                 {
@@ -1330,6 +1348,7 @@ class ExtensionsService:
                         status=409,
                         code="plugin_approval_required",
                     )
+
             elif extension_policy.trusted_required(profile, plugin_id):
                 raise ServiceError(
                     "Required system plugin cannot be disabled", status=409, code="required_plugin"
@@ -2023,10 +2042,17 @@ class ExtensionOperationWorker:
                     "plugin_manifest_invalid",
                     "plugin_kind_unsupported",
                     "plugin_capability_forbidden",
+                    "plugin_components_unsupported",
+                    "plugin_code_blocked",
+                    "plugin_unexpected_entry",
+                    "plugin_stdio_mcp_blocked",
+                    "plugin_mcp_unsupported",
+                    "plugin_mcp_invalid",
                 }:
                     status = "BLOCKED"
                 else:
                     status = "FAILED"
+
                 # Expected errors carry fixed, public reasons; anything else stays generic.
                 message = "Operation failed"
                 if isinstance(error, (ServiceError, AgentAPIError)) and str(error):
@@ -2351,6 +2377,7 @@ class ExtensionOperationWorker:
                     },
                 )
                 return
+
             shutil.copytree(stage, replacement, symlinks=False)
             with self.service._lifecycle(operation["agent_id"]):
                 self.service._require_profile_generation(profile, inputs.get("profile_generation"))

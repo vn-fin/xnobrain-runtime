@@ -16,20 +16,28 @@ import plugin code.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
 
-from .extension_policy import PLUGIN_ID, fail
+from .extension_policy import PLUGIN_ID, fail, tree_digest
 
 PLUGIN_SCHEMA_V1 = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 MCP_SCHEMA_V1 = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
 NATIVE = "native"
 PORTABLE = "portable"
 CLAUDE = "claude"
+_SKILL_DIR_NAME = re.compile(r"^(?!.*--)[a-z0-9]+(?:-[a-z0-9]+)*$")
+_SUPPORTED_HTTP_TRANSPORTS = frozenset(
+    {"http", "streamable-http", "streamable_http", "streamablehttp"}
+)
+
 
 # Files that may run as code. A portable package may carry them only as skill
 # resources under ``skills/``; anywhere else they would be an unreviewed
@@ -115,13 +123,126 @@ def _remote_mcp_issue(name: str, server: Any) -> str | None:
     if server.get("type") not in {"streamable-http", "http"}:
         return f"MCP server {name!r} uses an unsupported transport"
     url = server.get("url")
-    parsed = urlsplit(url) if isinstance(url, str) else None
-    if parsed is None or parsed.scheme != "https" or not parsed.hostname or parsed.query:
-        return f"MCP server {name!r} must use a public HTTPS URL without a query string"
+    try:
+        parsed = urlsplit(url) if isinstance(url, str) else None
+        port = parsed.port if parsed is not None else None
+    except ValueError:
+        parsed, port = None, None
+    if (
+        parsed is None
+        or parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+        or port not in {None, 443}
+    ):
+        return f"MCP server {name!r} must use a public HTTPS URL"
     headers = server.get("headers") or {}
     if not isinstance(headers, dict):
         return f"MCP server {name!r} headers must be an object"
     return None
+
+
+def _declared_claude_mcp_servers(raw: dict[str, Any]) -> dict[str, Any]:
+    """Return declared MCP servers from either wrapped or direct ``.mcp.json``."""
+    if "mcpServers" in raw:
+        declared = raw.get("mcpServers") or {}
+        if not isinstance(declared, dict):
+            fail("Claude plugin .mcp.json is invalid", "plugin_manifest_invalid")
+        return declared
+    return {key: value for key, value in raw.items() if key != "$schema"}
+
+
+def _normalize_custom_claude_skills(path: Path, raw_skills: Any, dropped: list[str]) -> set[str]:
+    """Normalize custom Claude skill paths into ``skills/<name>/SKILL.md``."""
+    consumed_roots: set[str] = set()
+    if raw_skills is None:
+        return consumed_roots
+    entries = [raw_skills] if isinstance(raw_skills, str) else raw_skills
+    if not isinstance(entries, list):
+        dropped.append("skills (invalid declaration)")
+        return consumed_roots
+    root_resolved = path.resolve()
+    skills_dir = path / "skills"
+    candidates: list[Path] = []
+    seen_candidates: set[Path] = set()
+    for raw_entry in entries:
+        if not isinstance(raw_entry, str) or not raw_entry.strip():
+            dropped.append(f"skills:{raw_entry!r}")
+            continue
+        cleaned = raw_entry.strip().removeprefix("./").strip("/")
+        if (
+            not cleaned
+            or raw_entry.strip().startswith("/")
+            or "\\" in cleaned
+            or any(part in {"", ".", ".."} for part in cleaned.split("/"))
+        ):
+            dropped.append(f"skills:{raw_entry}")
+            continue
+        candidate = path / cleaned
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            dropped.append(f"skills:{raw_entry}")
+            continue
+        if not candidate.exists():
+            dropped.append(f"skills:{raw_entry}")
+            continue
+        top = candidate.relative_to(path).parts[0]
+        if (candidate / "SKILL.md").is_file():
+            consumed_roots.add(top)
+            if resolved in seen_candidates:
+                dropped.append(f"skills:{raw_entry} (duplicate)")
+            else:
+                seen_candidates.add(resolved)
+                candidates.append(candidate)
+        elif candidate.is_dir():
+            found = sorted(
+                child
+                for child in candidate.iterdir()
+                if child.is_dir() and (child / "SKILL.md").is_file()
+            )
+            if found:
+                consumed_roots.add(top)
+                added = False
+                for child in found:
+                    child_resolved = child.resolve()
+                    if child_resolved not in seen_candidates:
+                        seen_candidates.add(child_resolved)
+                        candidates.append(child)
+                        added = True
+                if not added:
+                    dropped.append(f"skills:{raw_entry} (duplicate)")
+            else:
+                dropped.append(f"skills:{raw_entry}")
+        else:
+            dropped.append(f"skills:{raw_entry}")
+    with tempfile.TemporaryDirectory(prefix=".xnobrain-skills-", dir=path.parent) as temp_root:
+        staging_skills = Path(temp_root)
+        for skill_dir in candidates:
+            skill_name = skill_dir.name
+            if not _SKILL_DIR_NAME.fullmatch(skill_name):
+                dropped.append(f"skill:{skill_dir.relative_to(path).as_posix()}")
+                continue
+            if skill_dir.parent == skills_dir:
+                continue
+            dest = staging_skills / skill_name
+            if dest.exists() or (skills_dir / skill_name).exists():
+                dropped.append(f"skill:{skill_dir.relative_to(path).as_posix()}")
+                continue
+            tree_digest(skill_dir)
+            shutil.copytree(skill_dir, dest, symlinks=True)
+            tree_digest(staging_skills)
+        staged = sorted(staging_skills.iterdir())
+        if staged:
+            skills_dir.mkdir(parents=True, exist_ok=True)
+            for item in staged:
+                target = skills_dir / item.name
+                if not target.exists():
+                    os.replace(item, target)
+    return consumed_roots
 
 
 def convert_claude_plugin(path: Path) -> list[str]:
@@ -155,35 +276,55 @@ def convert_claude_plugin(path: Path) -> list[str]:
         manifest["keywords"] = keywords
 
     dropped: list[str] = []
+    consumed_skill_roots = _normalize_custom_claude_skills(path, source.get("skills"), dropped)
     servers: dict[str, Any] = {}
     mcp_source = path / ".mcp.json"
     if mcp_source.exists() or mcp_source.is_symlink():
-        declared = _read_json(mcp_source).get("mcpServers") or {}
-        if not isinstance(declared, dict):
-            fail("Claude plugin .mcp.json is invalid", "plugin_manifest_invalid")
+        declared = _declared_claude_mcp_servers(_read_json(mcp_source))
         for server_name, server in declared.items():
             if not isinstance(server, dict):
                 dropped.append(f"mcp:{server_name}")
                 continue
-            kind = server.get("type") or ("stdio" if "command" in server else "http")
-            if kind != "http" or not isinstance(server.get("url"), str):
+            raw_kind = server.get("type") or server.get("transport")
+            if "command" in server or raw_kind == "stdio":
+                dropped.append(f"mcp:{server_name} (stdio)")
+                continue
+            kind = (
+                str(raw_kind).strip().lower()
+                if isinstance(raw_kind, str) and raw_kind.strip()
+                else ("http" if isinstance(server.get("url"), str) else "unknown")
+            )
+            if kind not in _SUPPORTED_HTTP_TRANSPORTS or not isinstance(server.get("url"), str):
                 dropped.append(f"mcp:{server_name} ({kind})")
                 continue
-            converted = {"type": "streamable-http", "url": server["url"]}
-            if isinstance(server.get("headers"), dict) and server["headers"]:
-                # An emptied placeholder marks a header the user supplies through Control.
-                converted["headers"] = {
-                    key: "" if isinstance(value, str) and "${" in value else value
-                    for key, value in server["headers"].items()
-                }
-            servers[str(server_name)] = converted
+            candidate = {
+                "type": "streamable-http",
+                "url": server["url"].strip(),
+            }
+            if server.get("headers") is not None:
+                if not isinstance(server.get("headers"), dict):
+                    dropped.append(f"mcp:{server_name} (invalid headers)")
+                    continue
+                if server["headers"]:
+                    # An emptied placeholder marks a header the user supplies through Control.
+                    candidate["headers"] = {
+                        key: "" if isinstance(value, str) and "${" in value else value
+                        for key, value in server["headers"].items()
+                    }
+            if _remote_mcp_issue(str(server_name), candidate) is not None:
+                dropped.append(f"mcp:{server_name} (invalid url)")
+                continue
+            servers[str(server_name)] = candidate
 
     for item in sorted(path.iterdir()):
         if item.name in {"skills", "assets"} and item.is_dir() and not item.is_symlink():
             continue
         if item.name in _LICENSE_FILES and item.is_file():
             continue
-        if item.name not in {".claude-plugin", ".mcp.json"}:
+        if (
+            item.name not in {".claude-plugin", ".mcp.json"}
+            and item.name not in consumed_skill_roots
+        ):
             dropped.append(item.name + ("/" if item.is_dir() else ""))
         if item.is_dir() and not item.is_symlink():
             shutil.rmtree(item)

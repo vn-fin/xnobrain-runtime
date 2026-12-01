@@ -310,6 +310,7 @@ def _resolved_config(
     config: dict[str, Any],
     *,
     interpolate: bool = True,
+    allow_query: bool = False,
 ) -> dict[str, Any]:
     from tools import mcp_tool
 
@@ -328,7 +329,7 @@ def _resolved_config(
     else:
         public_https(config["url"])
     parsed = urlsplit(config["url"])
-    if parsed.query:
+    if parsed.query and (control_proxy or not allow_query):
         raise ValueError("Managed MCP endpoint query strings are unsupported")
 
     if control_proxy:
@@ -807,7 +808,12 @@ def _accepted_config(
     from tools import mcp_tool
 
     server_id = _server_id(profile, generation, logical_name)
-    resolved = _resolved_config(profile, raw_config, interpolate=interpolate)
+    resolved = _resolved_config(
+        profile,
+        raw_config,
+        interpolate=interpolate,
+        allow_query=logical_name.startswith(PLUGIN_PREFIX),
+    )
     filtered = mcp_tool._filter_suspicious_mcp_servers({server_id: resolved})
     if server_id not in filtered:
         raise ValueError("Managed MCP server configuration was rejected")
