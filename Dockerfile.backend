@@ -177,6 +177,9 @@ RUN uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python \
       -r /opt/xnobrain/requirements.txt \
     && rm /opt/xnobrain/requirements.txt
 
+COPY runtime/patch-whatsapp-bridge.sh /tmp/patch-whatsapp-bridge.sh
+RUN sh /tmp/patch-whatsapp-bridge.sh && rm /tmp/patch-whatsapp-bridge.sh
+
 FROM runtime-base AS runtime
 ARG SOURCE_REVISION=unknown
 RUN mkdir -p /etc/xnobrain \
