@@ -90,6 +90,7 @@ class MCPIntegrationMixin:
                 "headers",
                 "tools",
                 "xnobrain_connection_id",
+                "xnobrain_platform_id",
             }
             for key in entry:
                 if key not in allowed:
@@ -103,6 +104,14 @@ class MCPIntegrationMixin:
                     issues.append(f"{name}.xnobrain_connection_id must be a UUID")
                 if "headers" in entry or "command" in entry:
                     issues.append(f"{name}.xnobrain_connection_id requires a url without headers")
+            if "xnobrain_platform_id" in entry:
+                # An XNO-hosted server; Control injects its credential.
+                if not re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", str(entry["xnobrain_platform_id"])
+                ):
+                    issues.append(f"{name}.xnobrain_platform_id must be a catalog ID")
+                if "headers" in entry or "command" in entry or "xnobrain_connection_id" in entry:
+                    issues.append(f"{name}.xnobrain_platform_id requires a url without headers")
 
             command = entry.get("command")
             url = entry.get("url")

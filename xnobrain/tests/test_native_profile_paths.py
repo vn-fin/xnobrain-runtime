@@ -41,7 +41,15 @@ class NativeProfilePathsTests(unittest.TestCase):
         )
         self.hermes.chmod(0o755)
         python = self.hermes.parent / "python"
-        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        python.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == '-c' and 'capacity_cli' in sys.argv[2]:\n"
+            "    print(json.dumps({'home': os.environ.get('HERMES_HOME'), 'args': sys.argv[3:]}))\n"
+            "else:\n"
+            f"    os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
         python.chmod(0o755)
         activity = self.base / "activity"
         activity.mkdir()
@@ -143,6 +151,9 @@ class NativeProfilePathsTests(unittest.TestCase):
             self.skipTest("installed development engine is unavailable")
         self.hermes.unlink()
         self.hermes.symlink_to(engine)
+        python = self.hermes.parent / "python"
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        python.chmod(0o755)
         result = self.run_agent("profile", "create", "math", "--no-skills", "--no-alias")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.profiles / "math" / "workspace").is_dir())

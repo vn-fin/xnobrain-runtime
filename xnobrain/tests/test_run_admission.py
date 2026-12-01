@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from xnobrain.integrations.run_admission import AdmissionClient, immediate_submission
+from xnobrain.integrations.team_room_isolation import SESSION_PREFIX
 from xnobrain.repositories.custom_page_locks import execution_active, release
 from xnobrain.repositories.runtime_update_gate import (
     WorkspaceActivity,
@@ -141,6 +142,27 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mcp_grant", persisted["principal"])
         self.assertNotIn("private-mcp-grant", repr(persisted))
         self.assertEqual(self.capacity.mcp_grants[record["id"]], "private-mcp-grant")
+
+    async def test_interrupted_room_admission_does_not_persist_or_replay_curated_input(self):
+        conversation = f"{SESSION_PREFIX}queued"
+        record = await self.service.start_run(
+            "agent-one",
+            conversation,
+            {"input": "curated room history", "_room_isolated": True},
+        )
+        row = self.capacity.store.pending()[0]
+        self.assertNotIn("curated room history", repr(row))
+        self.assertNotIn("input", row["payload"])
+        self.assertNotIn("message", row["payload"])
+        self.assertEqual(self.capacity.room_inputs[record["id"]]["input"], "curated room history")
+
+        restarted = RunAdmissionService(self.platform, self.client)
+        await restarted._tick(row)
+        failed = self.repository.get_conversation_run("agent-one", conversation, record["id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error"], "interrupted_by_restart")
+        self.client.register.assert_not_awaited()
+        self.assertFalse(self.agents.received)
 
     async def test_drain_during_capacity_claim_allows_admitted_task_handoff(self):
         await self.service.start_run("agent-one", "session-one", {"input": "hello"})

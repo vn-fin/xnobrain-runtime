@@ -50,6 +50,21 @@ from .workspace_preview import WorkspacePreview, WorkspacePreviewError
 from .workspace_upload import WorkspaceUploadError
 
 
+def enabled_team_agent_ids(team: Mapping[str, Any]) -> list[str]:
+    coordinator = team["orchestrator_id"]
+    members = {row["agent_id"]: row.get("enabled", True) for row in team.get("members", [])}
+    participants = dict.fromkeys(
+        (coordinator, *members, team.get("synthesis_agent_id") or coordinator)
+    )
+    return [agent_id for agent_id in participants if members.get(agent_id, True)]
+
+
+def _default_team_description(team: Mapping[str, Any]) -> str:
+    count = len(enabled_team_agent_ids(team))
+    unit = "agent" if count == 1 else "agents"
+    return f"A coordinated team of {count} {unit} for multi-stage work."
+
+
 class TeamsServiceMixin:
     @staticmethod
     def _team_stage_model(value: Any) -> str | None:
@@ -65,8 +80,7 @@ class TeamsServiceMixin:
     def _team_with_description(team: Mapping[str, Any]) -> dict[str, Any]:
         result = dict(team)
         if not str(result.get("description") or "").strip():
-            count = len(result.get("members") or []) + 1
-            result["description"] = f"A coordinated team of {count} agents for multi-stage work."
+            result["description"] = _default_team_description(result)
         from .personal_resource_definitions import team_definition
 
         result["source_revision"] = team_definition(str(result["id"]), result)["source_revision"]
@@ -78,6 +92,10 @@ class TeamsServiceMixin:
     def get_team(self, team_id: str) -> dict[str, Any]:
         return self._team_with_description(self.repository.get_team(team_id))
 
+    def _get_team_with_room_revision(self, team_id: str) -> tuple[dict[str, Any], int]:
+        team, revision = self.repository.get_team_with_room_revision(team_id)
+        return self._team_with_description(team), revision
+
     def create_team(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self._put_team(uuid.uuid4().hex, body, created_at=iso())
 
@@ -86,7 +104,7 @@ class TeamsServiceMixin:
         payload = dict(body)
         if "description" not in payload:
             payload["description"] = current.get("description")
-        return self._put_team(team_id, payload, created_at=current["created_at"])
+        return self._put_team(team_id, payload, created_at=current["created_at"], previous=current)
 
     def delete_team(self, team_id: str) -> dict[str, Any]:
         if not self.repository.delete_team(team_id):
@@ -126,14 +144,16 @@ class TeamsServiceMixin:
             }
             for item in members
         }
-        configured.setdefault(
-            str(team["orchestrator_id"]),
-            {
-                "agent_id": str(team["orchestrator_id"]),
-                "role": "coordinator",
-                "allowed_tools": ["todo"],
-            },
-        )
+        # Organization work steps require explicit enabled membership.
+        if not getattr(self, "organization_id", None):
+            configured.setdefault(
+                str(team["orchestrator_id"]),
+                {
+                    "agent_id": str(team["orchestrator_id"]),
+                    "role": "coordinator",
+                    "allowed_tools": ["todo"],
+                },
+            )
         if raw_workflow:
             workflow = self._team_workflow(raw_workflow, configured, members, task)
         else:
@@ -303,6 +323,7 @@ class TeamsServiceMixin:
         *,
         created_at: str,
         allow_external: bool = False,
+        previous: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         name = str(body.get("name") or "").strip()
         orchestrator = str(body.get("orchestrator_id") or "").strip()
@@ -348,6 +369,26 @@ class TeamsServiceMixin:
             )
             if external:
                 members[-1]["external_agent"] = external
+        disabled = {row["agent_id"] for row in members if not row["enabled"]}
+        if disabled:
+            previous = previous or {}
+            previous_lead = previous.get("orchestrator_id")
+            previous_synthesis = previous.get("synthesis_agent_id") or previous_lead
+            previously_disabled = {
+                row["agent_id"]
+                for row in previous.get("members", [])
+                if not row.get("enabled", True)
+            }
+            # A legacy conflicting row can still be saved with its existing role.
+            if any(
+                agent_id in disabled
+                and (agent_id != existing or agent_id not in previously_disabled)
+                for agent_id, existing in (
+                    (orchestrator, previous_lead),
+                    (synthesis_agent, previous_synthesis),
+                )
+            ):
+                raise ServiceError("Team roles require enabled agents", code="invalid_team_role")
         configured = {
             str(item["agent_id"]): {
                 "agent_id": str(item["agent_id"]),
@@ -372,10 +413,7 @@ class TeamsServiceMixin:
             "id": team_id,
             "user_id": "local",
             "name": name,
-            "description": (
-                str(body.get("description") or "").strip()
-                or f"A coordinated team of {len(members) + 1} agents for multi-stage work."
-            ),
+            "description": str(body.get("description") or "").strip(),
             "orchestrator_id": orchestrator,
             "coordinator_model": self._team_stage_model(body.get("coordinator_model")),
             "synthesis_model": self._team_stage_model(body.get("synthesis_model")),
@@ -409,7 +447,9 @@ class TeamsServiceMixin:
             "created_at": created_at,
             "updated_at": iso(),
         }
-        return self._team_with_description(self.repository.put_team(team))
+        if not team["description"]:
+            team["description"] = _default_team_description(team)
+        return self._team_with_description(self.repository.put_team(team, track_room_revision=True))
 
     @staticmethod
     def _team_step_skills(value: Any) -> list[str]:

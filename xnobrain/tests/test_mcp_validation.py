@@ -58,6 +58,21 @@ class MCPValidationTests(unittest.TestCase):
             self.adapter.config["mcp_servers"]["remote"]["xnobrain_connection_id"], connection_id
         )
 
+    def test_accepts_platform_entry(self) -> None:
+        self.adapter.update_mcp(
+            "agent",
+            {
+                "xno": {
+                    "url": "https://example.com/mcp",
+                    "xnobrain_platform_id": "xno-financial-statements",
+                }
+            },
+        )
+        self.assertEqual(
+            self.adapter.config["mcp_servers"]["xno"]["xnobrain_platform_id"],
+            "xno-financial-statements",
+        )
+
     def test_rejects_invalid_transport_fields_without_persisting(self) -> None:
         invalid = (
             {"probe": {"command": 123}},
@@ -72,6 +87,21 @@ class MCPValidationTests(unittest.TestCase):
                 "probe": {
                     "url": "https://example.com",
                     "headers": {"Authorization": "x"},
+                    "xnobrain_connection_id": "13ac11ac-a8cf-e8cc-b483-ba397507195a",
+                }
+            },
+            {"probe": {"url": "https://example.com", "xnobrain_platform_id": "../admin"}},
+            {
+                "probe": {
+                    "url": "https://example.com",
+                    "headers": {"Authorization": "x"},
+                    "xnobrain_platform_id": "xno-financial-statements",
+                }
+            },
+            {
+                "probe": {
+                    "url": "https://example.com",
+                    "xnobrain_platform_id": "xno-financial-statements",
                     "xnobrain_connection_id": "13ac11ac-a8cf-e8cc-b483-ba397507195a",
                 }
             },

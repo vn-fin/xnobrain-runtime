@@ -16,6 +16,7 @@ from ..defaults import BIG_BROTHER_AGENT_ID
 from ..services.base import ServiceError
 from ..services.conversation_authority import HostAuthority
 from ..trusted_context import TrustedRequestContext
+from . import control_mcp
 from .channel_platforms import PLATFORMS, ChannelPlatformId, get_platform, platform_ids
 
 _LOCK = threading.RLock()
@@ -108,7 +109,7 @@ def call(name, args, **kwargs):
         binding = _BINDINGS.get(session)
         if binding is None:
             return _error("integration_connect_authority_required")
-        service, channels_service, trusted, host_authority = binding
+        service, channels_service, trusted, host_authority, mcp_grant = binding
     try:
         request = IntegrationConnectArguments.model_validate(args or {})
         payload = _connect_request(
@@ -117,6 +118,7 @@ def call(name, args, **kwargs):
             request,
             trusted,
             host_authority,
+            mcp_grant,
         )
     except ValidationError:
         return _error("invalid_integration_connect_request")
@@ -139,6 +141,7 @@ def _connect_request(
     request: IntegrationConnectArguments,
     trusted,
     host_authority,
+    mcp_grant: str = "",
 ) -> dict:
     target = str(request.agent_id or BIG_BROTHER_AGENT_ID).strip()
     if not target:
@@ -170,7 +173,7 @@ def _connect_request(
                 raise _ConnectError("agent_not_found") from error
             raise
         if request.kind == "catalog_mcp":
-            payload = _catalog_request(service, request, target)
+            payload = _catalog_request(service, request, target, mcp_grant)
         elif request.kind == "plugin_mcp":
             payload = _plugin_request(service, request, target, trusted)
         else:
@@ -196,8 +199,16 @@ def _channel_request(request: IntegrationConnectArguments, target: str) -> dict:
     }
 
 
-def _catalog_request(service, request: IntegrationConnectArguments, target: str) -> dict:
-    catalog = service.catalog()
+def _catalog_request(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    mcp_grant: str = "",
+) -> dict:
+    try:
+        catalog = control_mcp.fetch_catalog(mcp_grant)
+    except ValueError as error:
+        raise _ConnectError("catalog_unavailable") from error
     entries = catalog.get("entries")
     if not isinstance(entries, list):
         raise _ConnectError("catalog_unknown")
@@ -208,7 +219,11 @@ def _catalog_request(service, request: IntegrationConnectArguments, target: str)
     )
     if entry is None:
         raise _ConnectError("catalog_unknown", _catalog_candidates(entries, catalog_id))
-    if not _catalog_installable(entry, catalog):
+    capabilities = service.capabilities()
+    engine_capabilities = (
+        capabilities.get("engine_capabilities") if isinstance(capabilities, dict) else None
+    )
+    if not _catalog_installable(entry, engine_capabilities):
         raise _ConnectError("catalog_unsupported")
 
     mcp = entry.get("mcp") if isinstance(entry.get("mcp"), dict) else {}
@@ -322,14 +337,16 @@ def _validated_public_https(url: str) -> str:
     return host if address.is_global else ""
 
 
-def _catalog_installable(entry: dict, catalog: dict) -> bool:
+def _catalog_installable(entry: dict, engine_capabilities: dict | None = None) -> bool:
     if entry.get("installability") != "installable":
         return False
     capability = entry.get("capability")
     if isinstance(capability, dict) and capability.get("installable") is False:
         return False
-    engine = catalog.get("engine_capabilities")
-    if isinstance(engine, dict) and engine.get("mcp_profile_isolation") is False:
+    if (
+        isinstance(engine_capabilities, dict)
+        and engine_capabilities.get("mcp_profile_isolation") is False
+    ):
         return False
     mcp = entry.get("mcp")
     return isinstance(mcp, dict) and mcp.get("transport") == "http"
@@ -417,6 +434,7 @@ def bind_run(
     *,
     channels_service=None,
     host_authority=None,
+    mcp_grant="",
 ):
     verified = (isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)) or (
         isinstance(host_authority, HostAuthority) and bool(host_authority.subject)
@@ -425,12 +443,13 @@ def bind_run(
         yield False
         return
     session = str(session or "")
+    grant = str(mcp_grant or "").strip()
     with _LOCK:
         if session in _BINDINGS:
             raise ServiceError(
                 "Session already bound", status=409, code="integration_connect_session_busy"
             )
-        _BINDINGS[session] = (service, channels_service, trusted, host_authority)
+        _BINDINGS[session] = (service, channels_service, trusted, host_authority, grant)
     try:
         yield True
     finally:

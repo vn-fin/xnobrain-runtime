@@ -14,6 +14,7 @@ from xnobrain.feature_flags import (
     FEATURE_AGENT_EXTENSIONS,
     FEATURE_AGENT_PORTABILITY,
     FEATURE_ORGANIZATION_TEAM_AGENTS,
+    FEATURE_TEAM_ROOM_CONVERSATIONS,
     FEATURE_UI_CUSTOMIZATION,
     enabled,
 )
@@ -28,6 +29,17 @@ class HandlerStub:
 
 
 class FeatureFlagTests(unittest.TestCase):
+    def test_room_flag_gates_route_registration(self):
+        for value, want in ((None, True), ("true", True), ("false", False), ("invalid", False)):
+            environment = {} if value is None else {"FT_ENABLE_TEAM_ROOM_CONVERSATIONS": value}
+            with self.subTest(value=value), patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(enabled(FEATURE_TEAM_ROOM_CONVERSATIONS), want)
+                app = FastAPI()
+                setup_routes(app, HandlerStub())
+                paths = {route.path for route in app.routes}
+                self.assertEqual("/xnobrain/api/runtime/v1/teams/rooms" in paths, want)
+                self.assertIn("/xnobrain/api/runtime/v1/teams", paths)
+
     def test_team_agents_flag_defaults_on_and_fails_closed(self):
         for value, want in ((None, True), ("true", True), ("false", False), ("invalid", False)):
             environment = {} if value is None else {"FT_ENABLE_ORGANIZATION_TEAM_AGENTS": value}
@@ -77,13 +89,13 @@ class FeatureFlagTests(unittest.TestCase):
             app = FastAPI()
             setup_routes(app, HandlerStub())
         paths = {route.path for route in app.routes}
-        self.assertNotIn("/xnobrain/api/runtime/v1/plugins/catalog", paths)
+        self.assertNotIn("/xnobrain/api/runtime/v1/plugins/capabilities", paths)
 
         with patch.dict(os.environ, {"FT_ENABLE_AGENT_EXTENSIONS": "true"}, clear=True):
             app = FastAPI()
             setup_routes(app, HandlerStub())
         paths = {route.path for route in app.routes}
-        self.assertIn("/xnobrain/api/runtime/v1/plugins/catalog", paths)
+        self.assertIn("/xnobrain/api/runtime/v1/plugins/capabilities", paths)
         self.assertIn("/xnobrain/api/runtime/v1/agents-tools/{agent_id}", paths)
 
     def test_enabled_routes_are_registered(self):

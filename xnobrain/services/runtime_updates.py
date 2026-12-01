@@ -814,6 +814,8 @@ class RuntimeUpdateService:
         return counts
 
     async def _cancel_active(self) -> None:
+        if getattr(self.platform, "team_rooms", None) is not None:
+            await self.platform.team_rooms.shutdown()
         await self.platform.conversation_runs.shutdown()
         if getattr(self.platform, "organization_team_executions", None) is not None:
             await self.platform.organization_team_executions.shutdown()

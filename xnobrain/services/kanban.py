@@ -708,6 +708,21 @@ class KanbanService:
             for item in boards
         ]
 
+    def team_review_tasks(self, team_id: str) -> list[tuple[str, str, str]]:
+        pending = {}
+        for board in self.list_boards():
+            slug = board["id"]
+            with kb_adapter.connection(slug) as conn:
+                for task in self._list_task_dtos(conn, slug):
+                    team = task.get("team") or {}
+                    if task.get("team_id") == team_id and task["status"] == "review":
+                        pending[slug, task["id"]] = task["title"]
+                    if team.get("id") == team_id and team["status"] != "cancelled":
+                        for node in team["nodes"]:
+                            if node["status"] == "review":
+                                pending[slug, node["task_id"]] = node["title"]
+        return [(slug, task_id, title) for (slug, task_id), title in pending.items()]
+
     def active_agent_ids(self) -> set[str]:
         """Return assignees whose Hermes task is currently being executed."""
         kb = self._ready()

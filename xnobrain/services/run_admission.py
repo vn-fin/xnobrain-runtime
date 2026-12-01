@@ -36,6 +36,7 @@ class RunAdmissionService:
         self.guards = {}
         self.xno_data_grants = {}
         self.mcp_grants = {}
+        self.room_inputs = {}
 
     async def start(self):
         if self.task is None:
@@ -66,9 +67,25 @@ class RunAdmissionService:
             private["principal"].pop("xno_data_grant", None)
             private["principal"].pop("mcp_grant", None)
         private["_record"] = record
+        room_input = None
+        if private.get("_room_isolated"):
+            room_input = {
+                name: private.pop(name)
+                for name in (
+                    "input",
+                    "message",
+                    "_room_file_root",
+                    "_room_file_workspace",
+                    "_room_workspace_guard",
+                    "_room_workspace_operation",
+                )
+                if name in private
+            }
         if requires_immediate():
             private["_immediate_boot"] = BOOT_ID
         self.store.enqueue(record, private)
+        if room_input is not None:
+            self.room_inputs[record["id"]] = room_input
         if grant:
             self.xno_data_grants[record["id"]] = grant
         if mcp_grant:
@@ -105,6 +122,7 @@ class RunAdmissionService:
         # Persist cancellation before attempting the remote acknowledgement.
         record = self.runs._mark_terminal(record, "cancelled", "Queued task cancelled")
         self.guards.pop(record["id"], None)
+        self.room_inputs.pop(record["id"], None)
         from ..integrations.xno_data_tools import release_grant
 
         await release_grant(
@@ -260,6 +278,7 @@ class RunAdmissionService:
             # Deleted workspace content cannot authorize delayed execution.
             await self._cancel_receipt(row)
             self.store.remove(row["id"])
+            self.room_inputs.pop(row["id"], None)
             return
         terminal = record["status"] in {"completed", "failed", "cancelled", "timed_out"}
         if (
@@ -279,6 +298,8 @@ class RunAdmissionService:
                     await self._cancel_receipt(row)
                 self.store.remove(row["id"])
                 self.guards.pop(row["id"], None)
+                self.room_inputs.pop(row["id"], None)
+                self.runs.room_authorizations.pop(row["id"], None)
                 return
             if row["state"] == "running":
                 await self.client.receipt(admission, "running")
@@ -291,6 +312,9 @@ class RunAdmissionService:
                 self.runs._mark_terminal(
                     record, "failed", "Task start was interrupted; review before retrying"
                 )
+                return
+            if row["payload"].get("_room_isolated") and row["id"] not in self.room_inputs:
+                self.runs._mark_terminal(record, "failed", "interrupted_by_restart")
                 return
             if not admission:
                 admission = await self.client.register(row["id"])
@@ -315,7 +339,11 @@ class RunAdmissionService:
                     error.status in {400, 401, 403, 404, 409, 422, 429}
                     and error.code != "capacity_conflict"
                 ):
-                    self.runs._mark_terminal(record, "failed", str(error))
+                    self.runs._mark_terminal(
+                        record,
+                        "failed",
+                        error.code if row["payload"].get("_room_isolated") else str(error),
+                    )
                 else:
                     self.waiting(record, error.code)
 
@@ -336,6 +364,10 @@ class RunAdmissionService:
         guard = self.guards.get(record["id"])
         if guard is not None:
             guard()
+        if payload.get("_room_team_id"):
+            self.platform.team_rooms._guard(
+                payload["_room_team_id"], payload["_room_turn_id"], record["agent_id"]
+            )
         if record.get("custom_page_datasets") is not None:
             pages = self.platform.custom_page
             pages.require_mutation()
@@ -378,6 +410,13 @@ class RunAdmissionService:
             host_authority = host_authority_from_data(host_data)
             if host_authority is not None:
                 payload["_channel_host_authority"] = host_authority
+        if payload.get("_room_isolated"):
+            scoped_input = self.room_inputs.get(record["id"])
+            if scoped_input is None:
+                raise ServiceError(
+                    "Room input cannot be resumed", status=409, code="interrupted_by_restart"
+                )
+            payload.update(scoped_input)
         payload["_xno_data_grant"] = self.xno_data_grants.get(record["id"])
         payload["_mcp_grant"] = self.mcp_grants.get(record["id"])
         payload.pop("_record", None)
@@ -385,7 +424,10 @@ class RunAdmissionService:
         principal = payload.pop("principal", None)
         trusted = TrustedRequestContext(**principal) if principal else None
         self._validate(record, payload, trusted)
-        if self.runs.analytics is not None:
+        if self.runs.analytics is not None and not (
+            payload.get("_room_isolated")
+            and (record.get("ownership_context") or {}).get("owner_kind") == "organization"
+        ):
             from ..integrations.accounting_context import accounting_enabled
 
             context = record.get("ownership_context") or {}
@@ -469,6 +511,7 @@ class RunAdmissionService:
                 self.store.update(row["id"], "running", admission)
                 self.xno_data_grants.pop(record["id"], None)
                 self.mcp_grants.pop(record["id"], None)
+                self.room_inputs.pop(record["id"], None)
 
                 async def execute():
                     with admitted_root(admission):

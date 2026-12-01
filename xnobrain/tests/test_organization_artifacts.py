@@ -2,10 +2,14 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from xnobrain.services.base import ServiceError
-from xnobrain.services.organization_artifacts import OrganizationArtifactsServiceMixin
+from xnobrain.services.organization_artifacts import (
+    OrganizationArtifactsServiceMixin,
+    completed_room_upload,
+    upload_command_artifact,
+)
 
 
 class Agents:
@@ -141,6 +145,99 @@ class TestArtifacts(unittest.TestCase):
         }
         with self.assertRaises(ServiceError):
             self.s.import_organization_artifact("a", body)
+
+
+class TestRoomOutputReplay(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_after_complete_replays_single_and_multipart_without_uploading(self):
+        class ProcessStopped(BaseException):
+            pass
+
+        output = b"approved quote"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "quote.txt"
+            path.write_bytes(output)
+            platform = Service(root)
+            artifact = {"artifact_id": "fil_quote", "version_id": "fver_new", "purpose": "output"}
+            committed = {
+                "upload_id": "upload_quote",
+                "file": {"id": "fil_quote"},
+                "version": {"id": "fver_new", "scan_state": "ready"},
+                "completed_artifact": artifact,
+            }
+            expiry = "2099-01-01T00:00:00Z"
+            for multipart in (False, True):
+                with self.subTest(multipart=multipart):
+                    partial = {
+                        key: value
+                        for key, value in committed.items()
+                        if key != "completed_artifact"
+                    }
+                    if multipart:
+                        partial["part_size_bytes"] = 7
+                        partial["multipart_parts"] = [
+                            {
+                                "part_number": number,
+                                "url": f"https://storage.invalid/part_{number}",
+                                "expires_at": expiry,
+                            }
+                            for number in (1, 2)
+                        ]
+                    else:
+                        partial["transfer"] = {
+                            "method": "PUT",
+                            "url": "https://storage.invalid/single",
+                            "expires_at": expiry,
+                        }
+                    authorize = AsyncMock(return_value=partial)
+                    complete = AsyncMock(side_effect=ProcessStopped)
+                    with patch(
+                        "xnobrain.services.organization_artifacts._open",
+                        return_value=Response(headers={"ETag": "part-receipt"}),
+                    ) as put:
+                        with self.assertRaises(ProcessStopped):
+                            await upload_command_artifact(
+                                platform, "big-brother", path, authorize, complete, workspace=root
+                            )
+                        self.assertEqual(put.call_count, 2 if multipart else 1)
+                        self.assertEqual(
+                            len(complete.await_args.args[1]["parts"]), 2 if multipart else 0
+                        )
+
+                        replay_authorize = AsyncMock(return_value=committed)
+                        replay_complete = AsyncMock()
+                        replay = await upload_command_artifact(
+                            platform,
+                            "big-brother",
+                            path,
+                            replay_authorize,
+                            replay_complete,
+                            workspace=root,
+                        )
+                        self.assertEqual(put.call_count, 2 if multipart else 1)
+                    self.assertEqual(replay, artifact)
+                    replay_authorize.assert_awaited_once_with(authorize.await_args.args[0])
+                    replay_complete.assert_not_awaited()
+
+    def test_ready_receipt_must_match_authorized_artifact_version(self):
+        receipt = {"artifact_id": "fil_quote", "version_id": "fver_new", "purpose": "output"}
+        upload = {
+            "file": {"id": "fil_quote"},
+            "version": {"id": "fver_new", "scan_state": "ready"},
+            "completed_artifact": receipt,
+        }
+        self.assertEqual(completed_room_upload(upload), receipt)
+        for changed in (
+            {"artifact_id": "fil_other"},
+            {"version_id": "fver_old"},
+            {"purpose": "input"},
+        ):
+            with self.assertRaises(ValueError):
+                completed_room_upload({**upload, "completed_artifact": {**receipt, **changed}})
+        with self.assertRaises(ValueError):
+            completed_room_upload(
+                {**upload, "version": {"id": "fver_new", "scan_state": "pending"}}
+            )
 
 
 class TestTransferOrigins(unittest.TestCase):

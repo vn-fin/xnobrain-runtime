@@ -62,13 +62,14 @@ class PersonalResourceDefinitions:
     async def save_team(self, request, body):
         await require_private_definition_request(request)
         source_id = request.path_params["team_id"]
-        created = iso()
-        if source_id == "new":
-            source_id = uuid.uuid4().hex
-        else:
-            current = self.platform.repository.get_team(source_id)
-            created = current.get("created_at", created)
-        return self.platform._put_team(source_id, body, created_at=created, allow_external=True)
+        current = None if source_id == "new" else self.platform.repository.get_team(source_id)
+        return self.platform._put_team(
+            uuid.uuid4().hex if current is None else source_id,
+            body,
+            created_at=(current or {}).get("created_at") or iso(),
+            allow_external=True,
+            previous=current,
+        )
 
     def load(self, kind, source_id, body):
         source_id = self.platform.repository._id(source_id)

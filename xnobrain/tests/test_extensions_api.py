@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+import yaml
 from fastapi import FastAPI
 
 from xnobrain.handlers import APIHandlers
@@ -23,6 +24,8 @@ from xnobrain.routes import setup_routes
 from xnobrain.services.base import ServiceError
 from xnobrain.services.extensions import ExtensionsService
 from xnobrain.trusted_context import (
+    TRUSTED_CATALOG_RECIPE_HEADER,
+    TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
     TRUSTED_CONVERSATION_CONTEXT_HEADER,
     TRUSTED_CONVERSATION_CONTEXT_SIGNATURE_HEADER,
     TRUSTED_ORGANIZATION_HEADER,
@@ -30,7 +33,9 @@ from xnobrain.trusted_context import (
     TRUSTED_SUBJECT_HEADER,
     TRUSTED_TENANT_HEADER,
     TrustedRequestContext,
+    catalog_recipe_signature,
     conversation_context_signature,
+    encode_catalog_recipe,
     encode_conversation_context,
     principal_signature,
 )
@@ -89,7 +94,9 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.temporary.cleanup()
 
     @staticmethod
-    def headers(subject="person-1", tenant="tenant-1", organization="", ownership=None):
+    def headers(
+        subject="person-1", tenant="tenant-1", organization="", ownership=None, recipe=None
+    ):
         result = {
             TRUSTED_SUBJECT_HEADER: subject,
             TRUSTED_TENANT_HEADER: tenant,
@@ -102,6 +109,12 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             result[TRUSTED_CONVERSATION_CONTEXT_SIGNATURE_HEADER] = conversation_context_signature(
                 TOKEN, subject, tenant, organization, encoded
             )
+        if recipe is not None:
+            encoded = encode_catalog_recipe(recipe)
+            result[TRUSTED_CATALOG_RECIPE_HEADER] = encoded
+            result[TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER] = catalog_recipe_signature(
+                TOKEN, subject, tenant, organization, encoded
+            )
         return result
 
     async def test_managed_provider_mapping_contract(self):
@@ -111,9 +124,55 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied.status_code, 401)
         missing = await self.client.put(path, json=payload, headers=self.headers())
         self.assertEqual(missing.status_code, 404, missing.text)
+        self.assertEqual(missing.json()["error"]["code"], "not_found")
         extension_policy.save_state(
             self.profile, {"plugins": {"kiotviet": {}}, "hooks": {}, "mcp": {}, "revision": 1}
         )
+        legacy = await self.client.put(path, json=payload, headers=self.headers())
+        self.assertEqual(legacy.status_code, 422, legacy.text)
+        self.assertEqual(legacy.json()["error"]["code"], "invalid_provider")
+
+        definition = {
+            "schema_version": 1,
+            "id": "kiotviet",
+            "revision": 1,
+            "version": "1.0.0",
+            "name": {"en": "KiotViet"},
+            "description": {"en": "Test provider"},
+            "tools": [
+                {
+                    "name": "get_product",
+                    "mode": "read",
+                    "description": "Get a product by ID",
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                }
+            ],
+            "connection_fields": [
+                {
+                    "name": "token",
+                    "kind": "text",
+                    "secret": True,
+                    "required": True,
+                    "max_length": 128,
+                    "label": {"en": "Access token"},
+                }
+            ],
+            "skill": {
+                "name": "kiotviet",
+                "path": "skills/kiotviet/SKILL.md",
+                "description": "Look up products",
+            },
+        }
+        plugin_dir = self.profile / "plugins" / "kiotviet"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "provider.json").write_text(json.dumps(definition), encoding="utf-8")
+        state = extension_policy.load_state(self.profile)
+        state["plugins"]["kiotviet"]["native_package"] = {
+            "schema_version": 1,
+            "definition_revision": 1,
+            "package_sha256": "a" * 64,
+        }
+        extension_policy.save_state(self.profile, state)
         invalid = await self.client.put(
             path, json={"connection_id": "invalid"}, headers=self.headers()
         )
@@ -164,11 +223,16 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail.status_code, 200, detail.text)
         self.assertEqual(detail.json()["data"]["status"], "PENDING")
 
-    async def test_native_provider_catalog_installs_through_plugin_operations(self):
-        catalog = await self.client.get(f"{API_PREFIX}/plugins/catalog", headers=self.headers())
-        self.assertEqual(catalog.status_code, 200)
-        entries = {item["id"]: item for item in catalog.json()["data"]["entries"]}
-        self.assertEqual(entries["sepay"]["kind"], "native")
+    async def test_native_provider_catalog_requires_control_intent(self):
+        capabilities = await self.client.get(
+            f"{API_PREFIX}/plugins/capabilities", headers=self.headers()
+        )
+        self.assertEqual(capabilities.status_code, 200)
+        self.assertEqual(
+            capabilities.json()["data"]["managed_provider_packages"],
+            {"schema_versions": [1]},
+        )
+        self.assertNotIn("native_packages", capabilities.json()["data"])
         path = f"{API_PREFIX}/agents-extension-operations/research"
         body = {
             "kind": "install",
@@ -178,18 +242,9 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         }
         denied = await self.client.post(path, json=body)
         self.assertEqual(denied.status_code, 401)
-        accepted = await self.client.post(path, headers=self.headers(), json=body)
-        self.assertEqual(accepted.status_code, 202, accepted.text)
-        self.assertTrue(accepted.json()["success"])
-        self.extensions.worker._process(self.extensions.store.claim_next())
-        listed = await self.client.get(
-            f"{API_PREFIX}/agents-plugins/research", headers=self.headers()
-        )
-        self.assertEqual(listed.status_code, 200, listed.text)
-        plugin = next(item for item in listed.json()["data"]["plugins"] if item["id"] == "sepay")
-        self.assertEqual(plugin["source"], "bundled:sepay")
-        self.assertEqual(plugin["provides_skills"], ["sepay"])
-        self.assertFalse(plugin["enabled"])
+        without_intent = await self.client.post(path, headers=self.headers(), json=body)
+        self.assertEqual(without_intent.status_code, 403)
+        self.assertEqual(without_intent.json()["error"]["code"], "native_provider_intent_required")
         invalid = await self.client.post(
             path,
             headers=self.headers(),
@@ -371,9 +426,56 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hook.status_code, 422)
         self.assertNotIn(secret, hook.text)
 
+    async def test_catalog_install_requires_signed_control_recipe(self):
+        path = f"{API_PREFIX}/agents-plugins/research/install-catalog"
+        body = {
+            "catalog_id": "render",
+            "recipe_revision": 1,
+            "connection_id": "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221",
+            "fields": {},
+        }
+        missing = await self.client.post(path, headers=self.headers(), json=body)
+        self.assertEqual(missing.status_code, 403)
+        self.assertEqual(missing.json()["error"]["code"], "catalog_recipe_unavailable")
+
+        forged = self.headers()
+        forged[TRUSTED_CATALOG_RECIPE_HEADER] = encode_catalog_recipe(
+            {
+                "id": "render",
+                "recipe_revision": 1,
+                "installability": "installable",
+                "mcp": {"transport": "http", "url": "https://mcp.render.com/mcp"},
+            }
+        )
+        forged[TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER] = "0" * 64
+        rejected = await self.client.post(path, headers=forged, json=body)
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual(rejected.json()["error"]["code"], "catalog_recipe_unavailable")
+
+        mismatch = {
+            "id": "linear",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "url": "https://mcp.render.com/mcp"},
+        }
+        invalid = await self.client.post(path, headers=self.headers(recipe=mismatch), json=body)
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(invalid.json()["error"]["code"], "invalid_catalog_recipe")
+
     async def test_catalog_api_key_install_uses_proxy_and_rejects_secret_fields(self):
         connection_id = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
         path = f"{API_PREFIX}/agents-plugins/research/install-catalog"
+        recipe = {
+            "id": "render",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {
+                "transport": "http",
+                "endpoint_mode": "static",
+                "url": "https://mcp.render.com/mcp",
+                "auth": {"kind": "api_key", "field": "token", "delivery": "header"},
+            },
+        }
         body = {
             "catalog_id": "render",
             "recipe_revision": 1,
@@ -384,7 +486,10 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             grant = "a" * 64
             response = await self.client.post(
                 path,
-                headers={**self.headers(), "x-xnobrain-mcp-grant": grant},
+                headers={
+                    **self.headers(recipe=recipe),
+                    "x-xnobrain-mcp-grant": grant,
+                },
                 json=body,
             )
             self.assertEqual(response.status_code, 200, response.text)
@@ -404,7 +509,9 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                 {**body, "connection_id": None},
                 {**body, "connection_id": "NOT-A-UUID"},
             ):
-                rejected = await self.client.post(path, headers=self.headers(), json=invalid)
+                rejected = await self.client.post(
+                    path, headers=self.headers(recipe=recipe), json=invalid
+                )
                 self.assertEqual(rejected.status_code, 422)
                 self.assertEqual(rejected.json()["error"]["code"], "invalid_catalog_fields")
                 self.assertNotIn(secret, rejected.text)
@@ -428,7 +535,6 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                 "auth": {"kind": "oauth"},
             },
         }
-        self.extensions.catalog = lambda: {"entries": [entry]}
         path = f"{API_PREFIX}/agents-plugins/research/install-catalog"
         body = {
             "catalog_id": "linear",
@@ -437,7 +543,7 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             "fields": {},
         }
         with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
-            response = await self.client.post(path, headers=self.headers(), json=body)
+            response = await self.client.post(path, headers=self.headers(recipe=entry), json=body)
             self.assertEqual(response.status_code, 200, response.text)
             config = (self.profile / "config.yaml").read_text(encoding="utf-8")
             self.assertIn(
@@ -448,12 +554,57 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("headers:", config)
             rejected = await self.client.post(
                 path,
-                headers=self.headers(),
+                headers=self.headers(recipe=entry),
                 json={**body, "fields": {"token": "private-value"}},
             )
             self.assertEqual(rejected.status_code, 422)
             self.assertEqual(rejected.json()["error"]["code"], "invalid_catalog_fields")
             self.assertNotIn("private-value", rejected.text)
+
+    async def test_catalog_platform_install_uses_platform_route_without_credentials(self):
+        entry = {
+            "id": "xno-financial-statements",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "platform", "auth": {"kind": "platform"}},
+        }
+        path = f"{API_PREFIX}/agents-plugins/research/install-catalog"
+        body = {"catalog_id": "xno-financial-statements", "recipe_revision": 1, "fields": {}}
+        route = "http://control.internal/xnobrain/api/control/internal/v1/mcp/platform/"
+        with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
+            response = await self.client.post(path, headers=self.headers(recipe=entry), json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["data"]["auth_configured"])
+            config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+            server = config[extension_policy.MANAGED_MCP_KEY]["xnobrain-xno-financial-statements"]
+            self.assertEqual(
+                server,
+                {
+                    "url": route + "xno-financial-statements",
+                    "xnobrain_platform_id": "xno-financial-statements",
+                },
+            )
+            for invalid in (
+                {**body, "fields": {"token": "private-value"}},
+                {**body, "connection_id": "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"},
+            ):
+                rejected = await self.client.post(
+                    path, headers=self.headers(recipe=entry), json=invalid
+                )
+                self.assertEqual(rejected.status_code, 422)
+                self.assertEqual(rejected.json()["error"]["code"], "invalid_catalog_fields")
+                self.assertNotIn("private-value", rejected.text)
+            mismatched = {**entry, "mcp": {**entry["mcp"], "endpoint_mode": "static"}}
+            rejected = await self.client.post(
+                path, headers=self.headers(recipe=mismatched), json=body
+            )
+            self.assertEqual(rejected.status_code, 422)
+            with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": ""}):
+                unavailable = await self.client.post(
+                    path, headers=self.headers(recipe=entry), json=body
+                )
+            self.assertEqual(unavailable.status_code, 503)
+            self.assertEqual(unavailable.json()["error"]["code"], "mcp_unavailable")
 
     async def test_extension_operation_callback_runs_off_event_loop(self):
         loop_thread = threading.get_ident()
@@ -482,7 +633,7 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=disabled), base_url="http://runtime"
         )
         try:
-            response = await client.get(f"{API_PREFIX}/plugins/catalog")
+            response = await client.get(f"{API_PREFIX}/plugins/capabilities")
         finally:
             await client.aclose()
         self.assertEqual(response.status_code, 404)

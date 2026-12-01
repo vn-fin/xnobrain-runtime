@@ -21,6 +21,7 @@ from ..repositories.runtime_update_gate import WorkspaceActivity, workspace_acti
 from .base import ServiceError, iso
 from .constants import DEFAULT_TEAM_COORDINATOR_PROMPT
 from .errors import EXPECTED_ERRORS
+from .team_room_context import ROOM_RUN_PREFIX
 
 MAX_ACTIVE_TEAM_RUNS = 4
 SUMMARY_CAP = 100_000
@@ -53,15 +54,24 @@ class TeamRunService:
     # ---- public API -----------------------------------------------------
 
     @workspace_activity(lambda self: self.repository.data_dir)
-    async def start_run(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def start_run(
+        self, team_id: str, body: Mapping[str, Any], *, run_id: str | None = None
+    ) -> dict[str, Any]:
         self.platform.runtime_updates.require_dispatch()
         team = self.platform.get_team(team_id)
         if not team.get("enabled", True):
             raise ServiceError("team is disabled", status=409, code="team_disabled")
-        workflow = self.platform._build_team_workflow(team, body)
+        workflow = self._build_workflow(team, body)
         self._guard_capacity(str(team["id"]))
         await self._require_execution_budgets(team, workflow)
         record = self._new_record(team, body, workflow, mode="async")
+        if run_id is not None:
+            record["id"] = run_id
+            if run_id.startswith(ROOM_RUN_PREFIX):
+                record["active_agent_ids"] = []
+                record["synthesis_agent_id"] = (
+                    team.get("synthesis_agent_id") or team["orchestrator_id"]
+                )
         capacity = getattr(self.platform, "run_admission", None)
         if capacity is not None:
             return capacity.enqueue_team(record, team, workflow)
@@ -98,6 +108,40 @@ class TeamRunService:
         finally:
             self._deregister(record["id"])
         return record
+
+    def _build_workflow(self, team, body):
+        return self.platform._build_team_workflow(team, body)
+
+    def _room_turn(self, record):
+        if not record["id"].startswith(ROOM_RUN_PREFIX):
+            return None
+        rooms = getattr(self.platform, "team_rooms", None)
+        turn = rooms.run_turn(record) if rooms is not None else None
+        if turn is None:
+            raise ServiceError("Room turn unavailable", status=404, code="room_not_found")
+        return turn
+
+    async def _room_chat(self, record, turn, agent_id, request, on_started):
+        return await self.platform.team_rooms.chat_stage(
+            record, turn, agent_id, request, on_started
+        )
+
+    async def _chat_stage(self, record, turn, agent_id, request):
+        if turn is None:
+            return await self.agents.chat(agent_id, {**request, "parent_run_id": record["id"]})
+
+        async def on_started():
+            active = record.setdefault("active_agent_ids", [])
+            active.append(agent_id)
+            await self._persist(record)
+
+        try:
+            return await self._room_chat(record, turn, agent_id, request, on_started)
+        finally:
+            active = record.get("active_agent_ids", [])
+            if agent_id in active:
+                active.remove(agent_id)
+                await self._persist(record)
 
     def get_run(self, team_id: str, run_id: str) -> dict[str, Any]:
         record = self.repository.get_team_run(team_id, run_id)
@@ -304,6 +348,9 @@ class TeamRunService:
         record["revision"] = int(record.get("revision", 0)) + 1
         record["updated_at"] = iso()
         self.repository.put_team_run(record)
+        rooms = getattr(self.platform, "team_rooms", None)
+        if rooms is not None:
+            rooms.observe_team_run(record)
         entry = self._active.get(record["id"])
         if entry is not None:
             entry.changed.set()
@@ -323,6 +370,8 @@ class TeamRunService:
         record.setdefault("completed_at", record.get("ended_at"))
         if record.get("status") in {"pending", "running"} and record.get("id") not in self._active:
             record["status"] = "failed"
+            if "active_agent_ids" in record:
+                record["active_agent_ids"] = []
             record["error"] = "interrupted_by_restart"
             record["ended_at"] = iso()
             record["completed_at"] = None
@@ -344,6 +393,8 @@ class TeamRunService:
         self, record: dict[str, Any], status: str, *, error: str | None = None
     ) -> None:
         record["status"] = status
+        if "active_agent_ids" in record:
+            record["active_agent_ids"] = []
         if error is not None:
             record["error"] = error
         record["ended_at"] = iso()
@@ -383,12 +434,19 @@ class TeamRunService:
     async def _execute_workflow(
         self, record: dict[str, Any], team: Mapping[str, Any], workflow: list[Mapping[str, Any]]
     ) -> str:
+        room_turn = self._room_turn(record)
+        organization_execution = bool(getattr(self.platform, "organization_id", None))
+        bind_stage = room_turn is not None or organization_execution
+
         async def chat(agent_id, request):
-            result = await self.agents.chat(agent_id, {**request, "parent_run_id": record["id"]})
+            result = await self._chat_stage(record, room_turn, agent_id, request)
             if (
                 result.get("failed")
                 or result.get("exit_code", 0) != 0
-                or not str(result.get("response") or "").strip()
+                or (
+                    not str(result.get("response") or "").strip()
+                    and not (room_turn and result.get("artifact_ref"))
+                )
             ):
                 raise ServiceError("Team worker did not complete", status=502, code="worker_failed")
             return result
@@ -403,7 +461,7 @@ class TeamRunService:
         workflow_by_id = {str(step["id"]): step for step in workflow}
         scratchpad_lock = asyncio.Lock()
         scratchpad = None
-        if communication_level >= 2 or team.get("shared_workspace"):
+        if room_turn is None and (communication_level >= 2 or team.get("shared_workspace")):
             scratchpad = (
                 self.repository.teams_root
                 / "workspaces"
@@ -435,6 +493,8 @@ class TeamRunService:
                     "Return concise execution guidance for the worker stages."
                 ),
             }
+            if bind_stage:
+                coordinator_request["_room_stage"] = "plan"
             if team.get("coordinator_model"):
                 coordinator_request["model"] = team["coordinator_model"]
             coordinator_skills = team.get("coordinator_skills")
@@ -455,12 +515,24 @@ class TeamRunService:
 
         def request_for(step: Mapping[str, Any], message: str) -> dict[str, Any]:
             request: dict[str, Any] = {"message": message}
+            if bind_stage:
+                request.update(_room_stage="step", _room_step_id=step["id"])
             if step.get("model"):
                 request["model"] = step["model"]
             if step["allowed_tools"]:
                 request["toolsets"] = list(step["allowed_tools"])
             if step.get("skills"):
                 request["skills"] = list(step["skills"])
+            return request
+
+        def review_request(step: Mapping[str, Any], message: str) -> dict[str, Any]:
+            request: dict[str, Any] = {"message": message, "toolsets": ["todo"]}
+            if bind_stage:
+                request.update(_room_stage="review", _room_step_id=step["id"])
+                if step.get("model"):
+                    request["model"] = step["model"]
+            if organization_execution and "todo" not in step["allowed_tools"]:
+                request["toolsets"] = []
             return request
 
         async def append_scratchpad(step: Mapping[str, Any], summary: str) -> None:
@@ -525,6 +597,7 @@ class TeamRunService:
                         str(step["agent_id"]),
                         request_for(step, prompt),
                     )
+                    artifact = result.get("artifact_ref") if room_turn else None
                     summary = str(result.get("response") or "")
                     if communication_level >= 3 and step["needs"]:
                         feedback = []
@@ -544,13 +617,13 @@ class TeamRunService:
                                 if str(parent["agent_id"]) == str(step["agent_id"]):
                                     response = await chat(
                                         str(parent["agent_id"]),
-                                        {"message": feedback_prompt, "toolsets": ["todo"]},
+                                        review_request(parent, feedback_prompt),
                                     )
                                 else:
                                     async with parent_lock:
                                         response = await chat(
                                             str(parent["agent_id"]),
-                                            {"message": feedback_prompt, "toolsets": ["todo"]},
+                                            review_request(parent, feedback_prompt),
                                         )
                             except EXPECTED_ERRORS:
                                 continue
@@ -569,12 +642,14 @@ class TeamRunService:
                             )
                             result = await chat(
                                 str(step["agent_id"]),
-                                {"message": revision_prompt, "toolsets": ["todo"]},
+                                review_request(step, revision_prompt),
                             )
                             summary = str(result.get("response") or summary)
                     await append_scratchpad(step, summary)
                     step_record["summary"] = self._cap(summary)
                     step_record["summary_chars"] = len(summary)
+                    if artifact:
+                        step_record["artifact_ref"] = artifact
                     if result.get("conversation_id"):
                         step_record["conversation_id"] = str(result["conversation_id"])
                     step_record["status"] = "completed"
@@ -622,11 +697,16 @@ class TeamRunService:
 
         results = [completed[str(step["id"])] for step in workflow]
         if any(item["status"] != "completed" for item in results):
-            raise ServiceError("Team workflow has failed stages", status=502, code="worker_failed")
+            failure = next(
+                (item.get("error") for item in results if item["status"] != "completed"), None
+            )
+            code = failure if room_turn and failure else "worker_failed"
+            raise ServiceError("Team workflow has failed stages", status=502, code=code)
         artifact_guidance = (
             "\n\nWorkers ran on separate member machines. Their files are not available "
             "in this workspace. Use the reported findings and clearly identify unverified artifacts."
             if getattr(self.platform, "distributed_workers", False)
+            and not (room_turn and room_turn.get("workspace") is True)
             else "\n\nBefore making exact claims about shared artifacts, re-read their current "
             "contents with the configured read tools; do not infer final state only from stage summaries."
         )
@@ -641,6 +721,8 @@ class TeamRunService:
         )
         try:
             synthesis_request: dict[str, Any] = {"message": synthesis}
+            if bind_stage:
+                synthesis_request["_room_stage"] = "synthesis"
             if team.get("synthesis_model"):
                 synthesis_request["model"] = team["synthesis_model"]
             synthesis_agent = str(team.get("synthesis_agent_id") or team["orchestrator_id"])
@@ -657,10 +739,18 @@ class TeamRunService:
             )
             if final.get("conversation_id"):
                 record["synthesis_conversation_id"] = str(final["conversation_id"])
+            if room_turn and final.get("artifact_ref"):
+                record["room_reply"] = {
+                    "agent_id": synthesis_agent,
+                    "text": self._cap(str(final.get("response") or "")),
+                    "artifact_ref": final["artifact_ref"],
+                }
         except asyncio.CancelledError:
             raise
         except EXPECTED_ERRORS as error:
             raise ServiceError(
-                "team synthesis failed", status=502, code="synthesis_failed"
+                "team synthesis failed",
+                status=502,
+                code=error.code if room_turn else "synthesis_failed",
             ) from error
         return str(final.get("response") or "")

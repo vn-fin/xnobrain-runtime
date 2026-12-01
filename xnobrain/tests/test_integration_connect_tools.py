@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 import uuid
 from types import SimpleNamespace
 from unittest import mock
 
+import httpx
+
+from xnobrain.integrations import control_mcp
 from xnobrain.integrations import integration_connect_tools as connect
 from xnobrain.integrations.hermes_support import _integration_connect_event
 from xnobrain.services.base import ServiceError
@@ -28,13 +32,13 @@ def _catalog_entry(catalog_id="notion", *, installability="installable", auth="o
 class FakeExtensionsService:
     def __init__(self):
         self.agent_missing = False
+        self.mcp_profile_isolation = True
         self.catalog_data = {
             "entries": [
                 _catalog_entry("notion"),
                 _catalog_entry("linear"),
                 _catalog_entry("desktop-only", installability="unsupported"),
             ],
-            "engine_capabilities": {"mcp_profile_isolation": True},
         }
         self.inventory = {
             "agent_id": "big-brother",
@@ -60,8 +64,10 @@ class FakeExtensionsService:
             raise ServiceError("missing", status=404, code="not_found")
         return object()
 
-    def catalog(self):
-        return self.catalog_data
+    def capabilities(self):
+        return {
+            "engine_capabilities": {"mcp_profile_isolation": self.mcp_profile_isolation},
+        }
 
     def list_plugins(self, agent_id, trusted, *, recover_publication=True):
         self.list_plugins_calls.append((agent_id, recover_publication))
@@ -87,13 +93,21 @@ class IntegrationConnectToolTests(unittest.TestCase):
         self.trusted = TrustedRequestContext(subject="person-1", tenant_id="tenant-1")
         self.session = uuid.uuid4().hex
 
-    def _call(self, args, *, host_authority=None):
-        with connect.bind_run(
-            self.service,
-            self.session,
-            self.trusted,
-            channels_service=self.channels,
-            host_authority=host_authority,
+    def _call(self, args, *, host_authority=None, mcp_grant="test-mcp-grant", fetch_catalog=None):
+        with (
+            mock.patch.object(
+                control_mcp,
+                "fetch_catalog",
+                fetch_catalog or (lambda _grant: self.service.catalog_data),
+            ),
+            connect.bind_run(
+                self.service,
+                self.session,
+                self.trusted,
+                channels_service=self.channels,
+                host_authority=host_authority,
+                mcp_grant=mcp_grant,
+            ),
         ):
             return json.loads(connect.call(connect.TOOL_NAME, args, session_id=self.session))
 
@@ -121,10 +135,26 @@ class IntegrationConnectToolTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "catalog_unsupported")
 
     def test_catalog_entry_is_rejected_when_engine_lacks_isolation(self):
-        self.service.catalog_data["engine_capabilities"]["mcp_profile_isolation"] = False
+        self.service.mcp_profile_isolation = False
         result = self._call({"kind": "catalog_mcp", "catalog_id": "notion"})
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "catalog_unsupported")
+
+    def test_catalog_unavailable_when_fetch_fails_and_hides_grant(self):
+        secret_grant = "secret-mcp-grant-0123456789abcdef"
+
+        def _fail(grant):
+            self.assertEqual(grant, secret_grant)
+            raise ValueError("Control plugin catalog is unavailable")
+
+        result = self._call(
+            {"kind": "catalog_mcp", "catalog_id": "notion"},
+            mcp_grant=secret_grant,
+            fetch_catalog=_fail,
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "catalog_unavailable")
+        self.assertNotIn(secret_grant, json.dumps(result))
 
     def test_unknown_plugin_server_is_reported(self):
         result = self._call({"kind": "plugin_mcp", "plugin_id": "sample", "server_name": "missing"})
@@ -516,6 +546,94 @@ class ConnectGuidanceTests(unittest.TestCase):
             self.assertIn("catalog_unknown", text)
             self.assertIn("Hermes plugin index", text)
             self.assertLess(text.index("catalog_mcp"), text.index("custom_mcp"))
+
+
+class ControlMcpFetchCatalogTests(unittest.TestCase):
+    def _client_factory(self, handler):
+        real_client = httpx.Client
+        transport = httpx.MockTransport(handler)
+        return lambda **kwargs: real_client(transport=transport, **kwargs)
+
+    def test_fetch_catalog_success(self):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["method"] = request.method
+            seen["path"] = request.url.path
+            seen["auth"] = request.headers.get("authorization")
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"entries": [_catalog_entry("notion")]}},
+            )
+
+        with (
+            mock.patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal:8080/"}),
+            mock.patch.object(
+                control_mcp.httpx, "Client", side_effect=self._client_factory(handler)
+            ),
+        ):
+            data = control_mcp.fetch_catalog("grant-token-123")
+        self.assertEqual(seen["method"], "GET")
+        self.assertEqual(seen["path"], "/xnobrain/api/control/internal/v1/plugins/catalog")
+        self.assertEqual(seen["auth"], "Bearer grant-token-123")
+        self.assertEqual(data["entries"][0]["id"], "notion")
+
+    def test_fetch_catalog_rejects_401_without_leaking_grant_url_or_body(self):
+        grant = "secret-grant-value"
+        control_url = "http://control.secret.internal:8080"
+        body_marker = "secret-upstream-body-detail"
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"message": body_marker})
+
+        with (
+            mock.patch.dict(os.environ, {"RUNTIME_CONTROL_URL": control_url}),
+            mock.patch.object(
+                control_mcp.httpx, "Client", side_effect=self._client_factory(handler)
+            ),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                control_mcp.fetch_catalog(grant)
+        message = str(ctx.exception)
+        self.assertNotIn(grant, message)
+        self.assertNotIn(control_url, message)
+        self.assertNotIn(body_marker, message)
+
+    def test_fetch_catalog_rejects_malformed_json(self):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"{not-json")
+
+        with (
+            mock.patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal:8080"}),
+            mock.patch.object(
+                control_mcp.httpx, "Client", side_effect=self._client_factory(handler)
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                control_mcp.fetch_catalog("grant-token")
+
+    def test_fetch_catalog_rejects_oversize_response(self):
+        oversize = b"x" * (4 * 1024 * 1024 + 1)
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=oversize)
+
+        with (
+            mock.patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal:8080"}),
+            mock.patch.object(
+                control_mcp.httpx, "Client", side_effect=self._client_factory(handler)
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                control_mcp.fetch_catalog("grant-token")
+
+    def test_fetch_catalog_requires_grant_and_control_url(self):
+        with mock.patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal:8080"}):
+            with self.assertRaises(ValueError):
+                control_mcp.fetch_catalog("")
+        with mock.patch.dict(os.environ, {"RUNTIME_CONTROL_URL": ""}):
+            with self.assertRaises(ValueError):
+                control_mcp.fetch_catalog("grant-token")
 
 
 if __name__ == "__main__":

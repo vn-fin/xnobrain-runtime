@@ -297,7 +297,8 @@ class ConversationRunnerMixin:
                     route_llm_model(self._nonempty_string(body["model"], "model")),
                 ]
             )
-        skills = body.get("skills")
+        room_isolated = body.get("_room_isolated") is True
+        skills = [] if room_isolated else body.get("skills")
         if skills is None:
             disabled = self._disabled_skills(self._read_config(profile_dir))
             skills = (
@@ -373,6 +374,13 @@ class ConversationRunnerMixin:
             "goal_resume": bool(body.get("goal_resume", False)),
             "requested_skills": normalized_skills,
             "toolsets": normalized_toolsets,
+            "_room_isolated": room_isolated,
+            "_room_toolsets": self._normalize_skill_list(toolsets) if toolsets else [],
+            "_room_file_root": body.get("_room_file_root"),
+            "_room_file_workspace": body.get("_room_file_workspace"),
+            "_room_workspace_guard": body.get("_room_workspace_guard"),
+            "_room_workspace_operation": body.get("_room_workspace_operation"),
+            "_room_authorize": body.get("_room_authorize"),
             "work_context_id": str((body.get("ownership_context") or {}).get("id") or "personal"),
             "ownership_context": dict(body.get("ownership_context") or {}),
             "_xno_data_grant": body.get("_xno_data_grant"),
@@ -954,6 +962,10 @@ class ConversationRunnerMixin:
         from tools.approval import register_gateway_notify, unregister_gateway_notify
 
         from .conversation_credentials import conversation_model_route, conversation_profile_scope
+        from .team_room_isolation import constrain_tools, isolated_constructor, scoped_tool_dispatch
+
+        room_isolated = prepared.get("_room_isolated") is True
+        room_toolsets = prepared.get("_room_toolsets") or []
 
         profile_dir = Path(prepared["profile_dir"])
         name = str(prepared["name"])
@@ -1010,7 +1022,11 @@ class ConversationRunnerMixin:
                 )
 
             def _create_agent(self, *args: Any, **kwargs: Any) -> Any:
-                agent = super()._create_agent(*args, **kwargs)
+                if room_isolated:
+                    with isolated_constructor(room_toolsets):
+                        agent = super()._create_agent(*args, **kwargs)
+                else:
+                    agent = super()._create_agent(*args, **kwargs)
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
@@ -1040,7 +1056,8 @@ class ConversationRunnerMixin:
                 coordinator = prepared.get("execution_coordinator")
                 if coordinator is not None:
                     coordinator.install(agent)
-                manager._install_model_fallbacks(agent, prepared)
+                if not room_isolated:
+                    manager._install_model_fallbacks(agent, prepared)
                 reasoning_snapshot = prepared.get("_reasoning_snapshot")
                 if system_auto or (
                     reasoning_snapshot is not None
@@ -1079,6 +1096,45 @@ class ConversationRunnerMixin:
                         apply_reasoning=configured_reasoning == "auto"
                         or reasoning_snapshot is None,
                     )
+                if room_isolated:
+                    workspace_operation = prepared.get("_room_workspace_operation")
+
+                    def room_workspace_call(name, arguments):
+                        return asyncio.run_coroutine_threadsafe(
+                            workspace_operation(name, arguments), runtime_loop
+                        ).result()
+
+                    dispatch_room_tool = constrain_tools(
+                        agent,
+                        room_toolsets,
+                        prepared.get("_room_file_workspace") or workspace_dir,
+                        prepared.get("_room_file_root"),
+                        remote=room_workspace_call if workspace_operation is not None else None,
+                        guard=prepared.get("_room_workspace_guard"),
+                    )
+                    native_run = agent.run_conversation
+
+                    def run_room(*run_args, **run_kwargs):
+                        authorize = prepared.get("_room_authorize")
+                        if authorize:
+                            from concurrent.futures import CancelledError
+
+                            from ..services.base import ServiceError
+
+                            try:
+                                asyncio.run_coroutine_threadsafe(authorize(), runtime_loop).result()
+                            except CancelledError as error:
+                                raise ServiceError(
+                                    "Room execution authorization ended",
+                                    status=403,
+                                    code="room_agent_not_runnable",
+                                ) from error
+                        prepared["_room_on_started"]()
+                        with scoped_tool_dispatch(conversation_id, dispatch_room_tool):
+                            return native_run(*run_args, **run_kwargs)
+
+                    agent.run_conversation = run_room
+                    return agent
                 # Hermes' API-server surface normally dispatches top-level
                 # delegations in the background and relies on GatewayRunner to
                 # feed the completed result back into the parent conversation.
@@ -1534,7 +1590,16 @@ class ConversationRunnerMixin:
                 return agent
 
         adapter = RunScopedAPIServerAdapter(PlatformConfig(enabled=True))
-        session_db = self._session_db(profile_dir)
+        room_db = None
+        if room_isolated:
+            from tempfile import TemporaryDirectory
+
+            from hermes_state import SessionDB
+
+            room_db = TemporaryDirectory(prefix="xnobrain-team-room-")
+            session_db = SessionDB(Path(room_db.name) / "state.db")
+        else:
+            session_db = self._session_db(profile_dir)
         adapter._session_db = session_db
         # XNOBrain may also expose legacy agent directories. Pin the native
         # adapter to the already validated profile path instead of resolving
@@ -1674,6 +1739,7 @@ class ConversationRunnerMixin:
                     prepared.get("_agent_maker_principal"),
                     channels_service=getattr(manager, "channels_service", None),
                     host_authority=prepared.get("_channel_host_authority"),
+                    mcp_grant=prepared.get("_mcp_grant") or "",
                 )
             )
         profile_token = _api_request_profile.set(str(prepared["name"]))
@@ -1723,7 +1789,7 @@ class ConversationRunnerMixin:
                         self._goal_max_turns(profile_dir),
                     ),
                 )
-            initial_goal = await read_goal()
+            initial_goal = None if room_isolated else await read_goal()
             if initial_goal is not None:
                 emit_goal(initial_goal)
 
@@ -1748,9 +1814,10 @@ class ConversationRunnerMixin:
                 prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority")
             ):
                 from .integration_connect_tools import CONNECT_GUIDANCE as connect_guidance
-            feature_prompt = "\n\n".join(
-                filter(None, (feature_prompt, image_guidance, connect_guidance))
-            )
+            if not room_isolated:
+                feature_prompt = "\n\n".join(
+                    filter(None, (feature_prompt, image_guidance, connect_guidance))
+                )
             aggregate_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             result: dict[str, Any] = {}
             first_turn = True
@@ -1762,7 +1829,11 @@ class ConversationRunnerMixin:
                 tool_progress_callback, skill_tool_start, skill_tool_complete
             )
             while prompt:
-                history = await adapter._conversation_history_for_session(conversation_id)
+                history = (
+                    []
+                    if room_isolated
+                    else await adapter._conversation_history_for_session(conversation_id)
+                )
                 if smart_route_name and not first_turn:
                     try:
                         decision = await self.llm_router.resolve_smart_route(
@@ -1802,7 +1873,7 @@ class ConversationRunnerMixin:
                     aggregate_usage[key] += int(turn_usage.get(key) or 0)
                 if bool(result.get("interrupted")) or bool(result.get("failed")):
                     break
-                current_goal = await read_goal()
+                current_goal = None if room_isolated else await read_goal()
                 if current_goal is None or str(current_goal.status) != "active":
                     if current_goal is not None:
                         emit_goal(current_goal)
@@ -1863,3 +1934,5 @@ class ConversationRunnerMixin:
                 close = getattr(session_db, "close", None)
                 if callable(close):
                     close()
+                if room_db is not None:
+                    room_db.cleanup()

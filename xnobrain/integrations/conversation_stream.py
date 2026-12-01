@@ -147,7 +147,8 @@ class ConversationStreamMixin:
         conversation_id = str(prepared.get("conversation_id") or "")
         model = str(prepared.get("model") or "")
         profile_dir = Path(prepared["profile_dir"])
-        skill_ids_before_run = self._skill_ids_for_profile(profile_dir)
+        room_isolated = prepared.get("_room_isolated") is True
+        skill_ids_before_run = None if room_isolated else self._skill_ids_for_profile(profile_dir)
         created = int(time.time())
         chat_id = "chatcmpl-" + (conversation_id or uuid.uuid4().hex)
         run_id = str(prepared.get("run_id") or ("run_" + uuid.uuid4().hex))
@@ -164,7 +165,7 @@ class ConversationStreamMixin:
             return
 
         title_task: asyncio.Task[str] | None = None
-        if self._conversation_has_default_title(profile_dir, conversation_id):
+        if not room_isolated and self._conversation_has_default_title(profile_dir, conversation_id):
             title_model = model
             smart_route_name = str(prepared.get("smart_route") or "").strip()
             if smart_route_name:
@@ -231,6 +232,19 @@ class ConversationStreamMixin:
                 queue.put_nowait(("event", payload))
             else:
                 loop.call_soon_threadsafe(queue.put_nowait, ("event", payload))
+
+        def started_event():
+            return {
+                "event": "run.started",
+                "run_id": run_id,
+                "session_id": conversation_id,
+                "status": "started",
+                "timestamp": time.time(),
+                "model": model,
+            }
+
+        if room_isolated:
+            prepared = {**prepared, "_room_on_started": lambda: enqueue_event(started_event())}
 
         def on_tool_progress(
             event_type: str,
@@ -741,14 +755,16 @@ class ConversationStreamMixin:
                 )
                 # Skills created or downloaded during chat are opt-in for the
                 # next turn, regardless of which Hermes install path created them.
-                self._disable_new_skills(profile_dir, skill_ids_before_run)
+                if skill_ids_before_run is not None:
+                    self._disable_new_skills(profile_dir, skill_ids_before_run)
                 # Flush callbacks already scheduled from the worker thread
                 # before placing the terminal event behind them.
                 await asyncio.sleep(0)
                 await queue.put(("completed", (result, usage)))
             except Exception as exc:
                 try:
-                    self._disable_new_skills(profile_dir, skill_ids_before_run)
+                    if skill_ids_before_run is not None:
+                        self._disable_new_skills(profile_dir, skill_ids_before_run)
                 except Exception:
                     pass
                 await queue.put(("failed", exc))
@@ -757,16 +773,8 @@ class ConversationStreamMixin:
         state["task"] = task
         self._active_runs[run_id] = state
         self._mark_agent_active(str(state["agent"]))
-        yield self._sse_data(
-            {
-                "event": "run.started",
-                "run_id": run_id,
-                "session_id": conversation_id,
-                "status": "started",
-                "timestamp": time.time(),
-                "model": model,
-            }
-        )
+        if not room_isolated:
+            yield self._sse_data(started_event())
         deadline = time.monotonic() + timeout_seconds
         try:
             while True:
@@ -837,15 +845,21 @@ class ConversationStreamMixin:
                     )
                 else:
                     suggested_title = await title_task if title_task is not None else None
-                    conversation_title = self._auto_title_conversation(
-                        profile_dir,
-                        conversation_id,
-                        prepared.get("message"),
-                        suggested_title=suggested_title,
-                    )
+                    conversation_title = None
+                    if not room_isolated:
+                        conversation_title = self._auto_title_conversation(
+                            profile_dir,
+                            conversation_id,
+                            prepared.get("message"),
+                            suggested_title=suggested_title,
+                        )
                     # Durable runs stop appending events after the terminal
                     # status, so suggestions must precede run.completed.
-                    if str(prepared.get("name") or "") == BIG_BROTHER_AGENT_ID and output.strip():
+                    if (
+                        not room_isolated
+                        and str(prepared.get("name") or "") == BIG_BROTHER_AGENT_ID
+                        and output.strip()
+                    ):
                         try:
                             suggestions = await asyncio.wait_for(
                                 self._suggest_next_messages(prepared.get("message"), output, model),
@@ -922,7 +936,9 @@ class ConversationStreamMixin:
                     "event": "run.failed",
                     "run_id": run_id,
                     "timestamp": time.time(),
-                    "message": public_error_message(exc, "Agent command failed"),
+                    "message": getattr(exc, "code", "room_execution_failed")
+                    if room_isolated
+                    else public_error_message(exc, "Agent command failed"),
                 }
             )
             yield b"data: [DONE]\n\n"

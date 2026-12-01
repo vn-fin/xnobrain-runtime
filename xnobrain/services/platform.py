@@ -50,6 +50,8 @@ from .sandboxes import SandboxesServiceMixin
 from .skill_doctor import SkillDoctorService
 from .skill_exports import SkillExportService
 from .skill_optimizations import SkillOptimizationService
+from .team_room_workspace import TeamRoomWorkspaceService
+from .team_rooms import TeamRoomService
 from .team_runs import TeamRunService
 from .teams import TeamsServiceMixin
 from .time_control import TimeControlService
@@ -130,6 +132,8 @@ class PlatformService(
         from .team_runs import TeamRunService
 
         self.team_runs = TeamRunService(repository, agents, self, self.analytics)
+        self.team_rooms = TeamRoomService(self)
+        self.team_room_workspace = TeamRoomWorkspaceService(self)
         from .organization_team_executions import OrganizationTeamExecutions
 
         self.organization_team_executions = OrganizationTeamExecutions(self)

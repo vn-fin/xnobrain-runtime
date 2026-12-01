@@ -175,7 +175,9 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
 
     # The operation factories are assembled eagerly; authorize only the selected
     # operation, never touch another session while resolving an unrelated route.
-    if trusted.subject:
+    from ...integrations.team_room_isolation import SESSION_PREFIX
+
+    if trusted.subject or str(p.get("conversation_id") or "").startswith(SESSION_PREFIX):
         for name, (operation, message, status) in list(result.items()):
             if name in {"conversations_create", "conversations_list"}:
                 continue
