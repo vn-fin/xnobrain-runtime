@@ -9,6 +9,7 @@ import yaml
 from ..defaults import (
     BIG_BROTHER_MODEL_DEFAULT_MARKER,
     DEFAULT_PROFILE_MODEL,
+    pin_api_server_disabled,
 )
 from ..integrations import (
     AgentAPIError,
@@ -27,6 +28,7 @@ from .analytics import AnalyticsService
 from .automation import AutomationServiceMixin
 from .base import ServiceError
 from .blends import BlendService
+from .channels import ChannelsService
 from .checkpoints import CheckpointService, CheckpointsServiceMixin
 from .conversation_runs import ConversationRunService
 from .conversations import ConversationsServiceMixin
@@ -160,6 +162,14 @@ class PlatformService(
 
         self.workspace_memory = WorkspaceMemoryService(self)
         self.time_control = TimeControlService(self)
+        self.channels = ChannelsService(self)
+        self.agents.channels_service = self.channels
+        from .source_owner import SourceOwnerService
+
+        self.source_owner = SourceOwnerService(self)
+        from .plugin_artifact import PluginArtifactService
+
+        self.plugin_artifact = PluginArtifactService(self)
         self.cron.default_timezone = self.time_control.default_timezone
         self.conversation_runs.runtime_updates = self.runtime_updates
         from ..integrations.run_admission import managed
@@ -183,6 +193,7 @@ class PlatformService(
         from .extensions import ExtensionsService
 
         self.extensions = ExtensionsService(repository, agents)
+        self.agents.extensions = self.extensions
 
     def _ensure_existing_write_approval_defaults(self) -> None:
         """Backfill automatic execution defaults without replacing user choices."""
@@ -227,6 +238,8 @@ class PlatformService(
                 if "write_approval" not in section:
                     section["write_approval"] = False
                     changed = True
+            if pin_api_server_disabled(config):
+                changed = True
             if changed:
                 self.repository.snapshot(profile.name, "config", "config", path.read_bytes())
                 self.repository.atomic_yaml(path, config)

@@ -192,6 +192,35 @@ Verify clear, non-destructive behavior for:
 - No mock/demo/smoke-hook data path is present in the production runtime or
   frontend bundle.
 
+## Channel live tests
+
+- 2026-11-16, Telegram DM (plan 021 checklist item 8), local dev stack: a
+  BotFather dev bot connected through the channel card; a direct message to
+  the bot was delegated to Runtime (`POST /internal/channels/turn` 200, about
+  25 s), Control issued the channel MCP grant (200), and the reply arrived in
+  Telegram. The first attempt failed with the delegation-failure text because
+  Control rejected `platform=telegram` (400); fixed in xnobrain-control
+  `6246161`. Group turns are not yet tested live.
+- 2026-11-23, local dev stack, agent `big-brother`; each channel was
+  connected through its channel card and every reply arrived on the platform:
+  - Email (Gmail over IMAP/SMTP, DM policy `allowlist`): a mail from an
+    allowlisted sender got a reply in the same thread. Two findings: a sender
+    outside `EMAIL_ALLOWED_USERS` is dropped silently, and Gmail Message-IDs
+    such as `<...+...=...@mail.gmail.com>` broke the run idempotency-key
+    pattern (Runtime 422, delegation-failure reply). Fixed by hashing unsafe
+    provider message IDs into the run key.
+  - Slack DM and channel: the DM was answered at once; the channel stayed
+    silent (`Early reject of unauthorized user`) until the owner approved it,
+    then mentions were answered.
+  - Telegram group: no update reached the bot until it was made a group
+    administrator (BotFather privacy mode was on). After that, the first
+    mention reported the group for approval (`groups/seen` 200), and after
+    approval the next mention was answered in the group. A bot token shared
+    by several agents caused a polling conflict (409) until only one agent
+    kept it.
+  - Discord was reported tested by the user; it was not observed in this run.
+  - Not yet tested live: WhatsApp and personal Zalo.
+
 ## Release evidence
 
 Attach or link:

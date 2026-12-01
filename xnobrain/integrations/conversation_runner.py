@@ -48,6 +48,44 @@ async def _run_goal_call(profile_dir: Path, callback):
     return await asyncio.to_thread(run)
 
 
+def _bind_social_channel_tools(
+    scope: Any,
+    manager: Any,
+    profile_dir: Path,
+    prepared: Mapping[str, Any],
+    conversation_id: str,
+    run_id: str,
+    approval_notify_callback: Any,
+) -> None:
+    """Bind channel tools only when this profile enables social tools.
+
+    The per-agent switch defaults to off, so no run of this agent -- web or
+    channel -- receives the ``xnobrain_channels`` toolset, the personal Zalo
+    tools, or the Zalo Bot tools until its owner turns it on.
+    """
+    channels_service = getattr(manager, "channels_service", None)
+    if channels_service is None:
+        return
+    from ..repositories.channels import social_tools_enabled
+
+    # Big Brother starts with social tools on; every other agent starts off.
+    if not social_tools_enabled(profile_dir, default=str(prepared["name"]) == BIG_BROTHER_AGENT_ID):
+        return
+    from .channel_tools import bind_run as bind_channel_run
+    from .zalo_bot_tools import bind_run as bind_zalo_bot_run
+
+    binding = (
+        channels_service,
+        profile_dir,
+        str(prepared["name"]),
+        conversation_id,
+        run_id,
+        approval_notify_callback,
+    )
+    scope.enter_context(bind_channel_run(*binding))
+    scope.enter_context(bind_zalo_bot_run(*binding))
+
+
 class ConversationRunnerMixin:
     _FEATURE_PROMPTS = {
         "custom_page": (
@@ -274,8 +312,8 @@ class ConversationRunnerMixin:
         if normalized_skills:
             command.extend(["--skills", ",".join(normalized_skills)])
         toolsets = body.get("toolsets")
-        if toolsets:
-            normalized_toolsets = self._normalize_skill_list(toolsets)
+        normalized_toolsets = self._normalize_skill_list(toolsets) if toolsets else []
+        if normalized_toolsets:
             command.extend(["--toolsets", ",".join(normalized_toolsets)])
         if bool(body.get("yolo", False)):
             command.append("--yolo")
@@ -333,6 +371,7 @@ class ConversationRunnerMixin:
             "capabilities": capabilities,
             "goal_resume": bool(body.get("goal_resume", False)),
             "requested_skills": normalized_skills,
+            "toolsets": normalized_toolsets,
             "_room_isolated": room_isolated,
             "_room_toolsets": self._normalize_skill_list(toolsets) if toolsets else [],
             "_room_file_root": body.get("_room_file_root"),
@@ -346,6 +385,7 @@ class ConversationRunnerMixin:
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
+            "_channel_host_authority": body.get("_channel_host_authority"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
         }
@@ -1516,9 +1556,22 @@ class ConversationRunnerMixin:
                 from .agent_maker_tools import install_tools as install_maker_tools
 
                 install_maker_tools(agent, conversation_id)
+                if name == BIG_BROTHER_AGENT_ID and (
+                    prepared.get("_agent_maker_principal")
+                    or prepared.get("_channel_host_authority")
+                ):
+                    from .integration_connect_tools import install_tools as install_connect_tools
+
+                    install_connect_tools(agent, conversation_id, profile_dir)
                 from .xno_data_tools import install_tools as install_xno_data_tools
 
                 install_xno_data_tools(agent, conversation_id)
+                from .channel_tools import install_tools as install_channel_tools
+
+                install_channel_tools(agent, conversation_id, profile_dir)
+                from .zalo_bot_tools import install_tools as install_zalo_bot_tools
+
+                install_zalo_bot_tools(agent, conversation_id, profile_dir)
                 from .managed_mcp import install_tools as install_catalog_mcp_tools
 
                 install_catalog_mcp_tools(agent, profile_dir)
@@ -1621,6 +1674,15 @@ class ConversationRunnerMixin:
             bind_xno_data_run(conversation_id, run_id, prepared.get("_xno_data_grant"))
         )
         page_scope.enter_context(bind_control_mcp_grant(profile_dir, prepared.get("_mcp_grant")))
+        _bind_social_channel_tools(
+            page_scope,
+            manager,
+            profile_dir,
+            prepared,
+            conversation_id,
+            run_id,
+            approval_notify_callback,
+        )
         if (
             feature_enabled(FEATURE_AGENT_CUSTOM_PAGE)
             and getattr(manager, "custom_page_service", None)
@@ -1659,6 +1721,23 @@ class ConversationRunnerMixin:
                     conversation_id,
                     run_id,
                     prepared["_agent_maker_principal"],
+                )
+            )
+        if (
+            (prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority"))
+            and str(prepared["name"]) == BIG_BROTHER_AGENT_ID
+            and getattr(manager, "extensions", None)
+        ):
+            from .integration_connect_tools import bind_run as bind_connect_run
+
+            page_scope.enter_context(
+                bind_connect_run(
+                    manager.extensions,
+                    conversation_id,
+                    prepared.get("_agent_maker_principal"),
+                    channels_service=getattr(manager, "channels_service", None),
+                    host_authority=prepared.get("_channel_host_authority"),
+                    mcp_grant=prepared.get("_mcp_grant") or "",
                 )
             )
         profile_token = _api_request_profile.set(str(prepared["name"]))
@@ -1728,8 +1807,15 @@ class ConversationRunnerMixin:
                 "Retry existing page images after an inspection failure; report unverified page numbers. "
                 "A loaded image is only inspected after you actually examine its pixels."
             )
+            connect_guidance = None
+            if name == BIG_BROTHER_AGENT_ID and (
+                prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority")
+            ):
+                from .integration_connect_tools import CONNECT_GUIDANCE as connect_guidance
             if not room_isolated:
-                feature_prompt = "\n\n".join(filter(None, (feature_prompt, image_guidance)))
+                feature_prompt = "\n\n".join(
+                    filter(None, (feature_prompt, image_guidance, connect_guidance))
+                )
             aggregate_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             result: dict[str, Any] = {}
             first_turn = True

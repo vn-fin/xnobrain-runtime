@@ -1,5 +1,6 @@
 """AgentProfiles methods for the Hermes runtime adapter."""
 
+from .channel_platforms import PLATFORMS
 from .hermes_support import (
     AGENT_NAME_RE,
     BIG_BROTHER_AGENT_ID,
@@ -184,8 +185,38 @@ class AgentProfilesMixin:
         if copy_credentials:
             for filename in CREDENTIAL_FILES:
                 src = self.root_profile / filename
-                if src.is_file():
-                    shutil.copy2(src, profile_dir / filename)
+                if not src.is_file():
+                    continue
+                dst = profile_dir / filename
+                if filename == ".env":
+                    self._copy_profile_env(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+
+    @staticmethod
+    def _copy_profile_env(src: Path, dst: Path) -> None:
+        """Copy the root ``.env`` without social channel or gateway settings."""
+        shutil.copy2(src, dst)
+        kept = b"".join(
+            line
+            for line in dst.read_bytes().splitlines(keepends=True)
+            if not AgentProfilesMixin._is_channel_env_line(
+                line.decode("utf-8", errors="replace")
+            )
+        )
+        dst.write_bytes(kept)
+
+    @staticmethod
+    def _is_channel_env_line(line: str) -> bool:
+        """True when a ``.env`` line configures a social channel or its gateway."""
+        entry = line.strip()
+        if not entry or entry.startswith("#") or "=" not in entry:
+            return False
+        key = entry.removeprefix("export ").split("=", 1)[0].strip()
+        if key in {"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"}:
+            return True
+        prefixes = tuple(f"{platform.env_prefix}_" for platform in PLATFORMS.values())
+        return key.startswith(prefixes)
 
     def _copy_root_skills(self, profile_dir: Path, *, overwrite: bool) -> list[str]:
         skills_root = self.root_profile / "skills"

@@ -1,8 +1,17 @@
-"""Redact credential-bearing extension requests from validation responses."""
+"""Redact credential-bearing requests from validation responses."""
 
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+from ..integrations.channel_platforms import PLATFORMS
+
+# A platform PATCH body can carry a write-only token. FastAPI's default 422
+# echoes the rejected input, so those operations return a generic error instead.
+_REDACTED_OPERATION_PREFIXES = (
+    "extensions_",
+    *(entry.token_operation_prefix for entry in PLATFORMS.values() if entry.token_operation_prefix),
+)
 
 
 def install_extension_validation_handler(app) -> None:
@@ -24,12 +33,21 @@ def install_extension_validation_handler(app) -> None:
                 },
                 status_code=422,
             )
-        if not operation.startswith("extensions_"):
+        prefix = next(
+            (value for value in _REDACTED_OPERATION_PREFIXES if operation.startswith(value)),
+            None,
+        )
+        if prefix is None:
             return await previous(request, error)
+        message = (
+            "Channel input is invalid"
+            if prefix.startswith("channels_")
+            else "Extension input is invalid"
+        )
         return JSONResponse(
             {
                 "success": False,
-                "message": "Extension input is invalid",
+                "message": message,
                 "error": {"code": "invalid_request"},
                 "status_code": 422,
             },

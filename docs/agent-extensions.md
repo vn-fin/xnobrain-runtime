@@ -17,6 +17,32 @@ The Plugins destination is `/plugins?agent=<id>&tab=catalog|installed|hooks`.
 `panel=tools` opens per-agent capabilities on the existing agent route. Source
 and UI are in separate repositories; no React source belongs in Runtime.
 
+## Private plugin artifact authority
+
+Control owns plugin egress connections and credentials. Before storing one, it
+calls the private, hidden Runtime route
+`POST /xnobrain/api/runtime/v1/internal/plugin-artifact/authority` with only
+`{agent_id, plugin, platform, artifact_digest}` and the verified personal actor
+on the private transport. Runtime proves the target agent ownership, the actual
+approved artifact, and the optional `plugin-egress-v1` manifest declaration; it
+never accepts hosts, paths, rules, tenant/owner/workspace values, or secrets
+from the request.
+
+Standalone plugins must be installed, enabled, explicitly approved, and backed
+by a `COMPLETED`, non-dangerous scan. Both the inventory/scan record digest and
+the approval digest must equal the current bounded tree digest; this prevents a
+stale scan record from authorizing newer bytes. `caution` findings remain
+allowed exactly as in execution admission, while dangerous/incomplete scans,
+pending publication/MCP recovery, and tool-override entries fail closed. The
+optional `egress` declaration is validated by package admission/scan before
+approval. The built-in Zalo Bot is proven from the actual engine-bundled platform
+path and manifest, with Control retaining its fixed rule set and no fabricated
+per-agent approval. The route is read-only: it never executes plugin code,
+cleans caches, writes approval/owner state, or returns paths, file content, or
+credentials. `ChannelState.plugin_artifact` exposes the same read-only built-in
+digest as display metadata, not authority. See
+[`api.md`](api.md#private-plugin-artifact-authority).
+
 ## Catalog compatibility
 
 The independent catalog covers all 31 referenced Openbot entries. Openbot is a
@@ -218,6 +244,48 @@ An install or scan operation that encounters one reports the stable
 manifest the pinned loader cannot parse, or an unrecognized kind, remains
 `plugin_manifest_invalid`. These checks classify manifests; they do not sandbox
 plugin Python, so the scanner remains a review aid.
+
+### Forbidden native registrations
+
+Third-party user and project plugins may not call these pinned Hermes context
+methods:
+
+- `register_middleware`
+- `register_approval_transport`
+- `register_redaction_patterns`
+- `register_secret_source`
+- `register_dashboard_auth_provider`
+
+For an otherwise complete native package, the scan performs a bounded,
+non-executing AST review of `.py` files for explicit `ctx.<method>(...)` calls
+and reports `plugin_capability_forbidden` with the fixed message `Plugin uses a
+forbidden registration capability`. No plugin module is imported and no
+`register()` is called during scan. The scan never needs execution authority,
+and an unapproved artifact cannot cause import/register side effects.
+
+The enforcing policy runs when an approved plugin is loaded: a per-manager
+module facade removes those five methods from the plugin's context before its
+`register()` runs. The same facade is used by native turns, the one-shot
+`capacity_cli` and `worker_cli` launchers, and the gateway launcher. The
+Runtime-owned shell agent launcher routes both managed and source/native
+branches through `capacity_cli` before native discovery; its admission hook is
+a no-op when no workspace is configured. `capacity_cli` imports the pinned main
+first so its own `-p`/`--profile`/sticky-active-profile selector determines
+`HERMES_HOME`, then bootstraps that selected manager before the first discovery.
+A violation unloads the plugin and reports `plugin_capability_forbidden`; the
+artifact digest and approval checks still run first. Normal `register_tool`, `register_hook`, `register_command`
+and `register_skill` plugins are unchanged. Bundled plugins and byte-verified
+required XNOBrain plugins are exempt; an entry-point, project, unknown-source,
+or same-named-but-different-bytes plugin is not.
+
+The AST review is a review aid, not completeness. Aliased contexts, dynamically
+computed calls, and forbidden calls hidden in imported helpers are only known at
+approved load time, where the mediated context guard enforces them. Invoking the
+raw pinned engine directly, outside every Runtime launcher above, is outside
+this policy. This is also not isolation: native plugin Python is still
+executable and can import modules, open sockets, or reach engine internals
+without using `ctx`. The network and filesystem boundary remains plan 017
+Phase 2.
 
 Shell hooks are created inert. Approval and enable are separate actions. The
 engine's valid shell events and maximum timeout (300 seconds) are authoritative.
@@ -438,6 +506,110 @@ Custom HTTP MCP entries may store `xnobrain_connection_id`. The settings UI
 moves literal header values to Control before saving that ID. Runtime keeps the
 displayed upstream URL and ID, rebuilds the proxy URL for chat, and drops
 headers during sync. Stdio entries remain unchanged.
+
+## Connect card from Big Brother chat
+
+Big Brother signed runs expose the read-only `xnobrain_integration_connect` tool
+(toolset `xnobrain_integration_connect`). It accepts `kind`
+(`catalog_mcp`, `plugin_mcp`, `custom_mcp`, or `channel`), an optional target
+`agent_id` (default `big-brother`), the matching `catalog_id` or `plugin_id` +
+`server_name`, an optional public HTTPS `url` for `custom_mcp`, and an optional
+`reason`. For `channel`, it also accepts `platform` (`zalo` or `zalo_bot`) and
+no MCP fields. It has no field for headers, keys, tokens, environment, QR
+callback values, or other secrets, and it never installs, enables a channel,
+reads or saves channel credentials, or changes settings. It validates the target
+agent, the catalog entry or installed plugin MCP server, the custom URL, or the
+owned Personal channel target, then returns the connect request plus an
+instruction to finish credentials in the card. For `catalog_mcp`, Runtime
+fetches the plugin catalog from Control's internal
+`/xnobrain/api/control/internal/v1/plugins/catalog` endpoint using the run's
+scoped MCP grant and checks Runtime's own `ExtensionsService.capabilities()` for
+engine MCP isolation support. If Control's catalog cannot be reached or the
+grant is missing, the tool fails closed with `catalog_unavailable` without
+leaking the grant.
+
+The first web channel connect does not require an existing `owner.json` or an
+already-enabled channel. A verified signed Personal principal is checked
+read-only against the durable profile marker and any existing channel owner;
+Runtime returns the agent profile without creating an owner binding, enabling a
+channel, or writing config/`.env`. Foreign subject/tenant/org values fail
+closed. Later configuration still writes the verified owner on enable/patch.
+
+Zalo-hosted Big Brother runs use an explicit typed read-only `HostAuthority`
+tied to the persisted channel owner, exact agent, and source platform; it can
+request only the same owner's channel connect target and cannot authorize
+MCP/extension management. Arbitrary mappings, duck-typed objects, and
+caller-provided `_channel_host_authority` payloads are rejected; the internal
+authority is injected only by the verified channel-turn service and is not
+persisted in the run record. Verified web runs still require a genuine signed
+`TrustedRequestContext`. The channel payload derives display name and
+`auth_kind` on the server (`qr` for Zalo Personal, `api_key` for Zalo Bot);
+model-provided URLs and MCP fields are rejected.
+
+The tool result becomes a live event after a successful `tool.completed`:
+
+```json
+{
+  "event": "integration.connect_requested",
+  "run_id": "run_...",
+  "timestamp": 1793950000.0,
+  "tool_call_id": "call_...",
+  "request": {
+    "id": "6f1c...",
+    "kind": "catalog_mcp",
+    "agent_id": "big-brother",
+    "display_name": "Notion",
+    "auth_kind": "oauth",
+    "catalog_id": "notion",
+    "recipe_revision": 2,
+    "reason": "You asked to connect Notion."
+  }
+}
+```
+
+A channel request uses a reduced, secret-free shape:
+
+```json
+{
+  "event": "integration.connect_requested",
+  "request": {
+    "id": "6f1c...",
+    "kind": "channel",
+    "agent_id": "big-brother",
+    "display_name": "Zalo Bot",
+    "auth_kind": "api_key",
+    "platform": "zalo_bot",
+    "reason": "Connect this channel."
+  }
+}
+```
+
+The same JSON is in the stored tool message so history replay rebuilds the
+card without new persistence. Malformed or failed results emit nothing. Gateway
+turns cannot render a React card: the Runtime drains this event and returns a
+plain instruction to finish in the owned web conversation. It never uses
+`RUNTIME_CONTROL_URL`, a model-provided URL, or an invented hostname, and it
+never asks for a token or QR callback value in Zalo. When no authoritative
+public UI origin is configured, no link is fabricated.
+
+After a completed Big Brother reply, Runtime makes one small side model call
+(bounded to 3 seconds) and may emit up to three suggested next user messages
+just before `run.completed`:
+
+```json
+{
+  "event": "run.suggestions",
+  "run_id": "run_...",
+  "timestamp": 1793950001.0,
+  "suggestions": ["Connect Google Drive too", "Show my installed plugins"]
+}
+```
+
+Suggestions are one line, at most 80 characters, deduplicated, and not
+persisted. Timeout, error, or empty output emits nothing. The event is sent
+just before `run.completed` because the durable-run relay stops appending
+events after a terminal status; that ordering is what lets suggestions reach
+the UI.
 
 ## XNO-hosted platform MCP
 

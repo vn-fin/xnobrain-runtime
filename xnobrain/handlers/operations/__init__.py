@@ -7,6 +7,7 @@ from .agent_projects import operations as agent_projects_operations
 from .agents import operations as agents_operations
 from .analytics import operations as analytics_operations
 from .automation import operations as automation_operations
+from .channels import operations as channels_operations
 from .checkpoints import operations as checkpoints_operations
 from .conversations import operations as conversations_operations
 from .custom_page import operations as custom_page_operations
@@ -20,12 +21,14 @@ from .organization_connections import operations as organization_connections_ope
 from .organization_team_executions import operations as organization_team_executions_operations
 from .personal_delegated_executions import operations as personal_delegated_executions_operations
 from .personal_resource_definitions import operations as personal_resource_definitions_operations
+from .plugin_artifact import operations as plugin_artifact_operations
 from .portability import operations as portability_operations
 from .providers import operations as providers_operations
 from .runtime_updates import operations as runtime_updates_operations
 from .sandboxes import operations as sandboxes_operations
 from .skill_doctor import operations as skill_doctor_operations
 from .skill_optimizations import operations as skill_optimizations_operations
+from .source_owner import operations as source_owner_operations
 from .system import operations as system_operations
 from .team_room_workspace import operations as team_room_workspace_operations
 from .team_rooms import operations as team_room_operations
@@ -43,6 +46,7 @@ OPERATION_GROUPS = (
     agents_operations,
     analytics_operations,
     automation_operations,
+    channels_operations,
     checkpoints_operations,
     conversations_operations,
     kanban_operations,
@@ -52,6 +56,7 @@ OPERATION_GROUPS = (
     organization_team_executions_operations,
     personal_resource_definitions_operations,
     personal_delegated_executions_operations,
+    plugin_artifact_operations,
     marketplace_operations,
     hosted_operations,
     mcp_operations,
@@ -61,6 +66,7 @@ OPERATION_GROUPS = (
     sandboxes_operations,
     skill_doctor_operations,
     skill_optimizations_operations,
+    source_owner_operations,
     system_operations,
     team_room_workspace_operations,
     team_room_operations,

@@ -36,6 +36,7 @@ from ..feature_flags import (
     enabled as feature_enabled,
 )
 from .base import ServiceError
+from .conversation_authority import HostAuthority
 from .conversation_failure import conversation_failure
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "timed_out", "cancelled"})
@@ -110,6 +111,8 @@ class ConversationRunService:
         dispatch_guard=None,
         custom_page_schedule: str | None = None,
         ui_assistance: dict | None = None,
+        mcp_grant: str = "",
+        host_authority: HostAuthority | None = None,
         execution_id: str | None = None,
         room_authorize=None,
     ) -> dict[str, Any]:
@@ -130,6 +133,13 @@ class ConversationRunService:
         self.agents.get_conversation(agent_id, conversation_id)
         context = dict(ownership_context or {})
         signed = bool(getattr(trusted_context, "subject", ""))
+        host = None if signed else host_authority
+        if host is not None and not isinstance(host, HostAuthority):
+            raise ServiceError(
+                "host authority is invalid",
+                status=403,
+                code="conversation_owner_forbidden",
+            )
 
         def require_current_binding():
             if signed:
@@ -142,6 +152,16 @@ class ConversationRunService:
                     trusted_context,
                     active=True,
                     expected=context,
+                )
+            elif host is not None:
+                from .conversation_authority import require_host_binding
+
+                require_host_binding(
+                    self.repository,
+                    agent_id,
+                    conversation_id,
+                    host,
+                    active=True,
                 )
 
         require_current_binding()
@@ -248,6 +268,15 @@ class ConversationRunService:
                 from .conversation_authority import principal_matches
 
                 if not principal_matches(existing, trusted_context):
+                    raise ServiceError(
+                        "Run identity is unavailable",
+                        status=403,
+                        code="conversation_owner_forbidden",
+                    )
+            elif host is not None:
+                from .conversation_authority import host_principal_matches
+
+                if not host_principal_matches(existing, host):
                     raise ServiceError(
                         "Run identity is unavailable",
                         status=403,
@@ -383,8 +412,12 @@ class ConversationRunService:
                 "custom_page_schedule": custom_page_schedule,
                 "ui_assistance": ui_assistance,
                 "id": run_id,
-                "actor_user_id": trusted_context.subject if signed else None,
-                "actor_tenant_id": trusted_context.tenant_id if signed else None,
+                "actor_user_id": (
+                    trusted_context.subject if signed else getattr(host, "subject", None)
+                ),
+                "actor_tenant_id": (
+                    trusted_context.tenant_id if signed else getattr(host, "tenant_id", None)
+                ),
                 "agent_id": str(agent_id),
                 "conversation_id": str(conversation_id),
                 "status": "queued",
@@ -431,6 +464,8 @@ class ConversationRunService:
                     "capabilities": list(capabilities),
                 },
             }
+            if host is not None:
+                record["channel_platform"] = host.platform
             payload = dict(body)
             payload["image_paths"] = image_paths
             payload.pop("_agent_maker_principal", None)
@@ -444,6 +479,9 @@ class ConversationRunService:
             payload.pop("_reasoning_snapshot", None)
             if reasoning is not None:
                 payload["_reasoning_snapshot"] = reasoning
+            # Host authority is never accepted from the request body.
+            payload.pop("_channel_host_authority", None)
+            payload.pop("_channel_host_authority_data", None)
             payload.pop("attachment", None)
             payload.pop("attachments", None)
             payload["input"] = runner_message
@@ -457,12 +495,18 @@ class ConversationRunService:
                 payload["_ui_assistance"] = ui_assistance
             payload["conversation_id"] = str(conversation_id)
             payload["ownership_context"] = context
-            # This field is host-owned and remains in memory, outside the run record.
+            # These fields are host-owned and remain in memory, outside the run
+            # record. A channel turn supplies its grant explicitly because it
+            # has no signed TrustedRequestContext.
             payload.pop("_xno_data_grant", None)
             payload.pop("_mcp_grant", None)
             if signed:
                 payload["_xno_data_grant"] = getattr(trusted_context, "xno_data_grant", "")
                 payload["_mcp_grant"] = getattr(trusted_context, "mcp_grant", "")
+            if mcp_grant:
+                payload["_mcp_grant"] = mcp_grant
+            if host is not None:
+                payload["_channel_host_authority"] = host
 
             if (
                 context.get("owner_kind") == "personal"

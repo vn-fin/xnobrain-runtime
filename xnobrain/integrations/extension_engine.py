@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from . import plugin_registration_policy
 from .control_mcp import is_control_proxy, organization_platform_servers, proxy_url
 from .extension_policy import (
     MANAGED_MCP_KEY,
@@ -45,6 +46,7 @@ from .extension_policy import (
     validate_profile_extensions,
 )
 from .hermes_support import AgentAPIError
+from .plugin_artifacts import PluginArtifactError, canonical_egress
 from .plugin_formats import (
     PORTABLE,
     detect_plugin_format,
@@ -77,6 +79,7 @@ def refresh_profile_plugins(profile: Path) -> None:
     with _PLUGIN_REFRESH_LOCK, profile_context(profile):
         manager = get_plugin_manager()
         if _PLUGIN_GENERATIONS.get(home) != generation:
+            plugin_registration_policy.bootstrap(manager)
             manager.discover_and_load(force=True)
             _PLUGIN_GENERATIONS[home] = generation
         _sync_profile_shell_hooks(manager, read_config(profile))
@@ -354,6 +357,11 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
         complete = _check_portable_package(path, findings) and complete
     else:
         complete = _check_native_package(path) and complete
+    if package_format != PORTABLE and plugin_registration_policy.static_forbidden_calls(path):
+        fail(
+            plugin_registration_policy.FORBIDDEN_MESSAGE,
+            "plugin_capability_forbidden",
+        )
     dangerous = any(item["severity"] in {"critical", "high"} for item in findings)
     verdict = "dangerous" if dangerous else "caution" if findings else "safe"
     return {
@@ -444,6 +452,11 @@ def _check_native_package(path: Path) -> bool:
             )
         else:
             fail("Plugin manifest is invalid", "plugin_manifest_invalid")
+        if "egress" in manifest:
+            try:
+                canonical_egress(manifest.get("egress"))
+            except PluginArtifactError:
+                fail("Plugin egress declaration is invalid", "plugin_egress_invalid")
         if (
             manifest.get("dependencies")
             or manifest.get("requires_packages")
@@ -773,6 +786,11 @@ _CHILD_ERRORS = {
         "This plugin kind is unsupported; only standalone plugins can be installed",
         409,
     ),
+    "plugin_capability_forbidden": (
+        plugin_registration_policy.FORBIDDEN_MESSAGE,
+        409,
+    ),
+    "plugin_egress_invalid": ("Plugin egress declaration is invalid", 409),
     "invalid_path": ("Unsafe extension storage", 409),
     "plugin_unsafe": ("Plugin artifact is unsafe", 409),
     "plugin_scan_incomplete": ("Plugin exceeds scan limits", 409),

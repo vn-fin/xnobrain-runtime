@@ -6,6 +6,7 @@ from fastapi import Body, Request
 from fastapi.responses import Response
 
 from ..feature_flags import (
+    FEATURE_AGENT_CHANNELS,
     FEATURE_AGENT_CUSTOM_PAGE,
     FEATURE_AGENT_EXTENSIONS,
     FEATURE_AGENT_PORTABILITY,
@@ -23,6 +24,7 @@ from . import (
     agents,
     analytics,
     automation,
+    channels,
     checkpoints,
     conversations,
     custom_page,
@@ -37,6 +39,7 @@ from . import (
     organization_team_executions,
     personal_delegated_executions,
     personal_resource_definitions,
+    plugin_artifact,
     portability,
     providers,
     runtime_updates,
@@ -44,6 +47,7 @@ from . import (
     skill_community,
     skill_doctor,
     skill_optimizations,
+    source_owner,
     system,
     team_room_workspace,
     team_rooms,
@@ -59,6 +63,7 @@ BASE_ROUTE_GROUPS = (
     time_control.ROUTES,
     runtime_updates.ROUTES,
     events.ROUTES,
+    source_owner.ROUTES,
     agents.ROUTES,
     agent_api.ROUTES,
     agent_blueprints.ROUTES,
@@ -71,6 +76,7 @@ BASE_ROUTE_GROUPS = (
     organization_team_executions.ROUTES,
     personal_resource_definitions.ROUTES,
     personal_delegated_executions.ROUTES,
+    plugin_artifact.ROUTES,
     marketplace.ROUTES,
     hosted.ROUTES,
     conversations.ROUTES,
@@ -96,6 +102,8 @@ def route_groups() -> tuple[tuple[Route, ...], ...]:
         optional += (ui_composition.ROUTES,)
     if feature_enabled(FEATURE_AGENT_EXTENSIONS):
         optional += (extensions.ROUTES,)
+    if feature_enabled(FEATURE_AGENT_CHANNELS):
+        optional += (channels.ROUTES,)
     if feature_enabled(FEATURE_TEAM_ROOM_CONVERSATIONS):
         optional += (team_rooms.ROUTES, team_room_workspace.ROUTES)
     groups = optional + BASE_ROUTE_GROUPS

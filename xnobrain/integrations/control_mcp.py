@@ -8,10 +8,13 @@ dials the exact Control route rebuilt here and never a URL stored in a profile.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import uuid
 from typing import Any
+
+import httpx
 
 from .. import feature_flags
 
@@ -21,6 +24,9 @@ PLATFORM_KEY = "xnobrain_platform_id"
 XNO_FINANCIAL_STATEMENTS = "xno-financial-statements"
 PLATFORM_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 _PROXY_PATH = "/xnobrain/api/control/internal/v1/mcp"
+_CATALOG_PATH = "/xnobrain/api/control/internal/v1/plugins/catalog"
+_MAX_CATALOG_BYTES = 4 * 1024 * 1024
+_CATALOG_UNAVAILABLE_MESSAGE = "Control plugin catalog is unavailable"
 
 
 def is_control_proxy(config: Any) -> bool:
@@ -75,3 +81,42 @@ def organization_platform_servers() -> dict[str, dict[str, str]]:
     if not feature_flags.enabled(feature_flags.FEATURE_XNO_MCP) or not control_url():
         return {}
     return {f"xnobrain-{XNO_FINANCIAL_STATEMENTS}": platform_server(XNO_FINANCIAL_STATEMENTS)}
+
+
+def fetch_catalog(grant: str) -> dict[str, Any]:
+    """Fetch the Control-owned plugin catalog using a scoped personal MCP grant."""
+    base = control_url()
+    token = str(grant or "").strip() if isinstance(grant, str) else ""
+    if not base or not token:
+        raise ValueError(_CATALOG_UNAVAILABLE_MESSAGE)
+
+    url = f"{base}{_CATALOG_PATH}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    try:
+        with httpx.Client(
+            timeout=10.0,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            with client.stream("GET", url, headers=headers) as response:
+                if response.status_code != 200:
+                    raise ValueError(_CATALOG_UNAVAILABLE_MESSAGE)
+                declared = response.headers.get("content-length", "")
+                if declared.isdecimal() and int(declared) > _MAX_CATALOG_BYTES:
+                    raise ValueError(_CATALOG_UNAVAILABLE_MESSAGE)
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > _MAX_CATALOG_BYTES:
+                        raise ValueError(_CATALOG_UNAVAILABLE_MESSAGE)
+        payload = json.loads(bytes(raw).decode("utf-8"))
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError):
+        raise ValueError(_CATALOG_UNAVAILABLE_MESSAGE) from None
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError(_CATALOG_UNAVAILABLE_MESSAGE)
+    return data

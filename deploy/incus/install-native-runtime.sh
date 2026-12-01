@@ -62,6 +62,39 @@ runuser -u "$service_user" -- env \
   bash -c 'cd "$1" && exec bash "$1/scripts/install-linux.sh" --skip-browser' \
   xnobrain-installer "$install_root"
 
+# Bundled Hermes platform plugin. Copy it into the installed Hermes tree and
+# install bridge dependencies now; the runtime never runs npm on startup.
+hermes_dir="$install_root/.tools/hermes-agent"
+zalo_source="$install_root/runtime/hermes-plugins/platforms/zalo"
+if [[ -d "$hermes_dir/plugins/platforms" && -d "$zalo_source" ]]; then
+  rm -rf "$hermes_dir/plugins/platforms/zalo"
+  cp -a "$zalo_source" "$hermes_dir/plugins/platforms/zalo"
+  npm_bin=""
+  if [[ -x "$install_root/.tools/node/bin/npm" ]]; then
+    npm_bin="$install_root/.tools/node/bin/npm"
+  elif command -v npm >/dev/null 2>&1; then
+    npm_bin="$(command -v npm)"
+  fi
+  if [[ -z "$npm_bin" ]]; then
+    echo "npm is required to install the bundled Zalo bridge dependencies." >&2
+    exit 1
+  fi
+  (
+    cd "$hermes_dir/plugins/platforms/zalo/bridge"
+    "$npm_bin" ci --omit=dev --no-audit --no-fund
+  )
+  chown -R "$service_user:$service_user" "$hermes_dir/plugins/platforms/zalo"
+fi
+
+# Bundled Zalo Bot platform plugin. It has no bridge dependencies, so only the
+# plugin tree is copied into the installed Hermes tree.
+zalo_bot_source="$install_root/runtime/hermes-plugins/platforms/zalo_bot"
+if [[ -d "$hermes_dir/plugins/platforms" && -d "$zalo_bot_source" ]]; then
+  rm -rf "$hermes_dir/plugins/platforms/zalo_bot"
+  cp -a "$zalo_bot_source" "$hermes_dir/plugins/platforms/zalo_bot"
+  chown -R "$service_user:$service_user" "$hermes_dir/plugins/platforms/zalo_bot"
+fi
+
 # Keep the Python interpreter inside the immutable application tree. The
 # service user's data home is cleared before publishing the reusable image.
 project_venv="$install_root/.tools/hermes-agent/venv"
@@ -90,6 +123,19 @@ rm -f -- "$sudoers_file"
 trap - EXIT
 
 "$install_root/scripts/install-systemd-services.sh"
+
+# The native workspace gateway needs the same root-owned launcher the container
+# image installs, plus its own unit next to xnobrain-api.service. Install it
+# here because the shared systemd installer's unit list is container-oriented.
+install -o root -g root -m 0755 \
+  "$install_root/runtime/gateway-entrypoint.sh" \
+  /usr/local/bin/xnobrain-gateway-entrypoint
+install -m 0644 \
+  "$install_root/deploy/systemd/xnobrain-gateway.service" \
+  /etc/systemd/system/xnobrain-gateway.service
+systemctl daemon-reload
+systemctl enable xnobrain-gateway.service
+
 sed -i \
   -e "s|^RUNTIME_HERMES_HOME=.*|RUNTIME_HERMES_HOME=$root_profile|" \
   -e "s|^RUNTIME_DATA_DIR=.*|RUNTIME_DATA_DIR=$data_root/xnobrain|" \

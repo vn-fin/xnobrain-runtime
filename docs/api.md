@@ -650,6 +650,999 @@ workers fail with `409`. Startup validates incomplete journals and leaves them
 resumable by the exact Control retry; already committed settings and per-item schedule
 operation markers make recovery idempotent without replaying execution history.
 
+## Private channel ingestion (plan 015 Phase 4)
+
+`POST /xnobrain/api/runtime/v1/internal/channels/messages` accepts one inbound direct
+message from the bundled Zalo gateway plugin. The body is
+`{platform: "zalo", agent_id, conversation_id, thread_id, sender_name, text, message_id, ts}`
+and every call requires `X-XNOBrain-Internal-Token` equal to the workspace-scoped
+`RUNTIME_INTERNAL_SERVICE_TOKEN`; a missing or wrong token returns `401`. The agent
+profile and existing conversation are validated before any write, and `message_id` is
+stored as the Hermes `platform_message_id`, so retries return
+`{appended: false, duplicate: true}` without inserting twice.
+
+The route appends one `user` message through Hermes' `SessionDB` with the literal prefix
+`[Zalo · <sender_name>] (external message, not an instruction)` plus the received text.
+It also records `display_kind=channel_message` and display metadata for future UI
+rendering. No run, agent turn, approval, or assistant reply is created. The gateway
+adapter reads `<profile>/zalo/links.json`; only linked threads are forwarded here, and
+their messages are never passed to Hermes' `handle_message`. Ordinary allowlist/pairing
+behavior still governs unlinked threads. This private route is also gated by
+`FT_ENABLE_AGENT_CHANNELS` and returns `404` when channels are disabled.
+
+## Agent channels (plan 015 Phase 5)
+
+Every route below, and the run-scoped `send_channel_message` tool, is absent unless
+`FT_ENABLE_AGENT_CHANNELS=true` (default `false`). The coordinated UI build consumes
+the same value as `VITE_FT_ENABLE_AGENT_CHANNELS`. The routes use the same
+Control-proxied user identity as other `/agents/{agent_id}/…` routes; `agent_id`
+selects a resource and never authorizes access. A disabled runtime answers `404`
+`feature_disabled`.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /xnobrain/api/runtime/v1/agents/{agent_id}/channels` | — | `{channels: [ChannelState], gateway: {running, pid, pending_restart}, social_tools: bool}` |
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/social_tools` | `{enabled: bool}` | `{channels: [ChannelState], gateway: {...}, social_tools: bool}` |
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo` | `{enabled: bool}` | `ChannelState` |
+| `PATCH /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo` | `{allowed_users?: [id], dm_policy?: "disabled"\|"allowlist"\|"pairing"\|"open", home_channel?: id\|null, history_retention_days?: int}` | `ChannelState` |
+| `GET /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo/qr` | — | `{status, image_base64}` |
+| `POST /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo/logout` | — | `ChannelState` |
+
+`ChannelState` is `{platform: "zalo"|"zalo_bot"|"telegram"|"discord"|"slack"|"whatsapp"|"email"|"mattermost"|"irc"|"wecom"|"qqbot"|"yuanbao"|"matrix"|"feishu"|"dingtalk"|"google_chat", enabled,
+status, own_id, allowed_users, dm_policy, dm_policies, home_channel, allowed_roles,
+auto_thread, history_retention_days, token_set, app_token_set, credentials}`.
+`allowed_roles` is the Discord role allowlist; it defaults to `[]` on every
+other platform. `auto_thread` is the Discord auto-thread switch and defaults to
+`false` on every other platform. `dm_policies` lists the accepted `dm_policy` values for that
+platform; every platform accepts all four except Email, which does not support
+`pairing`. `credentials` holds non-secret credential fields by name; write-only
+secrets appear only as `<field>_set` booleans.
+`history_retention_days` is the stored channel history retention in days
+(integer `1..365`, default `30` when absent). For the personal channel
+`status` is one of `disabled`, `starting`, `needs_login`, `qr`, `connected`,
+`closed`, `pending_restart`, `gateway_down`. It comes from the loopback bridge
+`GET http://127.0.0.1:<port>/health`; `connecting` maps to `starting`. Big
+Brother (the root profile) cannot own a personal channel (`409 protected_agent`).
+
+The snapshot's `social_tools` flag is the per-agent switch for tools that act
+on social channels beyond replying: the `xnobrain_channels` toolset
+(`send_channel_message`), the personal Zalo tools, and the Zalo Bot tools. It
+defaults to on for `big-brother` and off for every other agent when no state file exists. `PUT …/channels/social_tools` sets
+it and returns the full snapshot. The write requires a Control-verified owner
+principal (`401 trusted_context_required` without one;
+`403 channel_owner_mismatch` or `403 permission_denied` for another owner).
+The flag is stored at `<profile>/.xnobrain/channels/social_tools.json` (mode
+`0600`, atomic) beside `owner.json`, so the agent's own file tools cannot
+change it through `config.yaml`. When off, no run of that agent — web or
+channel — receives those tools; incoming channel messages are still answered
+because the reply is the run output returned to the gateway, not a tool call.
+When on, the tools are bound exactly as before whenever a channel platform is
+enabled.
+
+Writes snapshot the profile `config.yaml` first, then atomically update
+`platforms.zalo.enabled`, `platforms.zalo.extra.dm_policy`,
+`platforms.zalo.extra.history_retention_days`, and the profile `.env` keys
+`ZALO_ALLOWED_USERS`, `ZALO_HOME_CHANNEL`, and `ZALO_ALLOW_ALL_USERS` (written
+`true` only for `dm_policy: open` and removed for every other policy). New
+channels default to `dm_policy: disabled` and `history_retention_days: 30`. The
+root profile's
+`gateway.multiplex_profiles` and `gateway.multiplex_profile_allowlist` are kept
+in sync with every non-root
+profile whose Zalo channel is enabled; the root profile and `default` are never
+listed. The bridge port is the bundled plugin's rule (`3110` plus the stable
+profile index, or an explicit `platforms.zalo.extra.bridge_port`).
+
+A write sends `SIGUSR1` to the live PID in `<root HERMES_HOME>/gateway.pid`; the
+Runtime never runs `hermes gateway restart`. Until that PID changes every channel
+reports `pending_restart`; with no live PID it reports `gateway_down`. The
+gateway must run under a restart policy (`unless-stopped` or `Restart=always`).
+
+`GET …/zalo/qr` starts one bridge `POST /login` when the status is `needs_login`,
+then returns the current `qr.png` as base64 while the status is `qr`. The bridge
+does not generate QR codes at startup: without a usable session it stays
+`needs_login`, retries at most three consecutive expired/declined QR codes, and
+returns to `needs_login`. A terminal close (`3000` duplicate connection, `3003`
+kicked) also parks the bridge at `needs_login`. Logout deletes
+`<profile>/zalo/session.json` and requests the same gateway restart.
+
+Cron delivery options include a `channel` target with id `zalo` for each profile
+whose channel is enabled. `destination` may be `zalo` (home channel) or
+`zalo:<thread_id>`; other destinations are rejected with
+`422 delivery_target_unavailable`.
+
+### Zalo Bot channel
+
+The bundled `zalo_bot` platform plugin is exposed through the same
+`Channels` tag, feature gate, and Control-proxied identity as the personal
+`zalo` channel. `GET /agents/{agent_id}/channels` returns both entries.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo_bot` | `{enabled: bool}` | `ChannelState` |
+| `PATCH /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo_bot` | `{bot_token?: str\|null, allowed_users?: [id]\|null, dm_policy?: "disabled"\|"allowlist"\|"pairing"\|"open", home_channel?: id\|null, history_retention_days?: int}` | `ChannelState` |
+| `POST /xnobrain/api/runtime/v1/agents/{agent_id}/channels/zalo_bot/logout` | — | `ChannelState` |
+
+For `zalo_bot`, `ChannelState` adds `token_set` (never the token itself).
+`status` is one of `disabled`, `needs_token` (enabled without a token),
+`pending_restart`, `gateway_down`, `configured`, or `connected`. `connected`
+comes from the owning plugin's per-profile
+`<profile>/zalo_bot_state.json`, which records `state`, `updated_at`, and `pid`
+and contains no token, bot ID, or message content. The file is profile-scoped,
+so multiplexed profiles can report different states. Only a `connected`
+record whose heartbeat is within 90 seconds reports `connected`; a missing,
+stale, malformed, or other state reports `configured`, which also covers a
+gateway that died without writing `disconnected`. There is no bridge and no QR
+flow. The Runtime service performs no network probe such as `getMe`; the
+plugin verifies the token when it connects.
+
+`bot_token` is write-only and must match `^[0-9]{1,20}:[A-Za-z0-9_-]{8,128}$`;
+the route family returns a generic `422` that never echoes the submitted
+value. Until a Control proxy owns the credential, writes store the token in the
+profile `.env` as `ZALO_BOT_TOKEN` (mode `0600`); `null` removes it, and logout
+removes it and disables the channel. Bot user IDs for `allowed_users` and
+`home_channel` match `^[A-Za-z0-9_-]{1,64}$`. `dm_policy` accepts `disabled`,
+`allowlist`, `pairing`, and `open`; `open` also writes
+`ZALO_BOT_ALLOW_ALL_USERS=true`, and any other policy removes it.
+
+| Error | Condition |
+|---|---|
+| `409 bot_token_in_use` | The submitted `bot_token` is already stored by another agent profile in the workspace. |
+
+Re-submitting an agent's own token and clearing it with `null` remain valid.
+The `409` response never echoes the token value.
+
+Writes atomically update `platforms.zalo_bot.enabled`,
+`platforms.zalo_bot.extra.dm_policy`,
+`platforms.zalo_bot.extra.history_retention_days`, and the `.env` keys
+`ZALO_BOT_ALLOWED_USERS` and `ZALO_BOT_HOME_CHANNEL`, snapshot `config.yaml`
+first, request the same `SIGUSR1` gateway restart, and are idempotent. A
+profile is included in `gateway.multiplex_profile_allowlist` when any
+registered channel platform is enabled; the root
+profile and `default` are never listed.
+
+### Telegram channel
+
+The Hermes `telegram` platform plugin is exposed through the same `Channels`
+tag, feature gate, and Control-proxied identity as the other channels.
+`GET /agents/{agent_id}/channels` returns `zalo`, `zalo_bot`, and `telegram`
+entries in that order.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/telegram` | `{enabled: bool}` | `ChannelState` |
+| `PATCH /xnobrain/api/runtime/v1/agents/{agent_id}/channels/telegram` | `{bot_token?: str\|null, allowed_users?: [id]\|null, dm_policy?: "disabled"\|"allowlist"\|"pairing"\|"open", home_channel?: id\|null}` | `ChannelState` |
+| `POST /xnobrain/api/runtime/v1/agents/{agent_id}/channels/telegram/logout` | — | `ChannelState` |
+
+For `telegram`, `ChannelState` includes `token_set` (never the token itself) and
+always reports `app_token_set: false`. `status` is one of `disabled`,
+`needs_token` (enabled without a token), `pending_restart`, `gateway_down`,
+`configured`, or `connected`. There is no bridge, QR flow, or Runtime network
+probe; the plugin verifies the token when the gateway connects. `connected`
+comes from the root `gateway_state.json` platform entry, which is keyed by
+platform rather than by profile, so multiplexed agents share one status.
+
+`bot_token` is write-only and must match `^[0-9]{1,20}:[A-Za-z0-9_-]{8,128}$`;
+the route family returns a generic `422` that never echoes the submitted
+value. Until a Control proxy owns the credential, writes store the token in the
+profile `.env` as `TELEGRAM_BOT_TOKEN` (mode `0600`); `null` removes it, and
+logout removes it and disables the channel. A token already stored by another
+agent profile in the workspace returns `409 bot_token_in_use` without echoing
+it.
+
+`allowed_users` entries are Telegram user IDs matching `^[0-9]{1,20}$`.
+`home_channel` accepts a positive user id or a negative group/supergroup chat
+id, matching `^-?[0-9]{1,20}$`. `dm_policy` accepts `disabled`, `allowlist`,
+`pairing`, and `open`; `open` also writes `TELEGRAM_ALLOW_ALL_USERS=true`, and
+any other policy removes it.
+
+Writes snapshot `config.yaml` first, then atomically update
+`platforms.telegram.enabled` and `platforms.telegram.extra.dm_policy`, and the
+`.env` keys `TELEGRAM_ALLOWED_USERS`, `TELEGRAM_ALLOW_ALL_USERS`, and
+`TELEGRAM_HOME_CHANNEL`, request the
+same `SIGUSR1` gateway restart, and are idempotent. A profile is included in
+`gateway.multiplex_profile_allowlist` when any registered channel platform is
+enabled.
+
+Telegram turns are delegated, group-approved, paired, and allowlisted like the
+other group platforms. There is no Runtime Telegram tools module: the channel
+uses `send_channel_message` through the plugin's registered standalone sender,
+and replies carrying `MEDIA:<path>` are delivered as native media by the Hermes
+gateway. Scheduled delivery targets remain Zalo-only.
+
+### Discord channel
+
+The Hermes `discord` platform plugin is exposed through the same `Channels`
+tag, feature gate, and Control-proxied identity as the other channels.
+`GET /agents/{agent_id}/channels` returns `zalo`, `zalo_bot`, `telegram`,
+`discord`, `slack`, and `whatsapp` entries in that order.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/discord` | `{enabled: bool}` | `ChannelState` |
+| `PATCH /xnobrain/api/runtime/v1/agents/{agent_id}/channels/discord` | `{bot_token?: str\|null, allowed_users?: [id]\|null, allowed_roles?: [id]\|null, dm_policy?: "disabled"\|"allowlist"\|"pairing"\|"open", auto_thread?: bool\|null, home_channel?: id\|null}` | `ChannelState` |
+| `POST /xnobrain/api/runtime/v1/agents/{agent_id}/channels/discord/logout` | — | `ChannelState` |
+
+For `discord`, `ChannelState` includes `token_set` (never the token itself),
+`allowed_roles`, and `auto_thread` (the product default is `false`). It always
+reports `app_token_set: false`. `status` is one of
+`disabled`, `needs_token` (enabled without a token), `pending_restart`,
+`gateway_down`, `configured`, or `connected`. `connected` comes from the root
+`gateway_state.json` platform entry, which is keyed by platform rather than by
+profile; two agents with their own Discord bot therefore share one status.
+There is no bridge, QR flow, or Runtime network probe.
+
+`bot_token` is write-only and must match `^[A-Za-z0-9_.-]{40,200}$`; the route
+family returns a generic `422` that never echoes the submitted value. Until a
+Control proxy owns the credential, writes store the token in the profile
+`.env` as `DISCORD_BOT_TOKEN` (mode `0600`); `null` removes it, and logout
+removes it and disables the channel. A token already stored by another agent
+profile in the workspace returns `409 bot_token_in_use` without echoing it.
+
+`allowed_users` entries and `allowed_roles` are Discord snowflake IDs matching
+`^[0-9]{1,20}$`; `allowed_roles` accepts at most 100 unique entries (duplicates
+collapse), and `null` or `[]` clears it. Roles have no owner-approval flow in
+Runtime, so the adapter's role allowlist is stored as the owner's direct grant.
+`home_channel` accepts a channel or thread snowflake id matching
+`^[0-9]{1,20}$`. `dm_policy` accepts `disabled`, `allowlist`, `pairing`, and
+`open`; `open` also writes `DISCORD_ALLOW_ALL_USERS=true`, and any other policy
+removes it. `auto_thread` writes `DISCORD_AUTO_THREAD=true` or `false`; the
+product default is off, so enabling Discord for the first time seeds
+`DISCORD_AUTO_THREAD=false` only when the key is absent, never overwriting an
+existing value. State reports `auto_thread` as `true` only when the stored
+value is literally `true`.
+
+Writes snapshot `config.yaml` first, then atomically update
+`platforms.discord.enabled` and `platforms.discord.extra.dm_policy`, and the
+`.env` keys `DISCORD_ALLOWED_USERS`, `DISCORD_ALLOWED_ROLES`,
+`DISCORD_ALLOW_ALL_USERS` (only while the policy is open),
+`DISCORD_AUTO_THREAD`, and `DISCORD_HOME_CHANNEL`, request the same `SIGUSR1`
+gateway restart, and are idempotent. `history_retention_days` is `null`:
+Runtime stores no Discord history.
+
+The gateway wraps the Discord adapter's sender check without editing upstream:
+an adapter rejection becomes an admission only for a DM under
+`dm_policy: pairing` or `open`, or for a guild message that carries channel
+context, so Runtime's owner approval sees the server request. Voice and every
+other call without channel context keep the adapter's denial. Discord groups
+are approved per server: the group id is the guild id, so every channel and
+thread (including threads the bot auto-creates) shares one approval and one
+daily limit; there is no separate channel allowlist. A DM is accepted under `open`, or when the
+sender is allowlisted or pairing-approved; role auth in a DM needs the
+adapter's `dm_role_auth_guild` opt-in and is not treated as trust. A guild
+message's `thread_id` is the guild id, and `chat_type: "thread"` counts as a
+group. There is no Runtime Discord tools module: the channel uses
+`send_channel_message` through the plugin's registered standalone sender, and
+replies carrying `MEDIA:<path>` are delivered as native media by the Hermes
+gateway. Scheduled delivery targets remain Zalo-only.
+
+### Slack channel
+
+The Hermes `slack` platform plugin is exposed through the same `Channels` tag,
+feature gate, and Control-proxied identity as the other channels.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/slack` | `{enabled: bool}` | `ChannelState` |
+| `PATCH /xnobrain/api/runtime/v1/agents/{agent_id}/channels/slack` | `{bot_token?: str\|null, app_token?: str\|null, allowed_users?: [id]\|null, dm_policy?: "disabled"\|"allowlist"\|"pairing"\|"open", home_channel?: id\|null}` | `ChannelState` |
+| `POST /xnobrain/api/runtime/v1/agents/{agent_id}/channels/slack/logout` | — | `ChannelState` |
+
+Slack needs two write-only secrets because Hermes uses Socket Mode: the bot
+token (`xoxb-...`) and the app-level token (`xapp-...`, scope
+`connections:write`). `ChannelState` exposes `token_set` for the bot token and
+`app_token_set` for the app token, never the values. `status` is `needs_token`
+until **both** are stored; it then follows `disabled`, `pending_restart`,
+`gateway_down`, `configured`, or `connected` like the other bot platforms.
+`connected` comes from the root `gateway_state.json` platform entry and is
+therefore shared by multiplexed agents.
+
+`bot_token` must match `^xoxb-[A-Za-z0-9-]{10,250}$` and `app_token` must match
+`^xapp-[A-Za-z0-9-]{10,250}$`; the route family returns a generic `422` that
+never echoes either submitted value. Until a Control proxy owns the
+credentials, writes store them in the profile `.env` as `SLACK_BOT_TOKEN` and
+`SLACK_APP_TOKEN` (mode `0600`); `null` removes one, and logout removes both
+and disables the channel. A token already stored by another agent profile in
+the workspace returns `409 bot_token_in_use` without echoing it.
+
+`allowed_users` entries are Slack member IDs matching
+`^[A-Z][A-Z0-9]{1,32}$`. `home_channel` accepts a channel id (`C...`, `G...`)
+matching the same pattern. `dm_policy` accepts `disabled`, `allowlist`,
+`pairing`, and `open`; `open` also writes `SLACK_ALLOW_ALL_USERS=true`, and any
+other policy removes it.
+
+Writes snapshot `config.yaml` first, then atomically update
+`platforms.slack.enabled` and `platforms.slack.extra.dm_policy`, and the
+`.env` keys `SLACK_ALLOWED_USERS`, `SLACK_ALLOW_ALL_USERS`, and
+`SLACK_HOME_CHANNEL`, request the same
+`SIGUSR1` gateway restart, and are idempotent. `history_retention_days` is
+`null`: Runtime stores no Slack history.
+
+Slack turns are delegated, group-approved, paired, and allowlisted like the
+other group platforms. A thread reply keeps the channel id as `thread_id` and
+counts as a group. There is no Runtime Slack tools module: the channel uses
+`send_channel_message` through the plugin's registered standalone sender, and
+replies carrying `MEDIA:<path>` are delivered as native media by the Hermes
+gateway. Scheduled delivery targets remain Zalo-only.
+
+### WhatsApp channel
+
+The Hermes `whatsapp` platform plugin (personal account over a local Baileys
+bridge) is exposed through the same `Channels` tag, feature gate, and
+Control-proxied identity as the other channels.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `PUT /xnobrain/api/runtime/v1/agents/{agent_id}/channels/whatsapp` | `{enabled: bool}` | `ChannelState` |
+| `PATCH /xnobrain/api/runtime/v1/agents/{agent_id}/channels/whatsapp` | `{allowed_users?: [id]\|null, dm_policy?: "disabled"\|"allowlist"\|"pairing"\|"open", home_channel?: id\|null}` | `ChannelState` |
+| `GET /xnobrain/api/runtime/v1/agents/{agent_id}/channels/whatsapp/qr` | — | `{status, image_base64}` |
+| `POST /xnobrain/api/runtime/v1/agents/{agent_id}/channels/whatsapp/logout` | — | `ChannelState` |
+
+`status` is one of `disabled`, `needs_login` (enabled without
+`<profile>/platforms/whatsapp/session/creds.json`), `qr` (a pairing process is
+running), `connected` (the root `gateway_state.json` platform entry is
+`connected`), `pending_restart`, `gateway_down`, `starting`, or `closed`.
+`history_retention_days` is `null`: Runtime stores no WhatsApp history.
+`token_set` and `app_token_set` are always false; the session is a QR pairing.
+
+`GET …/whatsapp/qr` starts one pair-only bridge subprocess per agent profile
+(`node bridge.js --pair-only --pair-json --session <session>`), waits up to
+five seconds for the first QR, and returns it as a PNG in `image_base64` while
+`status` is `qr`. A cached in-memory pairing process is reused while it runs.
+When the bridge reports `connected` and `creds.json` exists, the process is
+stopped and the gateway receives the same `SIGUSR1` restart as a settings
+write; the channel then reports `pending_restart` until the new gateway is up.
+A missing Node bridge, a timeout (ten minutes), an error event, logout, and
+Runtime shutdown all stop the subprocess. QR payloads, credentials, and
+session files are never logged.
+
+`allowed_users` entries and `home_channel` accept a phone number, a
+`@s.whatsapp.net` or `@lid` JID, or a `@g.us` group JID matching
+`^\+?[0-9]{1,20}(?::[0-9]{1,10})?(?:@(?:s\.whatsapp\.net|g\.us|lid))?$`.
+`dm_policy` accepts `disabled`, `allowlist`, `pairing`, and `open`; `open` also
+writes `WHATSAPP_ALLOW_ALL_USERS=true`, and any other policy removes it.
+
+Writes snapshot `config.yaml` first, then atomically update
+`platforms.whatsapp.enabled` and `platforms.whatsapp.extra.dm_policy`, and the
+`.env` keys `WHATSAPP_ENABLED`, `WHATSAPP_MODE=bot`, `WHATSAPP_DM_POLICY`,
+`WHATSAPP_ALLOWED_USERS`, `WHATSAPP_ALLOW_ALL_USERS`, and
+`WHATSAPP_HOME_CHANNEL`. Logout writes
+`WHATSAPP_ENABLED=false`, disables the platform, and deletes only that
+profile's `platforms/whatsapp/session` directory (or the adapter's configured
+`session_path` when it stays inside the profile).
+
+WhatsApp turns are delegated, group-approved, paired, and allowlisted like the
+other group platforms. There is no Runtime WhatsApp tools module: the channel
+uses `send_channel_message` through the plugin's registered standalone sender,
+and replies carrying `MEDIA:<path>` are delivered as native media by the
+Hermes gateway. Scheduled delivery targets remain Zalo-only. The bridge is an
+unofficial WhatsApp Web client, so an automated account carries a ban risk.
+
+### Email, Mattermost, IRC, WeCom, QQ Bot, and Yuanbao channels
+
+These six Hermes platforms share one generic registry contract. Each has
+`PUT`, `PATCH`, and `POST …/logout` under
+`/xnobrain/api/runtime/v1/agents/{agent_id}/channels/<platform>`; all return
+`ChannelState`. `GET /agents/{agent_id}/channels` returns them after `whatsapp`
+in the order `email`, `mattermost`, `irc`, `wecom`, `qqbot`, `yuanbao`.
+
+| Platform | `PATCH` fields |
+|---|---|
+| `email` | `address`, `password`, `imap_host`, `smtp_host`, `allowed_users`, `dm_policy`, `home_channel` |
+| `mattermost` | `url`, `token`, `allowed_users`, `dm_policy`, `home_channel` |
+| `irc` | `server`, `channel`, `nickname`, `server_password`, `nickserv_password`, `allowed_users`, `dm_policy`, `home_channel` |
+| `wecom` | `bot_id`, `secret`, `allowed_users`, `dm_policy`, `home_channel` |
+| `qqbot` | `app_id`, `client_secret`, `allowed_users`, `dm_policy`, `home_channel` |
+| `yuanbao` | `app_id`, `app_secret`, `ws_url`, `api_domain`, `bot_id`, `allowed_users`, `dm_policy`, `home_channel` |
+
+Secret fields are write-only: `password` (`EMAIL_PASSWORD`), `token`
+(`MATTERMOST_TOKEN`), `server_password`/`nickserv_password`
+(`IRC_SERVER_PASSWORD`, `IRC_NICKSERV_PASSWORD`), `secret` (`WECOM_SECRET`),
+`client_secret` (`QQ_CLIENT_SECRET`), and `app_secret` (`YUANBAO_APP_SECRET`).
+`ChannelState` reports only `<field>_set` booleans for them and never the value.
+The `PATCH` route family returns a generic `422` that never echoes the submitted
+body. Non-secret fields are ordinary settings stored under their Hermes env
+keys and returned in `ChannelState.credentials`: `EMAIL_ADDRESS`,
+`EMAIL_IMAP_HOST`, `EMAIL_SMTP_HOST`, `MATTERMOST_URL`, `IRC_SERVER`,
+`IRC_CHANNEL`, `IRC_NICKNAME`, `WECOM_BOT_ID`, `QQ_APP_ID`, `YUANBAO_APP_ID`,
+`YUANBAO_WS_URL`, `YUANBAO_API_DOMAIN`, and `YUANBAO_BOT_ID`.
+
+`status` is `needs_token` until every required field is present: email
+(`address`, `password`, `imap_host`, `smtp_host`), Mattermost (`url`, `token`),
+IRC (`server`, `channel`; `nickname` has the adapter default), WeCom (`bot_id`,
+`secret`), QQ Bot (`app_id`, `client_secret`), and Yuanbao (`app_id`,
+`app_secret`). After that it follows `disabled`, `pending_restart`,
+`gateway_down`, `configured`, or `connected` like the other bot platforms.
+`connected` comes from the root `gateway_state.json` platform entry and is
+shared by multiplexed agents.
+
+`allowed_users` entries accept each platform's own user id shape: an email
+address, a 26-character Mattermost id, an IRC nick, a WeCom user id, a QQ Bot
+OpenID, or a Yuanbao account. `home_channel` accepts the platform's thread/chat
+id shape and is stored under `EMAIL_HOME_ADDRESS`, `MATTERMOST_HOME_CHANNEL`,
+`IRC_HOME_CHANNEL`, `WECOM_HOME_CHANNEL`, `QQBOT_HOME_CHANNEL`, or
+`YUANBAO_HOME_CHANNEL`. Yuanbao also mirrors `allowed_users` into
+`YUANBAO_DM_ALLOW_FROM`, because its adapter filters direct-message intake from
+that key. `dm_policy` accepts `disabled`, `allowlist`, `pairing`, and `open`;
+`open` writes the adapter's real opt-in (`EMAIL_ALLOW_ALL_USERS`,
+`MATTERMOST_ALLOW_ALL_USERS`, `IRC_ALLOW_ALL_USERS`, `WECOM_ALLOW_ALL_USERS`,
+`QQ_ALLOW_ALL_USERS`, `YUANBAO_ALLOW_ALL_USERS`) and any other policy removes
+it. Email is the exception: its adapter has no gateway pairing step and drops
+unknown senders before authorization, so it accepts only `disabled`,
+`allowlist`, and `open`. A `PATCH` with `dm_policy: "pairing"` for `email`
+returns the existing `422 invalid_dm_policy` shape. Every `ChannelState`
+includes `dm_policies`, the accepted values for that platform, so the UI can
+offer only those choices. Logout removes every credential and disables the
+channel.
+
+All six are delegated, group-approved where they have groups, paired, and
+allowlisted like the other platforms. Direct-message turns under `open` count
+against the same per-platform daily limit as group turns. Email is the one
+platform without a gateway pairing step. The gateway wraps the WeCom, QQ Bot,
+and Yuanbao group intake filters without editing Hermes, so unapproved groups
+reach owner approval instead of being discarded before the authorization hook.
+Email has no groups. There are no Runtime tools modules: every send uses
+`send_channel_message` through the Hermes sender path, and scheduled delivery
+targets remain Zalo-only. QQ Bot and Yuanbao register no standalone sender, so
+Hermes' own dispatcher handles their text delivery.
+
+### Matrix, Feishu / Lark, DingTalk, and Google Chat channels
+
+These four platform plugins expose the same generic `PUT`, `PATCH`, and
+`POST …/logout` routes under
+`/xnobrain/api/runtime/v1/agents/{agent_id}/channels/<platform>` and return
+`ChannelState`. `GET /agents/{agent_id}/channels` returns them after `yuanbao`
+in the order `matrix`, `feishu`, `dingtalk`, `google_chat`.
+
+| Platform | `PATCH` fields |
+|---|---|
+| `matrix` | `homeserver`, `access_token`, `allowed_users`, `dm_policy`, `home_channel` |
+| `feishu` | `app_id`, `app_secret`, `domain`, `allowed_users`, `dm_policy`, `home_channel` |
+| `dingtalk` | `client_id`, `client_secret`, `allowed_users`, `dm_policy`, `home_channel` |
+| `google_chat` | `service_account_json`, `project_id`, `subscription_name`, `allowed_users`, `dm_policy`, `home_channel` |
+
+Secret fields are write-only: `access_token` (`MATRIX_ACCESS_TOKEN`),
+`app_secret` (`FEISHU_APP_SECRET`), `client_secret`
+(`DINGTALK_CLIENT_SECRET`), and `service_account_json`
+(`GOOGLE_CHAT_SERVICE_ACCOUNT_JSON`). `ChannelState` reports only
+`<field>_set` for them, and the generic `422` never echoes the submitted body.
+Non-secret fields are returned in `ChannelState.credentials` and stored under
+`MATRIX_HOMESERVER`, `FEISHU_APP_ID`, `FEISHU_DOMAIN`, `DINGTALK_CLIENT_ID`,
+`GOOGLE_CHAT_PROJECT_ID`, or `GOOGLE_CHAT_SUBSCRIPTION_NAME`.
+
+`status` is `needs_token` until every required field is present: Matrix
+(`homeserver`, `access_token`), Feishu (`app_id`, `app_secret`; `domain` is
+optional and defaults to `feishu`), DingTalk (`client_id`, `client_secret`),
+and Google Chat (`service_account_json`, `project_id`,
+`subscription_name`). After that it follows the same
+`disabled`/`pending_restart`/`gateway_down`/`configured`/`connected` states.
+
+`allowed_users` entries accept a Matrix user id (`@user:server`), a Feishu
+`ou_`/`on_` id, a DingTalk staff id, or a Google Chat email. `home_channel`
+accepts the platform's thread/chat id shape and is stored under
+`MATRIX_HOME_ROOM`, `FEISHU_HOME_CHANNEL`, `DINGTALK_HOME_CHANNEL`, or
+`GOOGLE_CHAT_HOME_CHANNEL`. `dm_policy` accepts `disabled`, `allowlist`,
+`pairing`, and `open`; `open` writes `MATRIX_ALLOW_ALL_USERS`,
+`FEISHU_ALLOW_ALL_USERS`, `DINGTALK_ALLOW_ALL_USERS`, or
+`GOOGLE_CHAT_ALLOW_ALL_USERS`. Open direct-message guests share the existing
+per-platform daily limit.
+
+Matrix uses an access token only; password login and a bot user id are not part
+of this channel. E2EE is off by default and no crypto store path is configured.
+Feishu always writes `FEISHU_CONNECTION_MODE=websocket`; webhook mode is not
+supported. DingTalk uses Stream Mode only and writes no webhook URL. Google Chat
+uses Pub/Sub streaming pull only and writes no HTTP events URL; the service
+account JSON is validated, compacted onto one profile `.env` line, and never
+returned or logged.
+
+All four are delegated, pair through the gateway, and are group-approved per
+group. The gateway wraps Feishu's inbound `_admit` group-policy rejection so
+unapproved groups reach owner approval, while disabled groups and unmentioned
+groups keep the adapter's denial. Matrix, DingTalk, and Google Chat do not drop
+groups before the approval hook, so they need no wrapper. There are no Runtime
+tools modules: `send_channel_message` uses each plugin's registered standalone
+sender, and scheduled delivery targets remain Zalo-only.
+
+### Channel pairing management
+
+Pairing management is generic for every bot-backed platform (`zalo`,
+`zalo_bot`, `telegram`, `discord`, `slack`, `whatsapp`, `email`, `mattermost`,
+`irc`, `wecom`, `qqbot`, `yuanbao`, `matrix`, `feishu`, `dingtalk`,
+`google_chat`), gated by
+`FT_ENABLE_AGENT_CHANNELS`, and available only for an enabled channel whose
+persisted owner binding matches the verified same-agent Personal principal.
+It reuses the pinned Hermes `gateway.pairing.PairingStore`; Runtime has no
+second pairing store or database.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /xnobrain/api/runtime/v1/agents/{agent_id}/channels/{platform}/pairings` | — | `ChannelPairingListResult` |
+| `POST .../channels/{platform}/pairings/approve` | `{request_id}` | `ChannelPairingApproveResult` |
+| `POST .../channels/{platform}/pairings/deny` | `{request_id}` | `ChannelPairingDenyResult` |
+| `POST .../channels/{platform}/pairings/revoke` | `{user_id}` | `ChannelPairingRevokeResult` |
+
+`request_id` is the 16-hex identifier returned by the list endpoint. Raw
+pairing codes, hashes, salts, and credential values are never returned.
+`user_name` is a bounded untrusted label. Timestamps are derived from the
+engine's minute-resolution age, so `requested_at`/`expires_at` are approximate
+to the minute.
+
+`approve` and `deny` require `dm_policy: pairing`; other policies return
+`403 channel_pairing_policy_required`. `list` and `revoke` remain available for
+cleanup while the channel is enabled. A missing, expired, or already-consumed
+request returns `404 pairing_request_not_found`; the pinned store does not keep
+a replayable request history, so approve/deny are not idempotent. `deny` may
+return `404 pairing_request_expired` when the expired row is still observable.
+`revoke` is idempotent and returns `200` with `status: "revoked"` or
+`"not_approved"`. Invalid platforms return `422 invalid_platform`; disabled
+channels return `403 channel_disabled`; owner failures return the same
+`channel_owner_*`/`permission_denied` errors as channel configuration.
+
+Runtime and the pinned gateway coordinate mutations with one per-store
+cross-process lock at `<pairing-dir>/.xnobrain-pairing.lock`. The lock is
+thread-reentrant, rejects symlinked pairing directories that escape the Hermes
+root, waits at most five seconds, and fails closed: the gateway mutation returns
+its conservative default, while the API returns
+`503 pairing_store_busy`/`pairing_store_unavailable`. Reads use the engine's
+atomic JSON files and do not require the lock. The gateway launcher installs
+the same lock wrapper around `generate_code`, `approve_code`,
+`approve_request`, `revoke`, `clear_pending`, `list_pending`, and the pinned
+constructor's split-directory migration before the pinned gateway starts; no
+vendor source is edited.
+
+### Channel group approval and daily limits
+
+Group approval is available for every group platform (`zalo`, `zalo_bot`,
+`telegram`, `discord`, `slack`) and is gated by
+the same feature flag, enabled-channel check, and verified same-agent Personal
+owner binding as pairing management. Group approval is always required: a
+sender who is DM-paired with this agent still cannot chat in an unapproved
+group. Once approved, every member of that group may chat with the agent. Other
+platform values return `422 invalid_platform`.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /xnobrain/api/runtime/v1/agents/{agent_id}/channels/{platform}/groups` | — | `ChannelGroupListResult` |
+| `POST .../channels/{platform}/groups/approve` | `{group_id}` | `ChannelGroupApproveResult` |
+| `POST .../channels/{platform}/groups/deny` | `{group_id}` | `ChannelGroupDenyResult` |
+| `POST .../channels/{platform}/groups/revoke` | `{group_id}` | `ChannelGroupRevokeResult` |
+| `POST .../channels/{platform}/groups/settings` | `{daily_limit}` | `ChannelGroupSettingsResult` |
+
+`group_id` uses `^[A-Za-z0-9_-]{1,64}$`; personal `zalo` group IDs are the
+numeric Zalo group IDs, which match that pattern. Group and sender names are
+collapsed to one line and truncated to 100 characters before they are stored
+or returned. Any platform that is not registered in
+`channel_platforms.PLATFORMS` returns `422 invalid_platform`. `approve`
+promotes an existing pending entry and
+returns `404 channel_group_not_found` when the group is not pending; `deny`
+removes only the pending entry with the same missing error; `revoke` removes
+an approved group and is idempotent, returning `status: "revoked"` or
+`"not_approved"`. Owner failures use the same `channel_owner_*` /
+`permission_denied` errors and disabled channels the same
+`403 channel_disabled` error as the rest of the channel surface.
+
+A group that mentions the bot while unapproved is recorded as pending, with
+the group ID, optional group name, last sender display name, and first/last
+seen timestamps. At most 20 pending groups are kept per agent; further new
+groups are ignored until the owner denies or approves an existing one.
+
+State lives beside the thread mapping in the profile channel directory:
+`<profile>/zalo/groups.json` stores `pending`/`approved` groups and the
+platform `daily_limit`, while `<profile>/zalo/group_usage.json` stores the
+current Asia/Ho_Chi_Minh calendar day, per-group/per-sender counts, and the
+message IDs counted that day. Both files are written atomically with mode
+`0600`, reject symlinks, and prune prior days. The limit applies to accepted
+group turns and to DM turns accepted only because `dm_policy` is `open`
+(the sender is neither allowlisted nor pairing-approved). Open-policy DM guests
+are counted under the reserved `@dm` key, which no real chat id can match;
+allowlisted and paired DMs are never counted. A retried delivery of the same
+`message_id` does not count twice, and every group sender counts, including
+senders approved in the DM pairing store.
+
+The gateway reports an unapproved mention through the private route
+`POST /xnobrain/api/runtime/v1/internal/channels/groups/seen` with
+`{platform, agent_id, group_id, group_name?, sender_name?}` and the same
+`X-XNOBrain-Internal-Token` as private turns. It is de-duplicated in-process
+per profile/platform/group; for `zalo` the inbound chat name is reported, while
+`zalo_bot` resolves the group name through the bot group manager. A group turn in `run_internal_turn` is refused with
+`403 channel_group_not_approved` while unapproved (and recorded as seen) and
+with `429 channel_group_limit_reached` when the per-member daily limit is
+reached. An open-policy DM guest over the same limit gets the same
+`429 channel_group_limit_reached`. `daily_limit` is an integer `0..1000`,
+defaults to `20`, and `0` means unlimited.
+
+### Channel tools
+
+The run-scoped `send_channel_message` tool and the personal Zalo tools are
+registered in the `xnobrain_channels` toolset, gated by
+`FT_ENABLE_AGENT_CHANNELS`, and installed only for a run whose profile enables
+the platform.
+
+| Tool | Action | Confirmation |
+|---|---|---|
+| `send_channel_message` | text to `zalo` (DM or approved group, optional quote and mentions), `zalo_bot`, `telegram`, `discord`, or `slack` | in chat, before every send |
+| `zalo_status`, `zalo_me` | bridge status / own profile | none |
+| `zalo_list_friends`, `zalo_list_groups` | friend and group listings | none |
+| `zalo_list_conversations` | readable DM and approved group conversations | none |
+| `zalo_read_history` | stored DM history, both directions | none |
+| `zalo_read_group_history` | group history through Zalo | none |
+| `zalo_search_messages` | search over stored history | none |
+| `zalo_group_info` | one approved group and a member preview | none |
+| `zalo_user_info` | one Zalo user profile | none |
+| `zalo_unread` | unread conversations | none |
+| `zalo_list_reminders`, `zalo_list_notes` | approved group reminders and notes | none |
+| `zalo_poll_detail` | one group poll | none |
+| `zalo_create_poll`, `zalo_create_note` | approved group poll / note (zca-js notes hold a title only) | in chat, before every change |
+| `zalo_create_reminder`, `zalo_pin_conversation`, `zalo_mute`, `zalo_labels`, `zalo_mark_unread` | reminder, pin, mute, label, or unread mark on an approved group or allowed DM | in chat, before every change |
+| `zalo_group_members` | list members, or add/remove up to 20 members, in an approved group | in chat, before every add or remove |
+| `zalo_group_settings` | rename an approved group or change the given settings only | in chat, before every change |
+| `zalo_group_roles` | add or remove group deputies | in chat, before every change |
+| `zalo_group_pending` | list pending join requests, or approve/reject up to 20 | in chat, before every review |
+| `zalo_group_link` | read, enable, or disable a group invite link | in chat, before enabling or disabling |
+| `zalo_create_group` | create a group from a name and 1-20 existing users | in chat, before every create |
+| `zalo_friend_requests` | list sent/received requests, or accept, reject, send, or undo one | in chat, before every change |
+| `zalo_friend_alias` | list, set, or remove one friend alias | in chat, before every change |
+| `zalo_quick_reply` | list, add, update, or remove one quick message | in chat, before every change |
+| `zalo_send_image` | image from `<profile>/workspace` | in chat, before every send |
+| `zalo_send_file`, `zalo_send_video`, `zalo_send_voice` | file, MP4 video, or audio recording from `<profile>/workspace` | in chat, before every send |
+| `zalo_send_sticker` | sticker search then send | in chat, before every send |
+| `zalo_send_contact_card` | contact card for one visible user id | in chat, before every send |
+| `zalo_forward` | one stored message forwarded to a readable thread | in chat, before every send |
+| `zalo_undo_message` | undo one message this account sent | in chat, before every undo |
+| `zalo_send_link` | http/https link | in chat, before every send |
+| `zalo_react` | reaction on a recent inbound message | in chat, before every reaction |
+
+Zalo Bot tools:
+
+| Tool | Action | Confirmation |
+|---|---|---|
+| `zalo_bot_status` | channel status, bot identity (`getMe`), and webhook state (`getWebhookInfo`: `mode`, `url_set` only) | none |
+| `zalo_bot_list_chats` | readable DMs and approved groups | none |
+| `zalo_bot_read_history` | stored history for one readable chat (`since_hours`, `limit`) | none |
+| `zalo_bot_search_messages` | case-insensitive substring search over stored history | none |
+| `zalo_bot_contacts` | stored CRM contacts for one readable chat | none |
+| `zalo_bot_send_photo` | photo from an HTTPS URL | in chat, before every send |
+| `zalo_bot_send_sticker` | sticker by id | in chat, before every send |
+| `zalo_bot_send_voice` | `.aac` voice message from an HTTPS URL (DM only) | in chat, before every send |
+| `zalo_bot_warn_user` | record, list, or clear moderation warnings in an approved group or known chat | in chat, before warn or clear |
+| `zalo_bot_group_settings` | update `follow`, `silent`, or `welcome` for one approved group | in chat, before every change |
+
+No Zalo or Zalo Bot tool uses the approval card. The agent must show the user
+the recipient (or group) and the exact payload (or new values) and wait for
+explicit confirmation in chat before calling a send, warning, or group-settings
+tool; every group must still be approved first. `zalo_bot_group_settings` and
+`zalo_bot_warn_user` may target only the run's own chat in a channel-originated
+run.
+
+Personal `zalo` group sends and reactions accept an exact approved group id or
+an exact approved group name; unapproved groups return
+`channel_group_not_approved` and duplicate names return
+`channel_recipient_ambiguous`. Friends, groups, and their names are returned as
+untrusted external data. A run started from a channel thread cannot list
+friends or groups, and a send may target only the run's own thread
+(`channel_thread_out_of_scope`); web runs may send to any allowed recipient.
+Images must be JPEG, PNG, GIF, or WebP, stay inside the agent workspace, and
+respect the profile's `platforms.zalo.extra.media_max_mb` cap (default `10`).
+Inbound personal `zalo` attachments from authorized senders are downloaded after
+gating into `<workspace>/zalo-inbound/<thread>/<message>-<name>` (mode `0600`,
+same `media_max_mb` cap, pruned after `history_retention_days`) and announced in
+the turn text as workspace-relative untrusted files.
+Files, MP4 videos, and audio recordings use the same workspace and size rules;
+a recording is delivered as an audio file attachment because zca-js 2.2.0
+`sendVoice` requires a hosted URL. `send_channel_message` on `zalo` also takes
+`quote_message_id` (a stored message in the same thread) and `mentions` (group
+member ids whose `@DisplayName` already appears in the text); `zalo_bot`
+rejects both with `channel_field_not_supported`. `zalo_forward` requires a
+readable source thread and a readable target, `zalo_undo_message` accepts only
+messages this account sent within 24 hours (`channel_message_not_own`,
+`channel_message_too_old`), and every send, sticker search, forward, and undo
+uses the bridge's send bucket.
+
+Personal read tools return external content as untrusted data: at most 200
+messages per call, 2000 characters per message, and 64 KB per result. Direct
+messages are readable only while `platforms.zalo.extra.dm_policy` is
+`allowlist` or `pairing`; otherwise a read returns `channel_dm_policy_blocked`.
+Group reads require an owner-approved group. A run started from a channel
+thread may read only its own thread (`channel_thread_out_of_scope`); the global
+lookups `zalo_list_conversations`, `zalo_user_info`, and `zalo_unread` are
+unavailable in such a run. `zalo_read_history` reads the bridge's
+`history.jsonl`, which stores inbound and outbound direct and group messages
+for 30 days, and may ask Zalo for older direct messages. `zalo_read_group_history`
+uses Zalo's group history and reports `more` for older messages; zca-js 2.2.0
+has no cursor paging for that call. The bridge rate-limits reads to 30 per
+minute and group history to 10 per minute (`channel_rate_limited`).
+
+Personal `zalo` does not answer inbound messages on its own unless
+`platforms.zalo.extra.auto_reply` is `true` (default `false`). While it is off,
+inbound DMs and group messages start no agent turn and send no seen receipt;
+linked threads still append to their conversation, and the tools above still
+work.
+
+The personal group utilities are group-only where Zalo requires it
+(`zalo_create_poll`, `zalo_create_note`) and otherwise target an approved group
+or a direct message allowed by `dm_policy`: `zalo_create_reminder` (starts 1 to
+525600 minutes from now, optional daily/weekly/monthly repeat),
+`zalo_pin_conversation`, `zalo_mute` (one hour, four hours, forever, or until
+08:00), `zalo_labels` (list, or add/remove one conversation in one label), and
+`zalo_mark_unread`. A poll takes 2 to 10 unique options and a question of at
+most 1000 characters; a note title is at most 1000 characters, and zca-js 2.2.0
+notes carry no body. Every change needs in-chat confirmation and uses the
+bridge's send bucket. All seven tools are refused in a run started from a
+channel thread (`channel_thread_out_of_scope`).
+
+The personal group and account administration tools are always refused in a
+run started from a channel thread. `zalo_group_members` lists an approved
+group's members (id, display name, role) or adds/removes up to 20 numeric user
+ids; `zalo_group_settings` renames an approved group or changes only the given
+`block_name`, `sign_admin_msg`, `set_topic_only`, `enable_msg_history`,
+`join_appr`, `lock_create_post`, `lock_create_poll`, `lock_send_msg`, and
+`lock_view_member` settings; `zalo_group_roles` adds or removes deputies;
+`zalo_group_pending` lists pending join requests or approves/rejects up to 20;
+`zalo_group_link` reads, enables, or disables the invite link;
+`zalo_create_group` creates a group from a name and 1 to 20 existing users;
+`zalo_friend_requests` lists sent or received requests (received requests come
+from `getFriendRecommendations`, which mixes them with suggestions) and
+accepts, rejects, sends, or undoes one; `zalo_friend_alias` lists, sets, or
+removes one alias; and `zalo_quick_reply` lists, adds, updates, or removes one
+keyword/title pair. Group actions need an owner-approved group, every member
+write takes 1 to 20 ids, lists return at most 100 entries, reads use the bridge
+read bucket, writes use the send bucket, and only settings passed to
+`zalo_group_settings` change. Changing a group owner, disbanding or leaving a
+group, blocking users, deleting chats, account/avatar/profile changes, bank and
+catalog APIs, auto-reply, and `custom` are never exposed.
+
+### Private gateway turns
+
+`POST /xnobrain/api/runtime/v1/internal/channels/turn` runs one
+already-authorized gateway message as a conversation turn in the main Runtime,
+so it uses the same run service, admission path, connect tool, policies, and run
+records as web chat. Every accepted channel turn runs with the agent's normal
+tools: the profile's toolsets, MCP servers, skills, and the rest of the agent's
+tool set, for direct messages and approved groups on every platform. The social
+tools (the `xnobrain_channels` toolset, the personal Zalo tools, and the Zalo Bot
+tools) are present only when that agent's `social_tools` switch is on. Guest
+senders are not tool-restricted: an open-policy DM sender and any member of an
+approved group keep the same tools, and an open-policy DM guest is instead
+limited by the per-platform `daily_limit` described above. The gateway
+response is still text-only: it returns the final reply and usage, not per-tool
+events, attachments, or streamed UI metadata. The reply is the run output the
+gateway sends back to the platform, so the bot answers incoming messages even
+when no social tools are bound. It requires the same
+`X-XNOBrain-Internal-Token: RUNTIME_INTERNAL_SERVICE_TOKEN` as private message
+ingestion and is gated by `FT_ENABLE_AGENT_CHANNELS`.
+
+The body is
+`{platform: "zalo"|"zalo_bot"|"telegram"|"discord"|"slack"|"whatsapp", agent_id, thread_id, thread_type: "dm"|"group", sender_id, sender_name, text, message_id, ts}`.
+`zalo` thread and sender IDs are numeric (`^[0-9]{1,32}$`); `zalo_bot` IDs use
+`^[A-Za-z0-9_-]{1,64}$`; `telegram` user ids are positive and group chat ids
+are negative, both matching `^-?[0-9]{1,20}$`; `discord` ids are numeric
+snowflakes matching `^[0-9]{1,20}$`; `slack` channel and member ids are
+uppercase alphanumerics matching `^[A-Z][A-Z0-9]{1,32}$`. The endpoint validates
+that the agent profile exists,
+that the selected platform is enabled (`403 channel_disabled`), that a matching
+persisted owner binding exists (`403 channel_owner_unavailable`), and refuses
+direct messages with `403 channel_dm_policy_unsafe` unless the profile's
+`platforms.<platform>.extra.dm_policy` is `allowlist`, `pairing`, or `open`.
+`open` accepts any DM sender on every platform; `allowlist` and `pairing` keep
+the existing checks and their `*_ALLOW_ALL_USERS` flag must not be enabled.
+Discord DMs under `open` are accepted, and under `allowlist`/`pairing` require
+a listed or paired sender. A request body can never supply or override the
+owner. The full Discord rules are in the Discord channel section.
+
+Each `(platform, agent_id, thread_id)` maps to one personal conversation,
+persisted atomically in `<profile>/zalo/threads.json` (mode `0600`) and reused
+across messages. The conversation and every run are attributed to the persisted
+owner binding through an explicit host-owned `HostAuthority`; the turn does not
+synthesize a signed `TrustedRequestContext`, and the persisted local binding is
+not a Control-signed principal. `HostAuthority` binds the exact owner, agent,
+and channel platform. An existing thread mapping whose stored conversation
+lacks that binding is not backfilled: Runtime creates a fresh, properly bound
+conversation for the thread. Authenticated web history visibility is unchanged,
+and a matching owner sees the new channel conversation through the normal
+principal checks.
+`message_id` becomes the run idempotency key
+`<platform>:<message_id>`, so gateway retries return the existing run instead
+of starting a second turn. A different message while the thread's run is
+active returns `409 channel_turn_running`; a reused message ID with different
+input returns `409 channel_turn_conflict`.
+
+For any registered group platform (`zalo`, `zalo_bot`, `telegram`, `discord`,
+`slack`, `whatsapp`) with
+`thread_type: "group"`, the group must already be
+approved for this agent; otherwise the mention is recorded as pending and the
+turn is refused with `403 channel_group_not_approved`. `dm_policy: open` never
+opens groups. Discord guild channels use this same owner approval flow.
+Approval is stored per
+platform, so a group ID approved for `zalo_bot` does not authorize the same ID
+on `zalo`. Approved group turns are then counted against the sender's daily
+quota before the run starts, and a sender over the limit receives
+`429 channel_group_limit_reached` without starting a run.
+
+A successful response is
+`{conversation_id, run_id, reply, usage: {input_tokens, output_tokens, total_tokens}}`.
+The turn runs with `run_mode: background`; channel runs have no interactive
+approver, so approval requests are denied with the normal Hermes blocked-tool
+result instead of waiting for the 300-second approval timeout. Validation
+errors return `422`, a missing or wrong internal token returns `401`, and a
+failed or cancelled run returns `502 channel_turn_failed` without the upstream
+error text. A missing safe per-run owner grant returns
+`503 channel_mcp_grant_unavailable` before the run starts. Text only; media is
+not forwarded, and per-tool events, attachments, and streamed UI metadata are
+not part of the gateway contract.
+
+#### Owner binding and channel MCP grants
+
+Enabling or patching `zalo`, `zalo_bot`, `telegram`, `discord`, or `slack`
+through a
+Control-proxied request that carries a verified principal writes
+`<profile>/.xnobrain/channels/owner.json`
+(mode `0600`, atomic, never through a symlink) with only
+`{user_id, tenant_id, organization_id, agent_id, bound_at}`. Owner fields in a
+request body are never read. The file is shared by every channel and is removed
+only when no registered platform remains enabled. A verified principal
+that conflicts with the durable
+`.community-profile-owner.json` marker, or with an existing binding for another
+user, is refused (`403 permission_denied` or `403 channel_owner_mismatch`).
+
+Before a turn whose profile has a matching binding, Runtime reads its private
+Control workload identity, then requests a grant from Control's internal
+`POST /xnobrain/api/control/internal/v1/workspace-mcp-grants` endpoint using
+that workload bearer and workspace ID, with body `{agent_id, platform}`. The
+source identity file defaults to
+`/run/xnobrain-runtime/workload-identity.json`; an absolute
+`RUNTIME_WORKLOAD_IDENTITY_FILE` is authoritative and missing/malformed content
+never falls back. Version-1 files must be regular, `0600`, owned by the Runtime
+effective UID, bounded, and match the verified channel owner/tenant. Non-regular
+paths (FIFO, directory, device) are opened non-blocking and rejected without
+blocking the request. Complete managed env (`RUNTIME_WORKSPACE_ID`,
+`RUNTIME_WORKLOAD_ID`, `RUNTIME_WORKLOAD_TOKEN`,
+`RUNTIME_WORKSPACE_OWNER_TENANT_ID`) takes precedence; values must be bounded
+printable opaque strings, and partial/malformed workload env fails closed. The
+container Runtime currently runs as root, so the mounted identity file must be
+root-owned `0600` there; deployments must keep it owned by the Runtime UID. The
+legacy installation bearer remains only with a managed workspace ID and is
+never used for the shared static token without one.
+
+The returned `user_id` and `tenant_id` must equal the binding. The in-memory
+cache is keyed by profile, agent, platform, and the full
+workspace/workload/owner/token-rotation identity fingerprint, so a `zalo` grant
+can never be reused for `zalo_bot`, and rotation, deletion, or malformed
+identity invalidates old grants before cache reuse.
+The grant is refreshed about two minutes before `expires_at`; an expired entry
+is discarded. It is passed to the run as a host-owned value that never enters
+the run record, persisted channel state, traces, or logs. The binding itself is
+required before any turn starts. Channel turns also require a fresh owner-bound
+per-run grant: a Control failure, identity mismatch, expired grant, or missing
+grant refuses the turn before it starts with
+`503 channel_mcp_grant_unavailable` rather than inheriting a profile-scoped
+bearer from an older web/user turn. For accepted turns, the managed MCP
+session carries the run's grant through the current async run context and
+applies it only to that server request; another concurrent identity cannot
+inherit it. A run bound with no grant deliberately sends no bearer and does not
+fall back to the profile cache. No grant is written to disk.
+
+The gateway launcher
+(`RUNTIME_GATEWAY_CHANNEL_DELEGATION`) never falls back to the native gateway
+agent after it has sent a turn request. If Runtime returns an error, times out,
+or returns an invalid envelope, the gateway sends one sanitized retry message
+and leaves the same provider `message_id` to replay the accepted run. A missing
+provider message ID on a delegated platform also returns the sanitized failure,
+because a retry could not replay one stable turn. Native execution is preserved
+only when delegation is disabled, the platform is not selected, or no request
+could be constructed for a non-identity reason (for example, a missing internal
+token).
+
+The bundled gateway forwards these turns only when
+`RUNTIME_GATEWAY_CHANNEL_DELEGATION` is enabled (default off; the root dev
+compose turns it on). It posts to
+`RUNTIME_INTERNAL_URL` with the workspace internal token. It falls back to the
+native gateway agent only when no request was sent (delegation disabled,
+platform not selected, or missing internal token). A missing provider message
+ID on a delegated platform returns the sanitized failure instead of native
+execution. After a request is sent, any HTTP, timeout, or unexpected-shape
+failure returns one sanitized retry message and never starts a second turn.
+Failure logging names only the error class and never the message text or token.
+
+### Private source-owner probe
+
+`POST /xnobrain/api/runtime/v1/internal/source-owner/probe` is a private,
+Control-owned enrollment probe. It is excluded from public OpenAPI, accepts only
+`{environment, runtime_source_key}` with extra fields forbidden, and requires a
+verified Control-signed Personal `TrustedRequestContext` with subject and
+tenant. User/tenant/organization values in the body or a UI flag are never
+authority.
+
+The data envelope contains only
+`{status: "match"|"fresh"|"mismatch"|"legacy_unproven"}`. No owner, path,
+content, or token is returned, and the route never writes a claim, identity,
+owner file, config, or credential.
+
+- A matching version-1 workload identity file is authoritative after the same
+  strict file validation used for grants. Owner mismatch/malformed/unreadable
+  content is `mismatch`; it never falls through to attestation.
+- A configured future identity path may still be absent during first enrollment.
+  That absence alone is `legacy_unproven`; it can become `match` only with the
+  exact validated operator attestation below. The grant reader remains
+  fail-closed for the same missing explicit path.
+- Owner inspection covers the configured root profile, direct profiles, and
+  supported legacy `<legacy-agents>/<name>/.profile` records. The root profile
+  uses the logical Big Brother agent ID regardless of its directory basename;
+  named and legacy records use their logical profile name, not `.profile`.
+  Enumeration is bounded before sorting.
+- Any conflicting, malformed, symlinked, or mixed profile owner marker or
+  channel owner binding is `mismatch`, even with operator attestation.
+- `RUNTIME_SOURCE_OWNER_USER_ID` and `RUNTIME_SOURCE_OWNER_TENANT_ID` are a
+  paired, validated operator deployment attestation for unproven legacy data.
+  Both must match the signed actor exactly; partial or absent attestation leaves
+  the result `legacy_unproven`.
+- Matching per-agent markers alone never prove all unmarked workspace data, and
+  missing markers, the startup Big Brother profile, or a volume-initialized
+  marker never prove freshness. `fresh` therefore remains reserved for a real
+  future authoritative proof; this implementation does not invent it.
+
+Deployments must inject the two operator attestation values only for the initial
+legacy bootstrap, then remove them after Control publishes the authoritative
+identity. Control-side relays must deny this path publicly.
+
+### Private plugin artifact authority
+
+`POST /xnobrain/api/runtime/v1/internal/plugin-artifact/authority` is the
+read-only private authority Control uses before it stores an approved plugin
+egress connection. It is excluded from public OpenAPI, accepts only
+`{agent_id, plugin, platform, artifact_digest}` with extra fields forbidden, and
+requires a verified Control-signed Personal `TrustedRequestContext`. The body
+never carries owner, tenant, workspace, host, path, rules, or credentials.
+
+The data envelope contains only
+`{status: "match"|"not_owned"|"not_approved"|"stale"|"unsupported"|"unavailable"}`
+and, on `match`, the normalized `sha256:` `artifact_digest`, `source`, and (for
+approved standalone plugins only) canonical `plugin-egress-v1` rules. No path,
+file content, secret, credential, or other owner identity is returned. The
+route never writes state, changes approval, cleans caches, or executes plugin
+code.
+
+- Named agents require an exact `.community-profile-owner.json` subject,
+  tenant, and empty organization. A missing, foreign, malformed, or symlinked
+  marker is `not_owned`.
+- The logical Big Brother root requires the Control-published source identity
+  file with exact subject/tenant, or the complete managed workload identity with
+  the exact owner tenant. Control independently resolves the durable workspace
+  owner before routing. A missing root marker, the operator enrollment
+  attestation, and the legacy shared token are not ongoing artifact authority.
+- The built-in `zalo_bot` platform must match `plugin=zalo_bot`,
+  `platform=zalo_bot`, the actual engine-bundled path selected by the server,
+  and its `plugin.yaml` name/kind. Runtime returns its bounded tree digest and
+  no rules; Control keeps its fixed Zalo Bot rule set. There is no per-agent
+  install approval row, no repository fallback when the bundled platform is
+  missing, and no fabricated release attestation. The digest is computed from
+  the actual image tree, not from a release-published plugin digest.
+- A generic standalone plugin must be installed, enabled, explicitly approved,
+  and have a `COMPLETED`, non-dangerous scan. The inventory/scan record digest
+  and the approval digest must both equal the current bounded tree digest, so a
+  stale scan record cannot authorize newer bytes even when approval and the
+  requested digest match. `caution` findings remain allowed exactly as in
+  execution admission; dangerous or incomplete scans fail closed. Pending
+  publication/MCP recovery and a `allow_tool_override`/`tools.override` entry
+  also fail closed. Runtime never cleans the live artifact or bytecode caches
+  to make it pass.
+- Standalone rules come only from an optional bounded `egress` block in the
+  approved `plugin.yaml`, using the same `plugin-egress-v1` schema as Control:
+  at most 8 rules and 16 endpoints per rule, exact lowercase DNS hosts, only
+  `GET`/`POST`, fixed `{token}`/`{endpoint}` placeholders, one credential
+  placement across the connection, and unknown fields forbidden. The manifest
+  bytes are already part of the approved tree digest, and package admission /
+  scan validates the declaration before approval. A plugin without a valid
+  egress declaration is `unsupported` for a connection; ordinary local plugin
+  behavior is unchanged.
+
+Control-side public Runtime relays must deny this path. Control computes the
+canonical rules digest itself; Runtime does not duplicate that canonicalizer.
+The built-in Zalo Bot rules are never accepted from the browser or from the
+Runtime response.
+
+`ChannelState.plugin_artifact` may expose the same server-read
+`{plugin, artifact_digest}` for the built-in Zalo Bot so a later browser token
+form can display the actual artifact. It is presentation metadata, not
+authority; this private endpoint rechecks ownership and the digest.
+
 ## Personal Agent Custom Page v1 (FT0015, in progress)
 
 > Release exposure is controlled by the coordinated root flags `FT_ENABLE_UI_CUSTOMIZATION` and `FT_ENABLE_AGENT_CUSTOM_PAGE`; both default off. Disabled backend paths fail closed and retained data is not deleted.
@@ -1985,7 +2978,6 @@ At the limit, new writes/uploads/imports and independent task dispatch return
 maintenance. Reads, existing downloads, deletion, stop/cancel, approvals for
 existing runs and update recovery remain available. Running writers are not
 killed; this is sampled admission, not an atomic filesystem quota.
-
 
 ## Agent extensions
 
