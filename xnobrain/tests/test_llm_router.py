@@ -965,6 +965,86 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 rest = b"".join([event async for event in stream])
                 self.assertIn(b'"event":"run.failed"', rest)
 
+    async def test_queued_deltas_are_coalesced_before_event_frames(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            manager = AgentManager(
+                root_profile=root / "root",
+                profiles_root=root / "profiles",
+                legacy_agents_root=root / "legacy",
+            )
+            release_run = asyncio.Event()
+            first_group = [f"t{index}" for index in range(25)]
+            second_group = [f"t{index}" for index in range(25, 50)]
+            full_text = "".join(first_group + second_group)
+
+            async def run_session(
+                _prepared, *, stream_delta_callback, tool_progress_callback, **_kwargs
+            ):
+                # Queue every token synchronously before the consumer reads them,
+                # so all deltas available at read time are coalesced.
+                for token in first_group:
+                    stream_delta_callback(token)
+                tool_progress_callback(
+                    "provider.retrying",
+                    status_code=502,
+                    retry_attempt=1,
+                    max_retries=5,
+                )
+                for token in second_group:
+                    stream_delta_callback(token)
+                await release_run.wait()
+                return {"final_response": full_text}, {}
+
+            prepared = {
+                "name": "agent",
+                "profile_dir": root / "profile",
+                "conversation_id": "session",
+                "model": "ag/gemini-test",
+                "timeout_seconds": 30,
+            }
+            with (
+                patch.object(manager, "_run_session_agent", side_effect=run_session),
+                patch.object(manager, "_conversation_has_default_title", return_value=False),
+            ):
+                stream = manager._chat_stream_events(prepared)
+                started = await anext(stream)
+                self.assertIn(b'"event":"run.started"', started)
+                release_run.set()
+                rest = b"".join([event async for event in stream])
+
+        frames: list[dict[str, Any]] = []
+        for chunk in rest.split(b"\n\n"):
+            if not chunk.startswith(b"data: "):
+                continue
+            data = chunk[len(b"data: ") :]
+            if data == b"[DONE]":
+                continue
+            frames.append(json.loads(data))
+
+        delta_frames = [frame for frame in frames if frame.get("event") == "message.delta"]
+        self.assertLess(len(delta_frames), 10)
+        self.assertEqual("".join(frame["delta"] for frame in delta_frames), full_text)
+
+        event_index = next(
+            index for index, frame in enumerate(frames) if frame.get("event") == "provider.retrying"
+        )
+        before = "".join(
+            frame["delta"]
+            for frame in frames[:event_index]
+            if frame.get("event") == "message.delta"
+        )
+        after = "".join(
+            frame["delta"]
+            for frame in frames[event_index + 1 :]
+            if frame.get("event") == "message.delta"
+        )
+        self.assertEqual(before, "".join(first_group))
+        self.assertEqual(after, "".join(second_group))
+
+        self.assertEqual(frames[-1].get("event"), "run.completed")
+        self.assertEqual(frames[-1].get("output"), full_text)
+
     def test_agent_config_preserves_provider_auto_scope(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1928,7 +2008,17 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("news", manager.active_agent_ids())
 
             payload = b"".join(chunks)
-            self.assertEqual(payload.count(b'"event":"message.delta"'), 2)
+            # Deltas available at read time may be coalesced into one frame.
+            delta_frames = [
+                chunk
+                for chunk in payload.split(b"\n\n")
+                if chunk.startswith(b'data: {"event":"message.delta"')
+            ]
+            self.assertLessEqual(len(delta_frames), 2)
+            self.assertEqual(
+                "".join(json.loads(chunk[len(b"data: ") :])["delta"] for chunk in delta_frames),
+                "First second",
+            )
             self.assertIn(b'"event":"tool.started"', payload)
             self.assertIn(b'"tool":"mcp__news__search"', payload)
             self.assertIn(b'"event":"reasoning.delta"', payload)
@@ -1964,10 +2054,6 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b'"event":"approval.request"', payload)
             self.assertIn(b'"description":"Delete the cache directory"', payload)
             self.assertIn(b'"allow_permanent":false', payload)
-            self.assertLess(
-                payload.index(b'"delta":"First "'),
-                payload.index(b'"delta":"second"'),
-            )
             self.assertIn(
                 b'"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}',
                 payload,
