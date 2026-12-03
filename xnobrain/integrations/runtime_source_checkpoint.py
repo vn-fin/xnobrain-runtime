@@ -185,7 +185,7 @@ def restore_ready(request: dict, *, data_anchor: Path = Path("/srv/xnobrain-data
         operation, steps, existing = _fenced_checkpoint(journal, binding, checkpoint_id)
         # Do not flush SQLite or regenerate evidence: failure is not permission
         # to accept target-startup mutations as a new baseline.
-        verification = RuntimeUpdateStorage(*paths).verify(existing["manifest"])
+        verification = RuntimeUpdateStorage(*paths).verify_source(existing["manifest"])
         if not verification["preserved"]:
             raise ValueError("source restore data changed")
         result = {

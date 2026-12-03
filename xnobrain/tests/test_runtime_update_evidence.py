@@ -206,6 +206,33 @@ class EvidenceTests(unittest.TestCase):
         user_log.write_bytes(b"user changed")
         self.assertFalse(self.storage.verify(before)["preserved"])
 
+    def test_source_heartbeat_exception_is_exact_and_preserves_metadata(self):
+        heartbeat = self.root / "cron" / "ticker_heartbeat"
+        heartbeat.parent.mkdir()
+        heartbeat.write_bytes(b"100.0")
+        heartbeat.chmod(0o600)
+        other = self.profiles / "agent" / "cron" / heartbeat.name
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"100.0")
+        before = self.storage.manifest()
+        legacy = self.storage.manifest(version=2)
+        heartbeat.write_bytes(b"101.0")
+        self.assertTrue(self.storage.verify_source(before)["preserved"])
+        self.assertFalse(self.storage.verify(before)["preserved"])
+        self.assertFalse(self.storage.verify_source(legacy)["preserved"])
+        other.write_bytes(b"101.0")
+        self.assertFalse(self.storage.verify_source(before)["preserved"])
+        other.write_bytes(b"100.0")
+        heartbeat.chmod(0o644)
+        self.assertFalse(self.storage.verify_source(before)["preserved"])
+        heartbeat.chmod(0o600)
+        heartbeat.write_bytes(b"bad stamp")
+        self.assertFalse(self.storage.verify_source(before)["preserved"])
+        heartbeat.unlink()
+        self.assertFalse(self.storage.verify_source(before)["preserved"])
+        heartbeat.symlink_to(other)
+        self.assertFalse(self.storage.verify_source(before)["preserved"])
+
     def test_v3_small_files_keep_exact_content_and_ignore_rewrites(self):
         path = self.data / "config.yaml"
         path.write_bytes(b"value: 1\n")
