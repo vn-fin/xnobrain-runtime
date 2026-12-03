@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import stat as file_stat
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,8 @@ EXCLUDED_DATA_DIRECTORIES = ("runtime-updates", MEMORY_ACTIVITY_DIRECTORY)
 # and modification time, so a checkpoint never rereads every durable byte.
 MANIFEST_VERSION = 3
 CONTENT_DIGEST_MAX_BYTES = 1024 * 1024
+HERMES_HEARTBEATS = ("cron/ticker_heartbeat", "cron/ticker_last_success", "state/gateway.heartbeat")
+MAX_HEARTBEAT_BYTES = 4096
 NATIVE_PACKAGE_CACHE_LOCK = "extension-staging/native-packages/.lock"
 EXTENSION_LOCK_PATHS = (
     "extension-operations/.lock",
@@ -182,12 +186,14 @@ class RuntimeUpdateStorage:
                 flushed.append(f"{label}/{path.relative_to(root).as_posix()}")
         return sorted(flushed)
 
-    def manifest(self, *, version: int = MANIFEST_VERSION) -> dict[str, Any]:
+    def manifest(
+        self, *, version: int = MANIFEST_VERSION, inspect_heartbeats: bool = False
+    ) -> dict[str, Any]:
         # A disappearing SQLite sidecar can race directory enumeration. Retry
         # the entire snapshot, never silently drop a missing durable file.
         for attempt in range(3):
             try:
-                return self._manifest(version=version)
+                return self._manifest(version=version, inspect_heartbeats=inspect_heartbeats)
             except FileNotFoundError as error:
                 if attempt == 2:
                     raise RuntimeUpdateStorageError(
@@ -208,12 +214,18 @@ class RuntimeUpdateStorage:
         parts = path.relative_to(self.profiles_root).parts
         return len(parts) > 2 and parts[1] == "logs"
 
-    def _manifest(self, *, version: int) -> dict[str, Any]:
+    def _manifest(self, *, version: int, inspect_heartbeats: bool = False) -> dict[str, Any]:
         if version not in {1, 2, 3}:
             raise RuntimeUpdateStorageError(
                 "unsupported checkpoint manifest", code="runtime_update_manifest_version"
             )
         entries: list[dict[str, Any]] = []
+        heartbeat_paths = (
+            {self.root_profile / name for name in HERMES_HEARTBEATS}
+            if inspect_heartbeats and version == 3
+            else set()
+        )
+        valid_heartbeats = set()
         total = 0
         for label, root in self.durable_roots():
             if not root.exists():
@@ -306,6 +318,26 @@ class RuntimeUpdateStorage:
                 elif version == 3 and stat.st_size > CONTENT_DIGEST_MAX_BYTES:
                     del entry["sha256"]
                     entry["mtime_ns"] = stat.st_mtime_ns
+                elif path in heartbeat_paths and stat.st_size <= MAX_HEARTBEAT_BYTES:
+                    # Hermes replaces these files atomically. Validate and hash the same bytes.
+                    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(descriptor, "rb") as source:
+                        observed = os.fstat(source.fileno())
+                        if not file_stat.S_ISREG(observed.st_mode) or not os.path.samestat(
+                            stat, observed
+                        ):
+                            raise FileNotFoundError("heartbeat replaced during scan")
+                        raw = source.read(MAX_HEARTBEAT_BYTES + 1)
+                    if len(raw) != stat.st_size:
+                        raise FileNotFoundError("heartbeat resized during scan")
+                    entry["sha256"] = hashlib.sha256(raw).hexdigest()
+                    if (
+                        stat.st_nlink == 1
+                        and file_stat.S_IMODE(stat.st_mode) == 0o600
+                        and stat.st_uid == os.geteuid()
+                        and self._heartbeat_payload(path, raw)
+                    ):
+                        valid_heartbeats.add(entry["path"])
                 else:
                     entry["sha256"] = self._digest(path)
                 if path in databases:
@@ -349,10 +381,38 @@ class RuntimeUpdateStorage:
         }
         if version >= 2:
             result["version"] = version
+        if inspect_heartbeats:
+            # Scan-local evidence, never written to the immutable checkpoint.
+            result["valid_heartbeats"] = sorted(valid_heartbeats)
         return result
 
+    @staticmethod
+    def _heartbeat_payload(path: Path, raw: bytes) -> bool:
+        if path.name != "gateway.heartbeat":
+            return re.fullmatch(rb"[0-9]{1,12}\.[0-9]{1,12}", raw) is not None
+        try:
+            value = json.loads(raw)
+            return (
+                isinstance(value, dict)
+                and type(value["pid"]) is int
+                and value["pid"] > 0
+                and type(value["monotonic"]) in (float, int)
+                and math.isfinite(value["monotonic"])
+                and value["monotonic"] >= 0
+                and datetime.fromisoformat(value["updated_at"]).tzinfo is not None
+            )
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            return False
+
+    def verify_source(self, baseline, accepted_missing=()):
+        return self.verify(baseline, accepted_missing, source_heartbeats=True)
+
     def verify(
-        self, baseline: dict[str, Any], accepted_missing: tuple[str, ...] = ()
+        self,
+        baseline: dict[str, Any],
+        accepted_missing: tuple[str, ...] = (),
+        *,
+        source_heartbeats: bool = False,
     ) -> dict[str, Any]:
         """Verify the baseline under explicit acceptance; retain actual loss counts.
 
@@ -361,7 +421,7 @@ class RuntimeUpdateStorage:
         """
         version = baseline.get("version", 1)
         accepted = self.validate_transfer_acceptance(baseline, accepted_missing)
-        current = self.manifest(version=version)
+        current = self.manifest(version=version, inspect_heartbeats=source_heartbeats)
         if version == 1:
             return {
                 "preserved": current["digest"] == baseline["digest"],
@@ -383,12 +443,20 @@ class RuntimeUpdateStorage:
             "sqlite_equivalent": 0,
         }
         accepted_removed = len((before.keys() - after.keys()) & accepted)
+        heartbeat_updates = 0
         for name in before.keys() & after.keys():
             old, new = before[name], after[name]
             if old == new:
                 continue
             metadata = ("mode", "uid", "gid", "kind")
             if all(old.get(key) == new.get(key) for key in metadata):
+                if (
+                    name in current.get("valid_heartbeats", ())
+                    and old.get("sha256")
+                    and 0 < old.get("size", 0) <= MAX_HEARTBEAT_BYTES
+                ):
+                    heartbeat_updates += 1
+                    continue
                 if old.get("kind") == "sqlite" and runtime_update_sqlite.preserved(
                     old["sqlite"], new["sqlite"]
                 ):
@@ -414,6 +482,7 @@ class RuntimeUpdateStorage:
             "manifest_digest": current["digest"],
             "manifest_version": version,
             "changes": counts,
+            **({"heartbeat_updates": heartbeat_updates} if heartbeat_updates else {}),
             **({"extension_locks_added": accepted_added} if accepted_added else {}),
             **(
                 {"native_package_cache_lock_added": True}

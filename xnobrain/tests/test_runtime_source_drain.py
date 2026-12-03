@@ -548,6 +548,52 @@ class SourceTargetTests(SourceDrainTests):
         self.assertTrue(resumed["resumed"])
         self.assertFalse(self.connector.paused)
 
+    async def test_source_restart_accepts_heartbeat_updates_and_preserves_schedules(self):
+        root = self.platform.config.root_profile
+        cron = root / "cron"
+        cron.mkdir(parents=True)
+        state = root / "state"
+        state.mkdir()
+        heartbeats = [
+            cron / "ticker_heartbeat",
+            cron / "ticker_last_success",
+            state / "gateway.heartbeat",
+        ]
+
+        def tick(stamp):
+            for path in heartbeats[:2]:
+                path.write_text(str(stamp))
+                path.chmod(0o600)
+            heartbeats[2].write_text(
+                json.dumps(
+                    {"pid": 123, "monotonic": stamp, "updated_at": "2026-12-03T00:00:01+00:00"}
+                )
+            )
+            heartbeats[2].chmod(0o600)
+
+        tick(100.0)
+        jobs = cron / "jobs.json"
+        schedule = '{"jobs":[{"schedule":"0 9 * * *"}]}'
+        jobs.write_text(schedule)
+        await self.call("drain", self.source(deadline_seconds=0, strategy="source_in_place_v1"))
+        checkpoint = await self.call("checkpoint", self.source())
+        body = self.source(checkpoint_id=checkpoint["checkpoint_id"])
+        tick(101.25)
+        with patch(
+            "xnobrain.services.runtime_updates.source_installed_identity",
+            return_value=SOURCE_TARGET,
+        ):
+            verified = await self.call("post_verify", body)
+            self.assertEqual(verified["data_verification"]["heartbeat_updates"], 3)
+            self.assertTrue(verified["verified"])
+            self.assertEqual(jobs.read_text(), schedule)
+            jobs.write_text('{"jobs":[]}')
+            with self.assertRaises(ServiceError):
+                await self.call("post_verify", body)
+            jobs.unlink()
+            with self.assertRaises(ServiceError):
+                await self.call("post_verify", body)
+
     async def test_post_verify_rejects_other_source_and_keeps_maintenance(self):
         with self.assertRaises(ServiceError):
             await self.verify_with_receipt({**SOURCE_TARGET, "git_tree": "9" * 40})

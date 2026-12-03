@@ -44,6 +44,12 @@ byte twice while the workspace is in maintenance:
 
 - Files up to 1 MiB retain exact bytes, permissions and ownership; an identical
   rewrite still verifies.
+- During an in-place source update, Hermes can refresh three existing files in
+  the root profile: `cron/ticker_heartbeat`, `cron/ticker_last_success`, and
+  `state/gateway.heartbeat`. Source verification accepts a valid heartbeat
+  payload only in a private, Runtime-owned regular file with unchanged ownership
+  and permissions. It reports the count as `data_verification.heartbeat_updates`.
+  A missing heartbeat or a change to a schedule in `cron/jobs.json` fails the check.
 - Larger regular files are fingerprinted by size, modification time (ns),
   permissions and ownership without reading their content. Both the persistent
   volume reattachment and the legacy `cp --archive` copy preserve these fields.
