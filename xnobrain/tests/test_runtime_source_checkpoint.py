@@ -18,9 +18,10 @@ from xnobrain.integrations.runtime_source_checkpoint import (
     checkpoint,
     require_stopped,
     restore_ready,
-    verify_extension_locks,
+    verify_legacy_checkpoint,
 )
 from xnobrain.integrations.runtime_update_storage import (
+    HERMES_HEARTBEATS,
     NATIVE_PACKAGE_CACHE_LOCK,
     RuntimeUpdateStorage,
 )
@@ -134,12 +135,12 @@ class SourceCheckpointTest(unittest.TestCase):
             return_value=self.binding["target"],
         ):
             with self.assertRaises(ValueError):
-                verify_extension_locks({**request, "generation": 8}, data_anchor=self.anchor)
+                verify_legacy_checkpoint({**request, "generation": 8}, data_anchor=self.anchor)
             self.state.write_text("altered")
             with self.assertRaises(ValueError):
-                verify_extension_locks(request, data_anchor=self.anchor)
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)
             self.state.write_text('{"status":"ready"}')
-            result = verify_extension_locks(request, data_anchor=self.anchor)
+            result = verify_legacy_checkpoint(request, data_anchor=self.anchor)
         steps = self.journal.operation(self.binding["operation_id"])["steps"]
         self.assertEqual(steps["post_verify_before_lock_recovery"], failure)
         self.assertEqual(steps["post_verify"], result)
@@ -167,10 +168,10 @@ class SourceCheckpointTest(unittest.TestCase):
             other.write_bytes(b"{}")
             record_scan()
             with self.assertRaises(ValueError):
-                verify_extension_locks(request, data_anchor=self.anchor)
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)
             other.unlink()
             with self.assertRaises(ValueError):
-                verify_extension_locks(request, data_anchor=self.anchor)
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)
 
             queue_lock = self.paths[0] / "extension-operations" / ".lock"
             queue_lock.parent.mkdir()
@@ -178,7 +179,7 @@ class SourceCheckpointTest(unittest.TestCase):
             record_scan()
             for action in ("verify-native-cache-lock", "verify-extension-locks"):
                 with self.subTest(action=action), self.assertRaises(ValueError):
-                    verify_extension_locks({**request, "action": action}, data_anchor=self.anchor)
+                    verify_legacy_checkpoint({**request, "action": action}, data_anchor=self.anchor)
             queue_lock.unlink()
 
             failed = record_scan()
@@ -186,33 +187,92 @@ class SourceCheckpointTest(unittest.TestCase):
                 failed["manifest_digest"], {**failed["data_verification"]["changes"], "added": 2}
             )
             with self.assertRaises(ValueError):
-                verify_extension_locks(request, data_anchor=self.anchor)
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)
             failed = record_scan()
             with self.assertRaises(ValueError):
-                verify_extension_locks(
+                verify_legacy_checkpoint(
                     {**request, "action": "verify-extension-locks"}, data_anchor=self.anchor
                 )
             with self.assertRaises(ValueError):
-                verify_extension_locks({**request, "generation": 8}, data_anchor=self.anchor)
-            result = verify_extension_locks(request, data_anchor=self.anchor)
+                verify_legacy_checkpoint({**request, "generation": 8}, data_anchor=self.anchor)
+            result = verify_legacy_checkpoint(request, data_anchor=self.anchor)
             self.assertEqual(result["verification_method"], "native_cache_lock_v1")
             self.assertEqual(result["manifest_digest"], failed["manifest_digest"])
             self.assertTrue(result["data_preserved"])
             self.assertEqual(result["data_verification"]["extension_locks_added"], 1)
-            self.assertEqual(verify_extension_locks(request, data_anchor=self.anchor), result)
+            self.assertEqual(verify_legacy_checkpoint(request, data_anchor=self.anchor), result)
             # A Gateway retry first invokes post-verify on the installed release.
             operation = self.journal.operation(self.binding["operation_id"])
             operation["steps"]["post_verify"] = {**failed, "verified_at": "later"}
             self.journal.save_operation(operation)
-            result = verify_extension_locks(request, data_anchor=self.anchor)
+            result = verify_legacy_checkpoint(request, data_anchor=self.anchor)
             self.state.write_text("modified after proof")
             with self.assertRaises(ValueError):
-                verify_extension_locks(request, data_anchor=self.anchor)
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)
         steps = self.journal.operation(self.binding["operation_id"])["steps"]
         self.assertEqual(steps["post_verify_before_lock_recovery"], failed)
         self.assertEqual(steps["post_verify"], result)
         self.assertEqual(self.journal.checkpoint(identity), original)
         self.assertTrue(self.journal.maintenance()["dispatch_paused"])
+
+    def test_fenced_heartbeat_recovery_rechecks_checkpoint_on_every_attempt(self):
+        paths = [self.paths[2] / name for name in HERMES_HEARTBEATS]
+
+        def tick(stamp):
+            for path in paths:
+                path.parent.mkdir(exist_ok=True)
+                value = str(stamp)
+                if path.name == "gateway.heartbeat":
+                    value = json.dumps(
+                        {"pid": 12, "monotonic": stamp, "updated_at": "2026-12-01T00:00:00Z"}
+                    )
+                path.write_text(value)
+                path.chmod(0o600)
+
+        tick(100.0)
+        identity = self.run_checkpoint()
+        original = self.journal.checkpoint(identity)
+        request = {**self.request, "checkpoint_id": identity, "action": "verify-hermes-heartbeats"}
+        storage = RuntimeUpdateStorage(*self.paths)
+        tick(101.0)
+        scan = storage.verify(original["manifest"])
+        with patch(
+            "xnobrain.integrations.runtime_source_checkpoint.source_installed_identity",
+            return_value=self.binding["target"],
+        ):
+            self.record_failed_scan(scan["manifest_digest"], {**scan["changes"], "changed": 2})
+            with self.assertRaises(ValueError):
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)
+            failure = self.record_failed_scan(scan["manifest_digest"], scan["changes"])
+            result = verify_legacy_checkpoint(request, data_anchor=self.anchor)
+            self.assertEqual(result["verification_method"], "hermes_heartbeats_v1")
+            self.assertEqual(result["data_verification"]["heartbeat_updates"], 3)
+            self.assertEqual(verify_legacy_checkpoint(request, data_anchor=self.anchor), result)
+            tick(102.0)
+            self.assertNotEqual(
+                verify_legacy_checkpoint(request, data_anchor=self.anchor)["manifest_digest"],
+                result["manifest_digest"],
+            )
+            for change in ("schedule", "malformed", "missing"):
+                with self.subTest(change=change):
+                    jobs = paths[0].with_name("jobs.json")
+                    if change == "schedule":
+                        jobs.write_text("{}")
+                    elif change == "malformed":
+                        paths[0].write_text("invalid")
+                    else:
+                        paths[0].unlink()
+                    with self.assertRaises(ValueError):
+                        verify_legacy_checkpoint(request, data_anchor=self.anchor)
+                    jobs.unlink(missing_ok=True)
+                    tick(102.0)
+        self.assertEqual(self.journal.checkpoint(identity), original)
+        self.assertEqual(
+            self.journal.operation(self.binding["operation_id"])["steps"][
+                "post_verify_before_heartbeat_recovery"
+            ],
+            failure,
+        )
 
     def test_managed_volume_failure_precedes_repository_writes(self):
         for failure in ("missing marker", "wrong marker", "missing mount", "read only", "no id"):
