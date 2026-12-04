@@ -203,6 +203,7 @@ def _integration_connect_event(result: Any) -> dict[str, Any] | None:
             "auth_kind",
             "platform",
             "reason",
+            "organization_id",
         }
         if set(raw) - allowed:
             return None
@@ -227,6 +228,11 @@ def _integration_connect_event(result: Any) -> dict[str, Any] | None:
         reason = text("reason")
         if reason is not None:
             request["reason"] = reason
+        if "organization_id" in raw:
+            organization_id = text("organization_id")
+            if not organization_id:
+                return None
+            request["organization_id"] = organization_id
         return {"event": "integration.connect_requested", "request": request}
 
     if kind not in CONNECT_KINDS or auth_kind not in CONNECT_AUTH_KINDS:

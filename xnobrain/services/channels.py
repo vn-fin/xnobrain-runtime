@@ -184,6 +184,61 @@ class ChannelsService:
             return {}
         return value if isinstance(value, dict) else {}
 
+    @staticmethod
+    def _organization_channel_owner(
+        agent_id: str,
+        marker: Mapping[str, Any],
+        existing: Mapping[str, Any] | None,
+        trusted: Any,
+    ) -> dict[str, Any]:
+        """Scope shared channel ownership to the agent authorized by Control."""
+        if not (
+            isinstance(trusted, TrustedRequestContext)
+            and trusted.subject
+            and trusted.organization_id
+            and trusted.tenant_id
+            and trusted.channel_manage_agent_id == agent_id
+        ):
+            raise ServiceError(
+                "channel management requires a Personal owner or an organization manager",
+                status=403,
+                code="channel_personal_required",
+            )
+        scope = {
+            "agent_id": agent_id,
+            "tenant_id": trusted.tenant_id,
+            "organization_id": trusted.organization_id,
+        }
+        if marker and (
+            marker.get("tenant_id") != trusted.tenant_id
+            or marker.get("organization_id") != trusted.organization_id
+        ):
+            raise ServiceError(
+                "agent ownership is unavailable", status=403, code="permission_denied"
+            )
+        if existing is not None and any(existing.get(key) != value for key, value in scope.items()):
+            raise ServiceError(
+                "channel owner does not match", status=403, code="channel_owner_mismatch"
+            )
+        return {
+            **scope,
+            "owner_kind": "organization",
+            "bound_at": existing["bound_at"] if existing is not None else time.time(),
+        }
+
+    def authorize_channel_management(self, agent_id: str, trusted: Any) -> None:
+        """Require a signed agent grant for every organization channel operation."""
+        self._require_feature()
+        profile = self._profile(agent_id)
+        marker = self._profile_owner_marker(profile)
+        existing = self.repository.read_owner(profile)
+        if (
+            getattr(trusted, "organization_id", "")
+            or marker.get("organization_id")
+            or (existing and existing.get("organization_id"))
+        ):
+            self._organization_channel_owner(agent_id, marker, existing, trusted)
+
     def _check_channel_owner(
         self,
         agent_id: str,
@@ -191,12 +246,18 @@ class ChannelsService:
         trusted: Any,
     ) -> dict[str, Any] | None:
         """Validate a verified request principal and prepare its binding."""
+        marker = self._profile_owner_marker(profile)
+        existing = self.repository.read_owner(profile)
+        if (
+            getattr(trusted, "organization_id", "")
+            or marker.get("organization_id")
+            or (existing and existing.get("organization_id"))
+        ):
+            return self._organization_channel_owner(agent_id, marker, existing, trusted)
         subject = str(getattr(trusted, "subject", "") or "")
         if not subject:
             return None
         tenant_id = str(getattr(trusted, "tenant_id", "") or "")
-        organization_id = str(getattr(trusted, "organization_id", "") or "")
-        marker = self._profile_owner_marker(profile)
         marker_subject = str(marker.get("subject") or "")
         if marker_subject and marker_subject != subject:
             raise ServiceError(
@@ -207,12 +268,6 @@ class ChannelsService:
             raise ServiceError(
                 "agent ownership is unavailable", status=403, code="permission_denied"
             )
-        marker_organization = str(marker.get("organization_id") or "")
-        if marker_organization and organization_id and marker_organization != organization_id:
-            raise ServiceError(
-                "agent ownership is unavailable", status=403, code="permission_denied"
-            )
-        existing = self.repository.read_owner(profile)
         if existing is not None and str(existing.get("user_id") or "") != subject:
             raise ServiceError(
                 "channel owner does not match",
@@ -222,7 +277,7 @@ class ChannelsService:
         return {
             "user_id": subject,
             "tenant_id": tenant_id,
-            "organization_id": organization_id,
+            "organization_id": "",
             "agent_id": agent_id,
             "bound_at": time.time(),
         }
@@ -248,6 +303,25 @@ class ChannelsService:
                 status=403,
                 code="channel_owner_unavailable",
             )
+        marker = self._profile_owner_marker(profile)
+        binding_organization = str(binding.get("organization_id") or "")
+        binding_tenant = str(binding.get("tenant_id") or "")
+        if binding.get("owner_kind") == "organization":
+            if (
+                not binding_organization
+                or not binding_tenant
+                or (
+                    marker
+                    and (
+                        marker.get("tenant_id") != binding_tenant
+                        or marker.get("organization_id") != binding_organization
+                    )
+                )
+            ):
+                raise ServiceError(
+                    "agent ownership is unavailable", status=403, code="permission_denied"
+                )
+            return binding
         subject = str(binding.get("user_id") or "")
         if not subject:
             raise ServiceError(
@@ -255,25 +329,18 @@ class ChannelsService:
                 status=403,
                 code="channel_owner_unavailable",
             )
-        marker = self._profile_owner_marker(profile)
         marker_subject = str(marker.get("subject") or "")
         if marker_subject and marker_subject != subject:
             raise ServiceError(
                 "agent ownership is unavailable", status=403, code="permission_denied"
             )
         marker_tenant = str(marker.get("tenant_id") or "")
-        binding_tenant = str(binding.get("tenant_id") or "")
         if marker_tenant and binding_tenant and marker_tenant != binding_tenant:
             raise ServiceError(
                 "agent ownership is unavailable", status=403, code="permission_denied"
             )
         marker_organization = str(marker.get("organization_id") or "")
-        binding_organization = str(binding.get("organization_id") or "")
-        if (
-            marker_organization
-            and binding_organization
-            and marker_organization != binding_organization
-        ):
+        if marker_organization or binding_organization:
             raise ServiceError(
                 "agent ownership is unavailable", status=403, code="permission_denied"
             )
@@ -345,12 +412,12 @@ class ChannelsService:
                 code="trusted_context_required",
             )
         context = trusted.ownership_context
-        if str(trusted.organization_id or "") or (
-            isinstance(context, Mapping)
-            and (
-                str(context.get("owner_kind") or "") not in {"", "personal"}
-                or context.get("organization_id")
-            )
+        if trusted.organization_id:
+            self._check_channel_owner(agent_id, profile, trusted)
+            return profile
+        if isinstance(context, Mapping) and (
+            str(context.get("owner_kind") or "") not in {"", "personal"}
+            or context.get("organization_id")
         ):
             raise ServiceError(
                 "channel connect requires a Personal context",
@@ -379,32 +446,36 @@ class ChannelsService:
 
     @staticmethod
     def _host_authority(agent_id: str, platform: str, binding: Mapping[str, Any]) -> HostAuthority:
+        organization_id = str(binding.get("organization_id") or "")
         return HostAuthority(
-            subject=str(binding.get("user_id") or ""),
+            subject=(
+                f"organization:{organization_id}"
+                if binding.get("owner_kind") == "organization"
+                else str(binding.get("user_id") or "")
+            ),
             tenant_id=str(binding.get("tenant_id") or ""),
-            organization_id=str(binding.get("organization_id") or ""),
+            organization_id=organization_id,
             agent_id=agent_id,
             platform=platform,
         )
 
     async def _channel_mcp_grant(
         self,
-        agent_id: str,
         profile: Path,
-        platform: str,
-        binding: Mapping[str, Any],
+        authority: HostAuthority,
     ) -> str:
         """Fetch the owner's per-run grant; empty means the turn must not start."""
-        user_id = str(binding.get("user_id") or "")
-        if not user_id:
+        if not authority.subject:
             return ""
+        options = {"require_fresh": True} if authority.organization_id else {}
         try:
             return await self.mcp_grants.grant(
                 str(Path(profile).resolve()),
-                agent_id=agent_id,
-                platform=platform,
-                user_id=user_id,
-                tenant_id=str(binding.get("tenant_id") or ""),
+                agent_id=authority.agent_id,
+                platform=authority.platform,
+                user_id=authority.subject,
+                tenant_id=authority.tenant_id,
+                **options,
             )
         except Exception as error:
             _LOGGER.warning("channel MCP grant unavailable: %s", type(error).__name__)
@@ -1118,7 +1189,7 @@ class ChannelsService:
                 code="channel_group_not_approved",
             )
         authority = self._host_authority(agent_id, request["platform"], binding)
-        mcp_grant = await self._channel_mcp_grant(agent_id, profile, request["platform"], binding)
+        mcp_grant = await self._channel_mcp_grant(profile, authority)
         if not mcp_grant:
             # A channel run must never inherit a profile-scoped grant from a
             # previous web turn. Without a fresh owner-bound per-run grant the
@@ -1241,7 +1312,7 @@ class ChannelsService:
             )
 
     def _require_pairing_owner(self, agent_id: str, profile: Path, trusted: Any) -> dict[str, Any]:
-        """Require the verified same-agent Personal owner, never request fields."""
+        """Require the same-agent owner or an authorized organization manager."""
         subject = str(getattr(trusted, "subject", "") or "").strip()
         if not subject:
             raise ServiceError(
@@ -1249,6 +1320,14 @@ class ChannelsService:
                 status=401,
                 code="trusted_context_required",
             )
+        if getattr(trusted, "organization_id", ""):
+            self.authorize_channel_management(agent_id, trusted)
+            binding = self._require_owner_binding(agent_id, profile)
+            if binding.get("owner_kind") != "organization":
+                raise ServiceError(
+                    "channel owner does not match", status=403, code="channel_owner_mismatch"
+                )
+            return binding
         context = getattr(trusted, "ownership_context", None)
         if isinstance(context, Mapping):
             owner_kind = str(context.get("owner_kind") or "")
@@ -1278,12 +1357,6 @@ class ChannelsService:
                 "channel owner does not match",
                 status=403,
                 code="channel_owner_mismatch",
-            )
-        if str(getattr(trusted, "organization_id", "") or ""):
-            raise ServiceError(
-                "channel pairing requires a Personal context",
-                status=403,
-                code="channel_personal_required",
             )
         return binding
 

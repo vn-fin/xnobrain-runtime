@@ -1031,6 +1031,28 @@ class ChannelsRepository:
             )
         return text
 
+    def _owner_record(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        owner_kind = value.get("owner_kind", "personal")
+        if owner_kind not in ("personal", "organization"):
+            raise StoreError(
+                "channel owner kind is invalid", status=400, code="channel_owner_invalid"
+            )
+        organization = owner_kind == "organization"
+        record = {
+            "tenant_id": self._owner_value(
+                value.get("tenant_id"), "tenant_id", required=organization
+            ),
+            "organization_id": self._owner_value(
+                value.get("organization_id"), "organization_id", required=organization
+            ),
+            "agent_id": self._owner_value(value.get("agent_id"), "agent_id", required=True),
+        }
+        if organization:
+            record["owner_kind"] = owner_kind
+        else:
+            record["user_id"] = self._owner_value(value.get("user_id"), "user_id", required=True)
+        return record
+
     def read_owner(self, profile: Any) -> dict[str, Any] | None:
         """Read the verified owner binding that authorizes channel MCP use."""
         directory = self._owner_directory(profile)
@@ -1052,14 +1074,7 @@ class ChannelsRepository:
         if not isinstance(value, dict):
             return None
         try:
-            record = {
-                "user_id": self._owner_value(value.get("user_id"), "user_id", required=True),
-                "tenant_id": self._owner_value(value.get("tenant_id"), "tenant_id", required=False),
-                "organization_id": self._owner_value(
-                    value.get("organization_id"), "organization_id", required=False
-                ),
-                "agent_id": self._owner_value(value.get("agent_id"), "agent_id", required=True),
-            }
+            record = self._owner_record(value)
         except StoreError:
             return None
         bound_at = value.get("bound_at")
@@ -1084,15 +1099,8 @@ class ChannelsRepository:
                 status=400,
                 code="channel_path_unsafe",
             )
-        value = {
-            "user_id": self._owner_value(record.get("user_id"), "user_id", required=True),
-            "tenant_id": self._owner_value(record.get("tenant_id"), "tenant_id", required=False),
-            "organization_id": self._owner_value(
-                record.get("organization_id"), "organization_id", required=False
-            ),
-            "agent_id": self._owner_value(record.get("agent_id"), "agent_id", required=True),
-            "bound_at": float(record.get("bound_at") or 0),
-        }
+        value = self._owner_record(record)
+        value["bound_at"] = float(record.get("bound_at") or 0)
         self.base.atomic_write(
             path,
             (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"),

@@ -77,6 +77,8 @@ def require_host_binding(
     if (
         not host_principal_matches(stored, authority)
         or stored.get("agent_id") != agent
+        or str(stored.get("organization_id") or "") != authority.organization_id
+        or (authority.organization_id and stored.get("owner_kind") != "organization")
         or (authority.agent_id and authority.agent_id != agent)
         or stored.get("legacy_backfill") is True
     ):
@@ -94,13 +96,35 @@ def require_host_binding(
     return stored
 
 
+def _organization_channel_manager(record, agent, trusted) -> bool:
+    organization = str(getattr(trusted, "organization_id", "") or "")
+    return bool(
+        isinstance(record, Mapping)
+        and getattr(trusted, "subject", "")
+        and organization
+        and getattr(trusted, "tenant_id", "") == f"organization-{organization}"
+        and getattr(trusted, "channel_manage_agent_id", "") == agent
+        and record.get("owner_kind") == "organization"
+        and record.get("organization_id") == organization
+        and record.get("actor_tenant_id") == trusted.tenant_id
+        and record.get("actor_user_id") == f"organization:{organization}"
+        and record.get("channel_platform")
+    )
+
+
 def require_binding(files, agent, session, trusted, *, active=False, personal=False, expected=None):
     stored = files.get_conversation_context(files.live_profile_path(agent), session)
-    if (
-        not principal_matches(stored, trusted)
-        or stored.get("agent_id") != agent
-        or stored.get("legacy_backfill") is True
-    ):
+    organization_channel = (
+        isinstance(stored, Mapping)
+        and stored.get("owner_kind") == "organization"
+        and stored.get("channel_platform")
+    )
+    authorized = (
+        not personal and _organization_channel_manager(stored, agent, trusted)
+        if organization_channel
+        else principal_matches(stored, trusted)
+    )
+    if not authorized or stored.get("agent_id") != agent or stored.get("legacy_backfill") is True:
         raise ServiceError(
             "Conversation identity is unavailable; use a newly verified conversation",
             status=403,

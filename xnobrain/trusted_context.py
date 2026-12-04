@@ -28,6 +28,8 @@ TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER = "x-xnobrain-catalog-recipe-signature"
 TRUSTED_MCP_GRANT_HEADER = "x-xnobrain-mcp-grant"
 TRUSTED_NATIVE_PROVIDER_INTENT_HEADER = "x-xnobrain-native-provider-intent"
 TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER = "x-xnobrain-native-provider-signature"
+CHANNEL_MANAGE_AGENT_HEADER = "x-xnobrain-channel-manage-agent"
+CHANNEL_MANAGE_SIGNATURE_HEADER = "x-xnobrain-channel-manage-signature"
 NATIVE_PROVIDER_INTENT_DOMAIN = "native-provider-package-v1"
 NATIVE_PROVIDER_INTENT_PREFIX = "/xnobrain/api/runtime/v1/agents-extension-operations/"
 
@@ -43,6 +45,8 @@ TRUSTED_IDENTITY_HEADERS = frozenset(
         TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
         TRUSTED_NATIVE_PROVIDER_INTENT_HEADER,
         TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER,
+        CHANNEL_MANAGE_AGENT_HEADER,
+        CHANNEL_MANAGE_SIGNATURE_HEADER,
     }
 )
 _MAX_CONTEXT_HEADER_BYTES = 8 * 1024
@@ -71,6 +75,7 @@ class TrustedRequestContext:
     mcp_grant: str = field(default="", repr=False, compare=False)
     catalog_recipe: Mapping[str, Any] | None = None
     native_provider_intent: Mapping[str, Any] | None = None
+    channel_manage_agent_id: str = ""
 
 
 def _principal_material(
@@ -462,6 +467,41 @@ def _single_header(headers: Any, name: str) -> str:
     return str(values[0]).strip()
 
 
+def verify_channel_manager(
+    token: str,
+    method: str,
+    path: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+    agent_id: str,
+    signature: str,
+) -> str:
+    """Return the profile authorized by Control for this exact request."""
+    if (
+        not token
+        or not subject
+        or not tenant_id
+        or not organization_id
+        or not _NATIVE_AGENT_ID.fullmatch(agent_id)
+        or not _NATIVE_PACKAGE_SHA256.fullmatch(signature)
+    ):
+        return ""
+    fields = (
+        "organization-channel-management-v1",
+        method,
+        path,
+        subject,
+        tenant_id,
+        organization_id,
+        agent_id,
+    )
+    if any("\n" in value or "\r" in value for value in fields):
+        return ""
+    expected = hmac.new(token.encode(), "\n".join(fields).encode(), hashlib.sha256).hexdigest()
+    return agent_id if hmac.compare_digest(signature, expected) else ""
+
+
 def from_request(request: Any) -> TrustedRequestContext:
     """Verify facade identity without logging or retaining request headers."""
     headers = request.headers
@@ -516,4 +556,14 @@ def from_request(request: Any) -> TrustedRequestContext:
         str(headers.get(TRUSTED_MCP_GRANT_HEADER) or ""),
         recipe,
         intent,
+        verify_channel_manager(
+            token,
+            request.method,
+            request.url.path,
+            subject,
+            tenant_id,
+            organization_id,
+            _single_header(headers, CHANNEL_MANAGE_AGENT_HEADER),
+            _single_header(headers, CHANNEL_MANAGE_SIGNATURE_HEADER),
+        ),
     )
