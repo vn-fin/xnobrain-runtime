@@ -198,6 +198,18 @@ class AgentProjectsTests(unittest.TestCase):
         finally:
             release(descriptor)
 
+    def test_profile_delete_stops_mcp_sessions_and_survives_failure(self):
+        self.create()
+        self.platform._is_big_brother = lambda _: False
+        self.platform.kanban = SimpleNamespace(delete_assignee_tasks=Mock(return_value=0))
+        self.platform.agents = SimpleNamespace(sync_profiles_registry=Mock())
+        self.platform._cache = Mock()
+        target = "xnobrain.integrations.extension_engine.mcp_disconnect"
+        with patch(target, side_effect=RuntimeError("boom")) as disconnect:
+            self.assertTrue(AgentsServiceMixin.delete_agent(self.platform, "research")["deleted"])
+        disconnect.assert_called_once()
+        self.assertEqual(disconnect.call_args.args[0].name, "research")
+
     def test_profile_delete_cleans_membership_and_recovers_from_metadata_failure(self):
         project = self.create()["projects"][0]["id"]
         self.assign(project, 1)

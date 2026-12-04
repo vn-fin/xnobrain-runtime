@@ -95,6 +95,10 @@ from the profile's secrets. They fail open per server, unlike catalog servers:
   each failure, up to 10 minutes, and resets when the server config changes.
   One dead server therefore never blocks or slows every turn.
 
+Deleting an agent stops its MCP sessions before the profile directory is
+removed; a failure there is logged without detail and does not block the
+deletion.
+
 `GET` and `PUT /agents-mcp/{agent_id}` return `chat_status`, which maps each
 profile-defined server to one of these states:
 
