@@ -36,6 +36,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
                 page=int(q.get("page") or 1),
                 limit=int(q.get("limit") or 50),
                 trusted_context=trusted,
+                team_id=(q.get("team_id") or "").strip() or None,
             ),
             "conversations retrieved successfully",
             200,
@@ -189,6 +190,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
                     "messages_list",
                     "conversations_usage",
                     "conversation_goal_get",
+                    "conversation_runs_list",
                     "conversation_runs_get",
                     "conversation_runs_active",
                 }

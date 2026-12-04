@@ -72,6 +72,123 @@ class PortabilityHandlers:
             )
         try:
             action = request.scope["route"].name
+            if action == "organization_task_bundle_export":
+                from ..services.portability_organization import export_organization_task_bundle
+
+                team_id = request.path_params["team_id"]
+                with tempfile.NamedTemporaryFile(
+                    prefix=".task-bundle-",
+                    suffix=".zip",
+                    dir=self.service.portability.transfer_root,
+                    delete=False,
+                ) as temporary:
+                    archive_path = Path(temporary.name)
+                try:
+                    metadata = await asyncio.to_thread(
+                        export_organization_task_bundle,
+                        self.service.portability,
+                        team_id,
+                        archive_path,
+                        owner=from_request(request),
+                    )
+                    response = StreamingResponse(
+                        _snapshot_chunks(archive_path),
+                        media_type="application/zip",
+                        headers={
+                            "X-Snapshot-SHA256": str(metadata["sha256"]),
+                            "Content-Length": str(metadata["size"]),
+                            "X-Snapshot-Size": str(metadata["size"]),
+                            "X-Snapshot-Inventory": _snapshot_inventory_header(
+                                metadata["inventory"]  # type: ignore[arg-type]
+                            ),
+                        },
+                    )
+                    response.headers["Cache-Control"] = "private, no-store"
+                    return response
+                except Exception:
+                    archive_path.unlink(missing_ok=True)
+                    raise
+            if action in {
+                "organization_task_bundle_inspect",
+                "organization_task_bundle_import",
+            }:
+                from ..services.portability_organization import (
+                    import_organization_task_bundle,
+                    inspect_organization_task_bundle,
+                )
+
+                if (
+                    request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    != "application/zip"
+                ):
+                    raise StoreError("ZIP content type required", status=422, code="bundle_rejected")
+                context = from_request(request)
+                if not context.subject:
+                    raise StoreError(
+                        "Verified identity required", status=403, code="permission_denied"
+                    )
+                with tempfile.NamedTemporaryFile(
+                    prefix=".task-bundle-",
+                    suffix=".zip",
+                    dir=self.service.portability.transfer_root,
+                    delete=False,
+                ) as temporary:
+                    archive_path = Path(temporary.name)
+                    digest = hashlib.sha256()
+                    size = 0
+                    try:
+                        async for chunk in request.stream():
+                            size += len(chunk)
+                            if size > MAX_COMPRESSED:
+                                raise StoreError(
+                                    "snapshot exceeds size limit", status=413, code="bundle_rejected"
+                                )
+                            digest.update(chunk)
+                            temporary.write(chunk)
+                    except Exception:
+                        archive_path.unlink(missing_ok=True)
+                        raise
+                try:
+                    expected_digest = request.headers[SNAPSHOT_SHA_HEADER]
+                    expected_size = int(request.headers[SNAPSHOT_SIZE_HEADER])
+                    if expected_digest != digest.hexdigest() or expected_size != size:
+                        raise StoreError(
+                            "snapshot digest or size mismatch", status=422, code="bundle_rejected"
+                        )
+                    if action == "organization_task_bundle_inspect":
+                        report = await asyncio.to_thread(
+                            inspect_organization_task_bundle,
+                            self.service.portability,
+                            archive_path,
+                            digest=digest.hexdigest(),
+                        )
+                        response = self.success(report, "task bundle inspected", 200)
+                        response.headers["Cache-Control"] = "private, no-store"
+                        return response
+                    department_id = (
+                        request.headers.get("x-xnobrain-department-id")
+                        or request.query_params.get("department_id")
+                        or ""
+                    ).strip()
+                    report = await asyncio.to_thread(
+                        import_organization_task_bundle,
+                        self.service.portability,
+                        archive_path,
+                        operation_id=request.headers[SNAPSHOT_OPERATION_HEADER],
+                        digest=digest.hexdigest(),
+                        recipient="\x00".join(
+                            (context.subject, context.tenant_id, context.organization_id)
+                        ),
+                        department_id=department_id,
+                    )
+                    self.service.agents.sync_profiles_registry()
+                    self.service._cache.invalidate("agents")
+                    self.service._cache.invalidate("teams")
+                    response = self.success(report, "task bundle imported", 201)
+                    response.headers["Cache-Control"] = "private, no-store"
+                    return response
+                finally:
+                    archive_path.unlink(missing_ok=True)
             if action in {
                 "organization_snapshot_inspect",
                 "organization_snapshot_refresh_checked",

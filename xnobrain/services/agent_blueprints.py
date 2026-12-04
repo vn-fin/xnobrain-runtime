@@ -495,8 +495,14 @@ class AgentBlueprintsServiceMixin:
         stored = self.repository.get_agent_blueprint(owner_profile, blueprint_id)
         current = self._normalize_stored_record(stored)
         if current.get("status") not in {"requested", "blueprint_ready", "approved"}:
+            target_id = str(current.get("target_profile_id") or "").strip()
+            message = (
+                f"blueprint is already active and can no longer be edited; use brain_agent_update with agent_id='{target_id}' to edit the active agent directly"
+                if current.get("status") == "active" and target_id
+                else "blueprint can no longer be edited"
+            )
             raise ServiceError(
-                "blueprint can no longer be edited",
+                message,
                 status=409,
                 code="blueprint_not_editable",
             )

@@ -99,6 +99,15 @@ For an Agent Maker blueprint, preserve its approved revision, server-reserved
 target and scaffold/activation workflow. A lifecycle authorization failure must
 not be bypassed with CLI creation, file copying, or aliases.
 
+To inspect or edit an already-created active agent (name, description, model,
+reasoning effort, `SOUL.md`, `workspace/AGENTS.md`, or enabled skills), use
+`brain_agent_inspect` and `brain_agent_update` directly rather than creating a
+duplicate agent.
+
+To list, create, update, organize, or delete Tasks (Teams shown in the sidebar
+`Task folders` section) and Task folders, use `brain_task_list`, `brain_task_save`,
+`brain_task_delete`, `brain_task_folder_save`, and `brain_task_folder_delete`.
+
 ## Full XNOBrain Administration
 
 Big Brother is initialized with approvals disabled, so native tool and

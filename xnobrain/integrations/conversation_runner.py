@@ -385,6 +385,7 @@ class ConversationRunnerMixin:
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
+            "_brain_workspace_principal": body.get("_brain_workspace_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
@@ -1556,6 +1557,10 @@ class ConversationRunnerMixin:
                 from .agent_maker_tools import install_tools as install_maker_tools
 
                 install_maker_tools(agent, conversation_id)
+                if name == BIG_BROTHER_AGENT_ID:
+                    from .brain_workspace_tools import install_tools as install_brain_workspace_tools
+
+                    install_brain_workspace_tools(agent, conversation_id, profile_dir)
                 if name == BIG_BROTHER_AGENT_ID and (
                     prepared.get("_agent_maker_principal")
                     or prepared.get("_channel_host_authority")
@@ -1723,6 +1728,29 @@ class ConversationRunnerMixin:
                     prepared["_agent_maker_principal"],
                 )
             )
+        brain_workspace_principal = prepared.get("_brain_workspace_principal") or prepared.get(
+            "_agent_maker_principal"
+        )
+        brain_workspace_bound = False
+        if (
+            not room_isolated
+            and str(prepared["name"]) == BIG_BROTHER_AGENT_ID
+            and brain_workspace_principal
+            and getattr(manager, "brain_workspace_service", None)
+        ):
+            from .brain_workspace_tools import bind_run as bind_brain_workspace_run
+
+            brain_workspace_bound = bool(
+                page_scope.enter_context(
+                    bind_brain_workspace_run(
+                        manager.brain_workspace_service,
+                        str(prepared["name"]),
+                        conversation_id,
+                        run_id,
+                        brain_workspace_principal,
+                    )
+                )
+            )
         if (
             (prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority"))
             and str(prepared["name"]) == BIG_BROTHER_AGENT_ID
@@ -1812,9 +1840,22 @@ class ConversationRunnerMixin:
                 prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority")
             ):
                 from .integration_connect_tools import CONNECT_GUIDANCE as connect_guidance
+            brain_workspace_guidance = None
+            if brain_workspace_bound:
+                from .brain_workspace_tools import (
+                    BRAIN_WORKSPACE_GUIDANCE as brain_workspace_guidance,
+                )
             if not room_isolated:
                 feature_prompt = "\n\n".join(
-                    filter(None, (feature_prompt, image_guidance, connect_guidance))
+                    filter(
+                        None,
+                        (
+                            feature_prompt,
+                            image_guidance,
+                            connect_guidance,
+                            brain_workspace_guidance,
+                        ),
+                    )
                 )
             aggregate_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             result: dict[str, Any] = {}

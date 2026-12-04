@@ -1011,27 +1011,15 @@ class PortabilityService:
                         )
                     continue
                 elif source.name == "config.yaml":
-                    payload = self._sanitized_config(source)
                     if shareable:
-                        config = yaml.safe_load(payload) or {}
-                        if not isinstance(config, dict):
+                        from .citations import sanitize_organization_config_bytes
+
+                        raw_config = yaml.safe_load(self._sanitized_config(source)) or {}
+                        if not isinstance(raw_config, dict):
                             raise StoreError("agent config is invalid", code="invalid_bundle")
-                        config.pop("mcp_servers", None)
-                        config.pop("providers", None)
-                        config.pop("fallback_providers", None)
-                        config.pop("tool_permissions", None)
-                        config.pop("permissions", None)
-                        config.pop("approved_tools", None)
-                        if isinstance(config.get("cron"), dict):
-                            config["cron"]["enabled"] = False
-                        if isinstance(config.get("mcp"), dict):
-                            config["mcp"]["enabled"] = False
-                        model = config.get("model")
-                        if isinstance(model, dict):
-                            model.pop("assignment_id", None)
-                            model.pop("base_url", None)
-                            model.pop("api_key", None)
-                        payload = yaml.safe_dump(config, sort_keys=False).encode()
+                        payload = sanitize_organization_config_bytes(source, self)
+                    else:
+                        payload = self._sanitized_config(source)
                     checksums[name] = self._write_zip_payload(
                         archive, name, payload, set() if shareable and not organization else secrets
                     )

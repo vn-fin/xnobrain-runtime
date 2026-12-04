@@ -718,6 +718,114 @@ class ConversationRunServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("attachment", self.agents.received)
         self.assertNotIn("attachments", self.agents.received)
 
+    async def test_delegation_worker_events_bind_child_sidecar_and_project_children_in_runs(
+        self,
+    ) -> None:
+        from xnobrain.models.conversations import ConversationOwnershipContext
+        from xnobrain.trusted_context import TrustedRequestContext
+
+        parent_ctx = ConversationOwnershipContext(
+            id="cctx_parent",
+            owner_kind="personal",
+            payer_kind="personal",
+        ).model_dump()
+        self.repository.create_conversation_context(
+            self.repository.live_profile_path("agent-one"),
+            {
+                **parent_ctx,
+                "conversation_id": "session-one",
+                "agent_id": "agent-one",
+                "actor_user_id": "user-1",
+                "actor_tenant_id": "tenant-1",
+                "legacy_backfill": False,
+            },
+        )
+        record = await self.service.start_run(
+            "agent-one",
+            "session-one",
+            {
+                "input": "Delegate analysis",
+                "idempotency_key": "child-proj-1",
+            },
+            ownership_context=parent_ctx,
+            trusted_context=TrustedRequestContext("user-1", "tenant-1"),
+        )
+        await self.wait_for_revision(record["id"], 2)
+        current = self.repository.get_conversation_run("agent-one", "session-one", record["id"])
+        child_id = f"{record['id']}:child:sa-flow"
+        current = self.service._append(
+            current,
+            {
+                "event": "message",
+                "data": {
+                    "event": "delegation.worker.started",
+                    "child_run_id": child_id,
+                    "subagent_id": "sa-flow",
+                    "agent_id": "foreign-flow-desk",
+                    "child_session_id": "ses_child_flow",
+                    "task_index": 0,
+                    "depth": 1,
+                    "goal": "Check VN30 foreign flows",
+                    "timestamp": 200.0,
+                },
+            },
+        )
+        current = self.service._append(
+            current,
+            {
+                "event": "message",
+                "data": {
+                    "event": "delegation.worker.activity",
+                    "child_run_id": child_id,
+                    "tool": "xno_foreign_flow.query",
+                    "timestamp": 205.5,
+                },
+            },
+        )
+        current = self.service._append(
+            current,
+            {
+                "event": "message",
+                "data": {
+                    "event": "delegation.worker.completed",
+                    "child_run_id": child_id,
+                    "status": "completed",
+                    "summary": "Foreign desk net buy +312B",
+                    "handoff_label": "Macro Synthesis",
+                    "files_read": ["vn30.csv"],
+                    "files_written": ["summary.md"],
+                    "api_calls": 2,
+                    "timestamp": 212.5,
+                },
+            },
+        )
+        child_sidecar = self.repository.get_conversation_context(
+            self.repository.live_profile_path("agent-one"),
+            "ses_child_flow",
+        )
+        self.assertIsNotNone(child_sidecar)
+        self.assertEqual(child_sidecar["actor_user_id"], "user-1")
+        self.assertEqual(child_sidecar["actor_tenant_id"], "tenant-1")
+        self.assertEqual(child_sidecar["parent_conversation_id"], "session-one")
+        self.assertFalse(child_sidecar["legacy_backfill"])
+
+        history = self.service.list_runs("agent-one", "session-one", limit=10)
+        run_item = history["runs"][0]
+        self.assertNotIn("ownership_context", run_item)
+        self.assertNotIn("input", run_item)
+        self.assertEqual(len(run_item["children"]), 1)
+        child = run_item["children"][0]
+        self.assertEqual(child["child_run_id"], child_id)
+        self.assertEqual(child["child_session_id"], "ses_child_flow")
+        self.assertEqual(child["agent_id"], "foreign-flow-desk")
+        self.assertEqual(child["tool_count"], 1)
+        self.assertEqual(child["duration_seconds"], 12.5)
+        self.assertEqual(child["summary"], "Foreign desk net buy +312B")
+        self.assertEqual(child["handoff_label"], "Macro Synthesis")
+        self.assertEqual(child["files_read"], ["vn30.csv"])
+        self.assertEqual(child["files_written"], ["summary.md"])
+        self.agents.release.set()
+
 
 if __name__ == "__main__":
     unittest.main()

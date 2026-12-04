@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ConversationOwnershipContext(BaseModel):
@@ -51,7 +51,20 @@ class ConversationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(default="New Session", max_length=200)
     creation_intent: str | None = Field(default=None, min_length=1, max_length=256)
+    team_id: str | None = Field(default=None, min_length=1, max_length=128)
     ownership_context: ConversationOwnershipContext | None = None
+
+    @field_validator("team_id")
+    @classmethod
+    def clean_team_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in cleaned):
+            raise ValueError("team_id must contain visible text")
+        return cleaned
 
 
 class ConversationRename(BaseModel):

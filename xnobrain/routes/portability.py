@@ -53,6 +53,27 @@ ROUTES = (
         include_in_schema=False,
     ),
     route(
+        "POST",
+        "/community/snapshots/organization-task-bundle/{team_id}/export",
+        "organization_task_bundle_export",
+        special="community_snapshot",
+        include_in_schema=False,
+    ),
+    route(
+        "POST",
+        "/community/snapshots/organization-task-bundle/inspect",
+        "organization_task_bundle_inspect",
+        special="community_snapshot",
+        include_in_schema=False,
+    ),
+    route(
+        "POST",
+        "/community/snapshots/organization-task-bundle/import",
+        "organization_task_bundle_import",
+        special="community_snapshot",
+        include_in_schema=False,
+    ),
+    route(
         "GET",
         "/community/snapshots/receipts/{operation_id}",
         "community_snapshot_receipt",

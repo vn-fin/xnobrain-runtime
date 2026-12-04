@@ -53,7 +53,11 @@ class RunAdmissionService:
         from ..integrations.run_admission import requires_immediate
 
         private = dict(payload)
-        for name in ("_agent_maker_principal", "_custom_page_principal"):
+        for name in (
+            "_agent_maker_principal",
+            "_brain_workspace_principal",
+            "_custom_page_principal",
+        ):
             private.pop(name, None)
         host_authority = private.pop("_channel_host_authority", None)
         if host_authority is not None:
@@ -473,6 +477,14 @@ class RunAdmissionService:
                     await self.client.receipt(admission, "cancelled")
                     return
                 self._validate(record, payload, trusted)
+                if (
+                    trusted is not None
+                    and not record.get("ui_assistance")
+                    and record.get("custom_page_datasets") is None
+                    and not record.get("custom_page_schedule")
+                    and not payload.get("_room_isolated")
+                ):
+                    payload["_brain_workspace_principal"] = trusted
                 if (
                     trusted is not None
                     and (record.get("ownership_context") or {}).get("owner_kind") == "personal"

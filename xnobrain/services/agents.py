@@ -378,6 +378,8 @@ class AgentsServiceMixin:
     def _is_big_brother(agent_id: str) -> bool:
         return str(agent_id or "").strip().casefold() in {
             BIG_BROTHER_AGENT_ID,
+            BIG_BROTHER_DISPLAY_NAME.casefold(),
+            "brain",
             "big brother",
             "default",
         }

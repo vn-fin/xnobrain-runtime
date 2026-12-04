@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from xnobrain.models.conversations import ChatRequest
+from xnobrain.models.conversations import ChatRequest, ConversationOwnershipContext
 from xnobrain.runtime_limits import (
     concurrent_work_max_depth,
     concurrent_work_max_turns,
@@ -35,7 +35,8 @@ from ..feature_flags import (
 from ..feature_flags import (
     enabled as feature_enabled,
 )
-from .base import ServiceError
+from ..repositories import StoreError
+from .base import ServiceError, iso
 from .conversation_authority import HostAuthority
 from .conversation_failure import conversation_failure
 
@@ -469,6 +470,7 @@ class ConversationRunService:
             payload = dict(body)
             payload["image_paths"] = image_paths
             payload.pop("_agent_maker_principal", None)
+            payload.pop("_brain_workspace_principal", None)
             if (
                 signed
                 and not ui_assistance
@@ -476,6 +478,8 @@ class ConversationRunService:
                 and not custom_page_schedule
             ):
                 payload["_agent_maker_principal"] = trusted_context
+                if not room_isolated:
+                    payload["_brain_workspace_principal"] = trusted_context
             payload.pop("_reasoning_snapshot", None)
             if reasoning is not None:
                 payload["_reasoning_snapshot"] = reasoning
@@ -599,6 +603,7 @@ class ConversationRunService:
             item = {key: record.get(key) for key in fields}
             item["error"] = conversation_failure(record["error"]) if record.get("error") else None
             item["user_message_id"] = record.get("user_message_id")
+            item["children"] = self._public_children(record)
             runs.append(item)
         next_cursor = None
         if len(records) == limit:
@@ -609,6 +614,128 @@ class ConversationRunService:
                 ).encode()
             ).decode()
         return {"runs": runs, "next_cursor": next_cursor}
+
+    @staticmethod
+    def _public_children(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+        links = record.get("links")
+        if not isinstance(links, Mapping):
+            return []
+        raw_children = links.get("children")
+        if not isinstance(raw_children, Mapping):
+            return []
+
+        def _sort_key(item: Mapping[str, Any]) -> tuple[int, float, str]:
+            idx = item.get("task_index")
+            task_order = idx if isinstance(idx, int) else 999_999
+            return (task_order, float(item.get("updated_at") or 0), str(item.get("id") or ""))
+
+        children: list[dict[str, Any]] = []
+        for child in sorted(
+            (v for v in raw_children.values() if isinstance(v, Mapping)),
+            key=_sort_key,
+        ):
+            started_at = child.get("started_at")
+            ended_at = child.get("ended_at")
+            updated_at = child.get("updated_at")
+            duration_seconds: float | None = None
+            if isinstance(started_at, (int, float)):
+                end_ref = (
+                    ended_at
+                    if isinstance(ended_at, (int, float))
+                    else (updated_at if isinstance(updated_at, (int, float)) else None)
+                )
+                if end_ref is not None:
+                    duration_seconds = round(max(0.0, float(end_ref) - float(started_at)), 2)
+            children.append(
+                {
+                    "child_run_id": str(child.get("id") or ""),
+                    "agent_id": child.get("agent_id") or child.get("subagent_id"),
+                    "subagent_id": child.get("subagent_id"),
+                    "child_session_id": child.get("child_session_id"),
+                    "status": child.get("status"),
+                    "task_index": child.get("task_index"),
+                    "depth": child.get("depth"),
+                    "goal": child.get("goal"),
+                    "started_at": started_at,
+                    "ended_at": ended_at,
+                    "updated_at": updated_at,
+                    "duration_seconds": duration_seconds,
+                    "summary": child.get("summary"),
+                    "error": conversation_failure(child["error"]) if child.get("error") else None,
+                    "tool_count": int(child.get("tool_count") or 0),
+                    "last_tool": child.get("last_tool"),
+                    "handoff_label": child.get("handoff_label"),
+                    "api_calls": child.get("api_calls"),
+                    "input_tokens": child.get("input_tokens"),
+                    "output_tokens": child.get("output_tokens"),
+                    "reasoning_tokens": child.get("reasoning_tokens"),
+                    "files_read": list(child["files_read"])
+                    if isinstance(child.get("files_read"), list)
+                    else [],
+                    "files_written": list(child["files_written"])
+                    if isinstance(child.get("files_written"), list)
+                    else [],
+                }
+            )
+        return children
+
+    def _bind_child_session_context(self, record: Mapping[str, Any], child_session_id: str) -> None:
+        if not child_session_id:
+            return
+        agent_id = str(record.get("agent_id") or "").strip()
+        parent_id = str(record.get("conversation_id") or "").strip()
+        if not agent_id or not parent_id:
+            return
+        try:
+            profile = self.repository.live_profile_path(agent_id)
+        except StoreError:
+            return
+        if not profile.is_dir():
+            return
+        parent_ctx: dict[str, Any] | None = None
+        try:
+            parent_ctx = self.repository.get_conversation_context(profile, parent_id)
+        except StoreError:
+            parent_ctx = None
+        actor = ""
+        tenant = ""
+        base: dict[str, Any] = {}
+        if isinstance(parent_ctx, Mapping) and parent_ctx.get("actor_user_id"):
+            actor = str(parent_ctx.get("actor_user_id") or "")
+            tenant = str(parent_ctx.get("actor_tenant_id") or "")
+            for field_name in ConversationOwnershipContext.model_fields:
+                if field_name in parent_ctx:
+                    base[field_name] = parent_ctx.get(field_name)
+            for extra in ("team_id", "channel_platform"):
+                if parent_ctx.get(extra) is not None:
+                    base[extra] = parent_ctx.get(extra)
+        elif record.get("actor_user_id"):
+            actor = str(record.get("actor_user_id") or "")
+            tenant = str(record.get("actor_tenant_id") or "")
+            ownership = record.get("ownership_context")
+            if isinstance(ownership, Mapping):
+                base.update(dict(ownership))
+            if record.get("channel_platform"):
+                base["channel_platform"] = record.get("channel_platform")
+        if not actor:
+            return
+        child_record = {
+            **base,
+            "conversation_id": child_session_id,
+            "agent_id": agent_id,
+            "actor_user_id": actor,
+            "actor_tenant_id": tenant,
+            "parent_conversation_id": parent_id,
+            "parent_run_id": str(record.get("id") or ""),
+            "executor_workspace_id": None,
+            "created_at": iso(),
+            "legacy_backfill": False,
+        }
+        try:
+            self.repository.create_conversation_context(profile, child_record)
+        except StoreError as error:
+            if error.code != "conversation_context_exists":
+                raise
 
     def active_run(self, agent_id: str, conversation_id: str) -> dict[str, Any] | None:
         for record in self.repository.list_conversation_runs(agent_id, conversation_id, limit=20):
@@ -1092,30 +1219,81 @@ class ConversationRunService:
             elif event_name.startswith("delegation.worker."):
                 children = dict(links.get("children") or {})
                 child_id = str(payload.get("child_run_id") or "")
+                event_timestamp = float(payload.get("timestamp") or now)
+                raw_child_session = str(payload.get("child_session_id") or "").strip()
                 if child_id:
                     previous = dict(children.get(child_id) or {})
+                    child_session_id = (
+                        raw_child_session or str(previous.get("child_session_id") or "").strip()
+                    )
                     state = {
                         "delegation.worker.queued": "pending",
                         "delegation.worker.started": "running",
                         "delegation.worker.completed": str(payload.get("status") or "completed"),
                     }.get(event_name, previous.get("status") or "running")
+                    started_at = previous.get("started_at")
+                    if started_at is None and event_name in {
+                        "delegation.worker.started",
+                        "delegation.worker.activity",
+                        "delegation.worker.text",
+                        "delegation.worker.completed",
+                    }:
+                        started_at = event_timestamp
+                    ended_at = (
+                        event_timestamp
+                        if event_name == "delegation.worker.completed"
+                        else previous.get("ended_at")
+                    )
+                    if "tool_count" in payload and payload.get("tool_count") is not None:
+                        tool_count = int(payload.get("tool_count") or 0)
+                    else:
+                        tool_count = int(previous.get("tool_count") or 0) + (
+                            1
+                            if event_name == "delegation.worker.activity" and payload.get("tool")
+                            else 0
+                        )
                     child = {
                         **previous,
                         "id": child_id,
                         "revision": int(previous.get("revision") or 0) + 1,
                         "parent_run_id": next_record["id"],
                         "status": state,
-                        "task_index": payload.get("task_index"),
-                        "subagent_id": payload.get("subagent_id"),
-                        "child_session_id": payload.get("child_session_id"),
-                        "depth": payload.get("depth"),
-                        "goal": payload.get("goal"),
-                        "updated_at": float(payload.get("timestamp") or now),
+                        "task_index": (
+                            payload["task_index"]
+                            if payload.get("task_index") is not None
+                            else previous.get("task_index")
+                        ),
+                        "subagent_id": payload.get("subagent_id") or previous.get("subagent_id"),
+                        "agent_id": (
+                            payload.get("agent_id")
+                            or payload.get("subagent_id")
+                            or previous.get("agent_id")
+                        ),
+                        "child_session_id": child_session_id or None,
+                        "depth": (
+                            payload["depth"]
+                            if payload.get("depth") is not None
+                            else previous.get("depth")
+                        ),
+                        "goal": payload.get("goal") or previous.get("goal"),
+                        "started_at": started_at,
+                        "ended_at": ended_at,
+                        "updated_at": event_timestamp,
+                        "tool_count": tool_count,
+                        "last_tool": (
+                            payload.get("last_tool")
+                            or payload.get("tool")
+                            or previous.get("last_tool")
+                        ),
+                        "handoff_label": (
+                            payload.get("handoff_label") or previous.get("handoff_label")
+                        ),
                     }
-                    for field in (
+                    for field_name in (
                         "todo_id",
                         "expected_todo_revision",
                         "summary",
+                        "error",
                         "api_calls",
                         "input_tokens",
                         "output_tokens",
@@ -1123,10 +1301,14 @@ class ConversationRunService:
                         "files_read",
                         "files_written",
                     ):
-                        if field in payload:
-                            child[field] = payload.get(field)
+                        if field_name in payload:
+                            child[field_name] = payload.get(field_name)
                     children[child_id] = child
                     links["children"] = children
+                    raw_child_session = child_session_id
+                if raw_child_session:
+                    # Persist child session ownership before exposing worker events to SSE streams.
+                    self._bind_child_session_context(next_record, raw_child_session)
             elif event_name == "execution.budget.updated":
                 budget = dict(next_record.get("execution_budget") or {})
                 budget["turns_used"] = int(payload.get("turns_used") or 0)

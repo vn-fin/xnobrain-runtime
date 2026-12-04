@@ -11,19 +11,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from ..repositories.base import StoreError
 from ..repositories.custom_page_locks import release
 from ..repositories.runtime_update_gate import WorkspaceActivity, workspace_activity
 from .base import ServiceError, iso
+from .citations import (
+    compute_task_bundle_digest,
+    extract_citations_from_messages,
+    sign_test_proof,
+    team_bundled_agent_ids,
+)
 from .constants import DEFAULT_TEAM_COORDINATOR_PROMPT
 from .errors import EXPECTED_ERRORS
 from .team_room_context import ROOM_RUN_PREFIX
 
 MAX_ACTIVE_TEAM_RUNS = 4
+TEST_RUN_TIMEOUT_SECONDS = 90.0
 SUMMARY_CAP = 100_000
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
@@ -50,6 +60,7 @@ class TeamRunService:
         self.analytics = analytics
         self._active: dict[str, _ActiveRun] = {}
         self._by_team: dict[str, str] = {}
+        self._test_run_timeout_seconds = TEST_RUN_TIMEOUT_SECONDS
 
     # ---- public API -----------------------------------------------------
 
@@ -92,6 +103,171 @@ class TeamRunService:
         return await self._run_sync(team_id, body)
 
     @workspace_activity(lambda self: self.repository.data_dir)
+    async def test_run(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute an isolated ephemeral workflow test run and return signed citations."""
+        updates = getattr(self.platform, "runtime_updates", None)
+        if updates is not None:
+            updates.require_dispatch()
+        try:
+            team = self.platform.get_team(team_id)
+        except StoreError as error:
+            if getattr(error, "status", 0) == 404:
+                raise ServiceError("team not found", status=404, code="team_not_found") from error
+            raise
+        if not team.get("enabled", True):
+            raise ServiceError("team is disabled", status=409, code="team_disabled")
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            raise ServiceError("prompt is required", status=422, code="empty_prompt")
+        workflow = self._build_workflow(team, {"task": prompt})
+        await self._require_execution_budgets(team, workflow)
+
+        record = self._new_record(team, {"task": prompt}, workflow, mode="test")
+        record["id"] = "trun_" + uuid.uuid4().hex
+        collector: list[tuple[str, Mapping[str, Any]]] = []
+        record["_test_collector"] = collector
+
+        started = time.monotonic()
+        collected_messages: list[dict[str, Any]] = []
+        temp_sessions: list[tuple[str, str]] = []
+        try:
+            summary = await asyncio.wait_for(
+                self._execute_workflow(record, team, workflow),
+                timeout=self._test_run_timeout_seconds,
+            )
+        except asyncio.TimeoutError as error:
+            raise ServiceError(
+                "test run exceeded 90s time limit", status=504, code="test_run_timeout"
+            ) from error
+        except EXPECTED_ERRORS as error:
+            raise ServiceError(
+                str(error) or "test run failed", status=422, code="test_run_failed"
+            ) from error
+        except Exception as error:
+            logger.warning("Team test-run failed: %s", type(error).__name__)
+            raise ServiceError("test run failed", status=422, code="test_run_failed") from error
+        finally:
+            collected_messages, temp_sessions = self._collect_test_messages(collector)
+            self._cleanup_test_artifacts(
+                team_id=str(team["id"]), run_id=record["id"], sessions=temp_sessions
+            )
+
+        output_markdown = str(summary or "").strip()
+        if not output_markdown:
+            raise ServiceError(
+                "test run produced empty output", status=422, code="test_run_failed"
+            )
+        citations = extract_citations_from_messages(collected_messages)
+        bundled_agents = self._test_bundled_agents(team, workflow)
+        bundle_digest = compute_task_bundle_digest(
+            team,
+            portability=getattr(self.platform, "portability", None),
+            repository=self.repository,
+        )
+        test_proof = sign_test_proof(
+            team_id=str(team["id"]),
+            prompt=prompt,
+            output_markdown=output_markdown,
+            citations=citations,
+            bundle_digest=bundle_digest,
+        )
+        return {
+            "test_run_id": record["id"],
+            "team_id": str(team["id"]),
+            "prompt": prompt,
+            "output_markdown": output_markdown,
+            "latency_ms": max(1, int((time.monotonic() - started) * 1000)),
+            "bundled_agents": bundled_agents,
+            "citations": citations,
+            "bundle_digest": bundle_digest,
+            "test_proof": test_proof,
+        }
+
+    def _collect_test_messages(
+        self, collector: list[tuple[str, Mapping[str, Any]]]
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+        messages: list[dict[str, Any]] = []
+        sessions: list[tuple[str, str]] = []
+        get_conversation = getattr(self.agents, "get_conversation", None)
+        for agent_id, result in collector:
+            if not isinstance(result, Mapping):
+                continue
+            direct_messages = result.get("messages")
+            if isinstance(direct_messages, list):
+                messages.extend(dict(item) for item in direct_messages if isinstance(item, Mapping))
+            elif isinstance(result.get("tool_calls"), list):
+                messages.append({"role": "assistant", "tool_calls": list(result["tool_calls"])})
+            conversation_id = str(result.get("conversation_id") or "").strip()
+            if conversation_id:
+                sessions.append((agent_id, conversation_id))
+                if not isinstance(direct_messages, list) and callable(get_conversation):
+                    with suppress(Exception):
+                        convo = get_conversation(agent_id, conversation_id)
+                        convo_messages = (
+                            convo.get("messages") if isinstance(convo, Mapping) else None
+                        )
+                        if isinstance(convo_messages, list):
+                            messages.extend(
+                                dict(item) for item in convo_messages if isinstance(item, Mapping)
+                            )
+        return messages, sessions
+
+    def _cleanup_test_artifacts(
+        self, *, team_id: str, run_id: str, sessions: list[tuple[str, str]]
+    ) -> None:
+        delete_conversation = getattr(self.agents, "delete_conversation", None)
+        if callable(delete_conversation):
+            for agent_id, conversation_id in dict.fromkeys(sessions):
+                with suppress(Exception):
+                    delete_conversation(agent_id, conversation_id)
+        with suppress(Exception):
+            shutil.rmtree(
+                self.repository.teams_root / "workspaces" / team_id / run_id,
+                ignore_errors=True,
+            )
+
+    def _test_bundled_agents(
+        self, team: Mapping[str, Any], workflow: list[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        index_fn = getattr(self.platform, "_team_agents_index", None)
+        agents_by_id = index_fn() if callable(index_fn) else {}
+        members_by_id = {
+            str(m.get("agent_id") or ""): m
+            for m in team.get("members", []) or []
+            if isinstance(m, Mapping)
+        }
+        steps_by_agent: dict[str, Mapping[str, Any]] = {}
+        for step in workflow:
+            aid = str(step.get("agent_id") or "")
+            if aid and aid not in steps_by_agent:
+                steps_by_agent[aid] = step
+        bundled: list[dict[str, Any]] = []
+        for agent_id in team_bundled_agent_ids(team):
+            meta = agents_by_id.get(agent_id) or {}
+            member = members_by_id.get(agent_id) or {}
+            step = steps_by_agent.get(agent_id) or {}
+            title = (
+                str(meta.get("display_name") or meta.get("title") or agent_id).strip() or agent_id
+            )
+            model = str(step.get("model") or meta.get("model") or "").strip()
+            role = str(member.get("role") or step.get("role") or "specialist").strip()
+            tools = [
+                str(t)
+                for t in (member.get("allowed_tools") or step.get("allowed_tools") or [])
+                if str(t).strip()
+            ]
+            bundled.append(
+                {
+                    "id": agent_id,
+                    "title": title,
+                    "model": model,
+                    "role": role,
+                    "tools": tools,
+                }
+            )
+        return bundled
+
+    @workspace_activity(lambda self: self.repository.data_dir)
     async def _run_sync(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         self.platform.runtime_updates.require_dispatch()
         team = self.platform.get_team(team_id)
@@ -128,7 +304,11 @@ class TeamRunService:
 
     async def _chat_stage(self, record, turn, agent_id, request):
         if turn is None:
-            return await self.agents.chat(agent_id, {**request, "parent_run_id": record["id"]})
+            result = await self.agents.chat(agent_id, {**request, "parent_run_id": record["id"]})
+            collector = record.get("_test_collector")
+            if isinstance(collector, list):
+                collector.append((agent_id, result))
+            return result
 
         async def on_started():
             active = record.setdefault("active_agent_ids", [])
@@ -340,6 +520,8 @@ class TeamRunService:
     # ---- persistence + staleness ---------------------------------------
 
     async def _persist(self, record: dict[str, Any]) -> None:
+        if record.get("mode") == "test":
+            return
         if getattr(self.platform, "run_admission", None) is not None:
             latest = self.repository.get_team_run(record["team_id"], record["id"])
             if latest["status"] in TERMINAL_STATUSES and record["status"] not in TERMINAL_STATUSES:

@@ -86,15 +86,67 @@ class TeamsServiceMixin:
         result["source_revision"] = team_definition(str(result["id"]), result)["source_revision"]
         return result
 
-    def list_teams(self) -> list[dict[str, Any]]:
-        return [self._team_with_description(team) for team in self.repository.list_teams()]
+    def _team_agents_index(self) -> dict[str, Mapping[str, Any]]:
+        list_agents = getattr(self, "list_agents", None)
+        if not callable(list_agents):
+            return {}
+        try:
+            return {
+                str(item["id"]): item
+                for item in list_agents()
+                if isinstance(item, Mapping) and item.get("id")
+            }
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _bundled_agents_for_team(
+        team: Mapping[str, Any], agents_by_id: Mapping[str, Mapping[str, Any]]
+    ) -> list[dict[str, str]]:
+        bundled: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for agent_id in enabled_team_agent_ids(team):
+            if not agent_id or agent_id in seen:
+                continue
+            seen.add(agent_id)
+            meta = agents_by_id.get(agent_id) or {}
+            title = (
+                str(meta.get("display_name") or meta.get("title") or agent_id).strip() or agent_id
+            )
+            bundled.append({"id": agent_id, "title": title})
+        return bundled
+
+    def _team_dto(
+        self,
+        team: Mapping[str, Any],
+        *,
+        agents_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        result = self._team_with_description(team)
+        resolved = agents_by_id if agents_by_id is not None else self._team_agents_index()
+        result["bundled_agents"] = self._bundled_agents_for_team(result, resolved)
+        return result
+
+    def list_teams(
+        self,
+        *,
+        folder_id: str | None = None,
+        department_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        teams = self.repository.list_teams()
+        if folder_id is not None:
+            teams = [team for team in teams if team.get("folder_id") == folder_id]
+        if department_id is not None:
+            teams = [team for team in teams if team.get("department_id") == department_id]
+        agents_by_id = self._team_agents_index()
+        return [self._team_dto(team, agents_by_id=agents_by_id) for team in teams]
 
     def get_team(self, team_id: str) -> dict[str, Any]:
-        return self._team_with_description(self.repository.get_team(team_id))
+        return self._team_dto(self.repository.get_team(team_id))
 
     def _get_team_with_room_revision(self, team_id: str) -> tuple[dict[str, Any], int]:
         team, revision = self.repository.get_team_with_room_revision(team_id)
-        return self._team_with_description(team), revision
+        return self._team_dto(team), revision
 
     def create_team(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self._put_team(uuid.uuid4().hex, body, created_at=iso())
@@ -187,6 +239,10 @@ class TeamsServiceMixin:
             "started_at": record["started_at"],
             "completed_at": record["ended_at"],
         }
+
+    async def test_run_team(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Run an isolated bounded team test execution and return signed proof + citations."""
+        return await self.team_runs.test_run(team_id, body)
 
     @staticmethod
     def _legacy_step_result(step: Mapping[str, Any]) -> dict[str, Any]:
@@ -449,7 +505,23 @@ class TeamsServiceMixin:
         }
         if not team["description"]:
             team["description"] = _default_team_description(team)
-        return self._team_with_description(self.repository.put_team(team, track_room_revision=True))
+        raw_folder_id = (
+            body["folder_id"] if "folder_id" in body else (previous or {}).get("folder_id")
+        )
+        raw_department_id = (
+            body["department_id"]
+            if "department_id" in body
+            else (previous or {}).get("department_id")
+        )
+        folder_id = str(raw_folder_id).strip() or None if raw_folder_id is not None else None
+        department_id = (
+            str(raw_department_id).strip() or None if raw_department_id is not None else None
+        )
+        if folder_id is not None:
+            team["folder_id"] = folder_id
+        if department_id is not None:
+            team["department_id"] = department_id
+        return self._team_dto(self.repository.put_team(team, track_room_revision=True))
 
     @staticmethod
     def _team_step_skills(value: Any) -> list[str]:
