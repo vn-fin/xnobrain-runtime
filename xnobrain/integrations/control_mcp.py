@@ -84,7 +84,7 @@ def organization_platform_servers() -> dict[str, dict[str, str]]:
 
 
 def fetch_catalog(grant: str) -> dict[str, Any]:
-    """Fetch the Control-owned plugin catalog using a scoped personal MCP grant."""
+    """Fetch the Control-owned plugin catalog using a scoped MCP grant."""
     base = control_url()
     token = str(grant or "").strip() if isinstance(grant, str) else ""
     if not base or not token:

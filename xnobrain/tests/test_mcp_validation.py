@@ -6,6 +6,9 @@ from pathlib import Path
 
 from xnobrain.integrations.hermes_support import AgentAPIError
 from xnobrain.integrations.mcp import MCPIntegrationMixin
+from xnobrain.services.base import ServiceError
+from xnobrain.services.mcp import MCPService
+from xnobrain.trusted_context import TrustedRequestContext
 
 
 class _MCPAdapter(MCPIntegrationMixin):
@@ -161,6 +164,32 @@ class MCPValidationTests(unittest.TestCase):
         self.assertEqual(
             self.adapter.get_mcp("agent")["servers"]["remote"]["headers"], {"X-Key": "***"}
         )
+
+
+class MCPOrganizationGrantTests(unittest.TestCase):
+    def test_organization_mcp_management_requires_the_signed_agent(self):
+        organization = TrustedRequestContext(
+            subject="admin-1",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+        )
+        with self.assertRaises(ServiceError) as raised:
+            MCPService._require_organization_grant("research", organization)
+        self.assertEqual(raised.exception.status, 403)
+        self.assertEqual(raised.exception.code, "permission_denied")
+
+        signed = TrustedRequestContext(
+            subject="admin-1",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id="research",
+        )
+        MCPService._require_organization_grant("research", signed)
+        with self.assertRaises(ServiceError):
+            MCPService._require_organization_grant("writer", signed)
+
+        personal = TrustedRequestContext(subject="person-1", tenant_id="tenant-1")
+        MCPService._require_organization_grant("research", personal)
 
 
 if __name__ == "__main__":

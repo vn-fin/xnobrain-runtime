@@ -25,10 +25,24 @@ class MCPService:
         self.profile_path = profile_path
         self.snapshot = snapshot
 
-    def get(self, agent_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _require_organization_grant(agent_id: str, trusted: Any) -> None:
+        """Organization MCP management needs the signed grant for this agent."""
+        if not str(getattr(trusted, "organization_id", "") or ""):
+            return
+        if str(getattr(trusted, "channel_manage_agent_id", "") or "") != agent_id:
+            raise ServiceError(
+                "Organization MCP management requires a signed agent grant",
+                status=403,
+                code="permission_denied",
+            )
+
+    def get(self, agent_id: str, trusted: Any = None) -> dict[str, Any]:
+        self._require_organization_grant(agent_id, trusted)
         return self.agents.get_mcp(agent_id)
 
-    def update(self, agent_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    def update(self, agent_id: str, body: Mapping[str, Any], trusted: Any = None) -> dict[str, Any]:
+        self._require_organization_grant(agent_id, trusted)
         try:
             with lifecycle_gate(self.repository.data_dir, agent_id):
                 return self._update_under_lifecycle(agent_id, body)

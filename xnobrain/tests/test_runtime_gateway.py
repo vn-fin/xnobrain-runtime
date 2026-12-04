@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import os
 import socket
 import unittest
@@ -22,12 +24,37 @@ from xnobrain.integrations.runtime_gateway import (
 from xnobrain.runtime.v1 import runtime_gateway_pb2 as gateway_pb2
 from xnobrain.runtime.v1 import runtime_gateway_pb2_grpc as gateway_grpc
 from xnobrain.trusted_context import (
+    CHANNEL_MANAGE_AGENT_HEADER,
+    CHANNEL_MANAGE_SIGNATURE_HEADER,
     conversation_context_signature,
     encode_conversation_context,
     snapshot_signature,
 )
 
 TOKEN = "runtime-internal-test-token"
+
+
+def _management_signature(
+    path: str,
+    *,
+    method: str = "POST",
+    agent: str = "agent-1",
+    subject: str = "user-1",
+    tenant: str = "tenant-1",
+    organization: str = "org-1",
+) -> str:
+    material = "\n".join(
+        (
+            "organization-channel-management-v1",
+            method,
+            path,
+            subject,
+            tenant,
+            organization,
+            agent,
+        )
+    )
+    return hmac.new(TOKEN.encode(), material.encode(), hashlib.sha256).hexdigest()
 
 
 def _head(*, headers=(), principal=True, path="/xnobrain/api/runtime/v1/test"):
@@ -282,6 +309,58 @@ class RuntimeGatewayTests(unittest.IsolatedAsyncioTestCase):
         relayed = {name.lower(): value for name, value in self.received["headers"]}
         self.assertEqual(relayed["x-xnobrain-verified-conversation-context"], encoded)
         self.assertEqual(relayed["x-xnobrain-conversation-context-signature"], signature)
+
+    async def test_relays_management_headers_only_for_the_path_agent(self) -> None:
+        path = "/xnobrain/api/runtime/v1/agents-plugins/agent-1/install-catalog"
+        for agent, signature, expected in (
+            ("agent-1", _management_signature(path, agent="agent-1"), True),
+            ("agent-1", "forged", False),
+            ("agent-2", _management_signature(path, agent="agent-2"), False),
+        ):
+            self.received.clear()
+            headers = (
+                http_pb2.Header(name=CHANNEL_MANAGE_AGENT_HEADER, values=[agent.encode()]),
+                http_pb2.Header(name=CHANNEL_MANAGE_SIGNATURE_HEADER, values=[signature.encode()]),
+            )
+            call = self.stub.Proxy(
+                _frames(
+                    _head(path=path, headers=headers),
+                    gateway_pb2.RuntimeGatewayServiceProxyRequest(end=http_pb2.StreamEnd()),
+                ),
+                metadata=(("x-xnobrain-internal-token", TOKEN),),
+            )
+            _ = [response async for response in call]
+            relayed = {name.lower(): value for name, value in self.received["headers"]}
+            self.assertEqual(
+                relayed.get(CHANNEL_MANAGE_AGENT_HEADER),
+                agent if expected else None,
+            )
+            self.assertEqual(
+                relayed.get(CHANNEL_MANAGE_SIGNATURE_HEADER),
+                signature if expected else None,
+            )
+
+        # A correctly signed header never authorizes an unscoped management path.
+        unscoped = "/xnobrain/api/runtime/v1/plugins/capabilities"
+        headers = (
+            http_pb2.Header(name=CHANNEL_MANAGE_AGENT_HEADER, values=[b"agent-1"]),
+            http_pb2.Header(
+                name=CHANNEL_MANAGE_SIGNATURE_HEADER,
+                values=[_management_signature(unscoped).encode()],
+            ),
+        )
+        self.received.clear()
+        call = self.stub.Proxy(
+            _frames(
+                _head(path=unscoped, headers=headers),
+                gateway_pb2.RuntimeGatewayServiceProxyRequest(end=http_pb2.StreamEnd()),
+            ),
+            metadata=(("x-xnobrain-internal-token", TOKEN),),
+        )
+        _ = [response async for response in call]
+        relayed = {name.lower(): value for name, value in self.received["headers"]}
+        self.assertNotIn(CHANNEL_MANAGE_AGENT_HEADER, relayed)
+        self.assertNotIn(CHANNEL_MANAGE_SIGNATURE_HEADER, relayed)
 
     async def test_snapshot_intent_only_relays_for_signed_exact_path(self) -> None:
         path = "/xnobrain/api/runtime/v1/community/snapshots/source/export"

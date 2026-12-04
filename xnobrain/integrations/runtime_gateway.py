@@ -35,6 +35,7 @@ from xnobrain.trusted_context import (
     TRUSTED_SIGNATURE_HEADER,
     TRUSTED_SUBJECT_HEADER,
     TRUSTED_TENANT_HEADER,
+    agent_management_path_agent,
     decode_verified_catalog_recipe,
     decode_verified_conversation_context,
     decode_verified_native_provider_intent,
@@ -247,8 +248,18 @@ def _verified_native_provider_intent_headers(
 
 
 def _verified_channel_manager_headers(
-    values, token: str, method: str, path: str, subject: str, tenant_id: str, organization_id: str
+    values,
+    token: str,
+    method: str,
+    path: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
 ) -> list[tuple[str, str]]:
+    """Relay one Control-signed management grant for the path's exact agent."""
+    path_agent = agent_management_path_agent(path)
+    if not path_agent:
+        return []
     captured = {CHANNEL_MANAGE_AGENT_HEADER: [], CHANNEL_MANAGE_SIGNATURE_HEADER: []}
     for header in values:
         name = str(header.name or "").strip().lower()
@@ -258,11 +269,16 @@ def _verified_channel_manager_headers(
     signatures = captured[CHANNEL_MANAGE_SIGNATURE_HEADER]
     if len(agents) != 1 or len(signatures) != 1:
         return []
+    if agents[0] != path_agent:
+        return []
     if not verify_channel_manager(
         token, method, path, subject, tenant_id, organization_id, agents[0], signatures[0]
     ):
         return []
-    return [(CHANNEL_MANAGE_AGENT_HEADER, agents[0]), (CHANNEL_MANAGE_SIGNATURE_HEADER, signatures[0])]
+    return [
+        (CHANNEL_MANAGE_AGENT_HEADER, agents[0]),
+        (CHANNEL_MANAGE_SIGNATURE_HEADER, signatures[0]),
+    ]
 
 
 def _verified_snapshot_headers(

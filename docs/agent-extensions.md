@@ -8,10 +8,17 @@ personal workspace. XNORouter remains a separate service.
 ## Exposure and authority
 
 `FT_ENABLE_AGENT_EXTENSIONS` defaults to true; malformed values disable the new
-routes. The UI consumes `VITE_FT_ENABLE_AGENT_EXTENSIONS`. Control and Runtime
-reject extension management in organization contexts. A feature switch grants
-no ownership. All profile and operation calls require a Control-verified subject
-and tenant; an imported profile's durable owner marker must match.
+routes. The UI consumes `VITE_FT_ENABLE_AGENT_EXTENSIONS`. In an organization
+workspace, Control accepts extension management only for an organization
+administrator, and only for the exact organization agent named by
+`x-xnobrain-channel-manage-agent` with a matching
+`x-xnobrain-channel-manage-signature`. Runtime verifies that signature again and
+requires the agent in the header to equal the agent in the route. Personal
+workspaces keep the existing Control-verified subject and tenant rule. A
+feature switch grants no ownership. All profile and operation calls require a
+Control-verified subject and tenant; an imported profile's durable owner marker
+must match, and organization profiles record the organization (never `""`) in
+that marker.
 
 The Plugins destination is `/plugins?agent=<id>&tab=catalog|installed|hooks`.
 `panel=tools` opens per-agent capabilities on the existing agent route. Source
@@ -654,10 +661,12 @@ sends only the current Control MCP grant; Control injects the hosted server's
 credential, which never reaches Runtime. Without `RUNTIME_CONTROL_URL`, the
 install fails with `503 mcp_unavailable`.
 
-Organization workspaces (`RUNTIME_WORKSPACE_OWNER_KIND=organization`) cannot
-install catalog entries, so with `FT_ENABLE_XNO_MCP` on (the default) and a
-Control URL configured, Runtime adds `xnobrain-xno-financial-statements` to
-each profile's managed servers in memory as an optional server. It is not
-written to the profile, and an installed server of the same name wins. Like
-other Control-proxied servers, it reports `needs_sign_in` until a chat run
-supplies a grant.
+Organization workspaces (`RUNTIME_WORKSPACE_OWNER_KIND=organization`) install
+catalog entries for the exact organization agent authorized by the signed
+management header; the stored connection still belongs to the organization, so
+it survives administrator changes while only that agent's runs can use it. With
+`FT_ENABLE_XNO_MCP` on (the default) and a Control URL configured, Runtime also
+adds `xnobrain-xno-financial-statements` to each profile's managed servers in
+memory as an optional server. It is not written to the profile, and an installed
+server of the same name wins. Like other Control-proxied servers, it reports
+`needs_sign_in` until a chat run supplies a grant.

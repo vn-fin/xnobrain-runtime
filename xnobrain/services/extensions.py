@@ -58,25 +58,51 @@ class ExtensionsService:
         self.store = ExtensionOperationStore(repository.data_dir)
         self.worker = ExtensionOperationWorker(self)
 
-    def _personal_identity(self, trusted: Any) -> str:
+    def _personal_identity(self, trusted: Any, agent_id: str | None = None) -> str:
+        """Return the durable owner key for a verified workspace request.
+
+        Organization plugin management is accepted only for the agent named by
+        the Control-signed management header. Organization-wide plugin storage
+        such as marketplaces passes ``agent_id=None`` because Control already
+        requires an organization administrator for those paths.
+        """
         self._require_feature()
-        if not getattr(trusted, "subject", "") or not getattr(trusted, "tenant_id", ""):
+        subject = str(getattr(trusted, "subject", "") or "")
+        tenant_id = str(getattr(trusted, "tenant_id", "") or "")
+        if not subject or not tenant_id:
             raise ServiceError(
                 "Verified personal identity required", status=401, code="identity_required"
             )
         ownership = dict(getattr(trusted, "ownership_context", None) or {})
-        if getattr(trusted, "organization_id", "") or ownership.get("owner_kind") == "organization":
-            raise ServiceError("Personal workspace required", status=403, code="permission_denied")
+        organization_id = str(getattr(trusted, "organization_id", "") or "")
+        if organization_id or ownership.get("owner_kind") == "organization":
+            if not organization_id:
+                raise ServiceError(
+                    "Organization workspace required", status=403, code="permission_denied"
+                )
+            if agent_id is not None and (
+                str(getattr(trusted, "channel_manage_agent_id", "") or "") != agent_id
+            ):
+                raise ServiceError(
+                    "Organization plugin management requires a signed agent grant",
+                    status=403,
+                    code="permission_denied",
+                )
+            if ownership.get("state", "active") != "active":
+                raise ServiceError(
+                    "Organization workspace is inactive", status=403, code="permission_denied"
+                )
+            return f"{tenant_id}\0organization:{organization_id}"
         if ownership.get("state", "active") != "active":
             raise ServiceError(
                 "Personal workspace is inactive", status=403, code="permission_denied"
             )
-        return f"{trusted.tenant_id}\0{trusted.subject}"
+        return f"{tenant_id}\0{subject}"
 
     def _profile(
         self, agent_id: str, trusted: Any, *, recover_publication: bool = True
     ) -> tuple[Path, str]:
-        owner_key = self._personal_identity(trusted)
+        owner_key = self._personal_identity(trusted, agent_id)
         try:
             profile = Path(self.agents.profile_path(agent_id))
         except Exception as error:
@@ -94,6 +120,11 @@ class ExtensionsService:
             raise ServiceError(
                 "Profile ownership unavailable", status=403, code="permission_denied"
             )
+        ownership = dict(getattr(trusted, "ownership_context", None) or {})
+        organization_id = str(getattr(trusted, "organization_id", "") or "")
+        organization_request = bool(
+            organization_id or ownership.get("owner_kind") == "organization"
+        )
         if marker.exists():
             try:
                 owner = json.loads(marker.read_text(encoding="utf-8"))
@@ -101,15 +132,36 @@ class ExtensionsService:
                 raise ServiceError(
                     "Profile ownership unavailable", status=403, code="permission_denied"
                 ) from error
-            expected = {
-                "subject": trusted.subject,
-                "tenant_id": trusted.tenant_id,
-                "organization_id": "",
-            }
-            if owner != expected:
-                raise ServiceError(
-                    "Profile ownership unavailable", status=403, code="permission_denied"
-                )
+            if organization_request:
+                if not isinstance(owner, dict) or (
+                    owner.get("tenant_id") != trusted.tenant_id
+                    or owner.get("organization_id") != organization_id
+                ):
+                    raise ServiceError(
+                        "Profile ownership unavailable", status=403, code="permission_denied"
+                    )
+            else:
+                expected = {
+                    "subject": trusted.subject,
+                    "tenant_id": trusted.tenant_id,
+                    "organization_id": "",
+                }
+                if owner != expected:
+                    raise ServiceError(
+                        "Profile ownership unavailable", status=403, code="permission_denied"
+                    )
+        elif organization_request:
+            # The organization owns the agent profile, not the administrator who
+            # first manages it, so the marker never records the request subject
+            # as the durable owner.
+            self.repository.atomic_json(
+                marker,
+                {
+                    "subject": str(trusted.subject),
+                    "tenant_id": str(trusted.tenant_id),
+                    "organization_id": organization_id,
+                },
+            )
         if recover_publication:
             self._recover_publication(agent_id, profile)
             if (extension_policy.state_root(profile) / "mcp-recovery.json").exists():
@@ -711,10 +763,6 @@ class ExtensionsService:
         from uuid import UUID
 
         profile, _ = self._profile(agent_id, trusted)
-        if trusted.organization_id:
-            raise ServiceError(
-                "Personal workspace required", status=422, code="mcp_workspace_unsupported"
-            )
         if not _PLUGIN_ID.fullmatch(str(plugin_id or "")):
             raise ServiceError("Unknown provider", status=422, code="invalid_provider")
         with self._lifecycle(agent_id):
@@ -871,7 +919,7 @@ class ExtensionsService:
     def install_catalog(self, agent_id: str, body: dict[str, Any], trusted: Any) -> dict[str, Any]:
         profile, _owner = self._profile(agent_id, trusted)
         self._set_mcp_grant(profile, trusted)
-        entry = self._catalog_entry(body, trusted)
+        entry = self._catalog_entry(body, trusted, agent_id)
         server_config, endpoint_mode, auth_configured = self._catalog_server_config(
             entry, body.get("fields", {}), body.get("connection_id")
         )
@@ -952,8 +1000,8 @@ class ExtensionsService:
             "auth_configured": auth_configured,
         }
 
-    def _catalog_entry(self, body: dict[str, Any], trusted: Any) -> dict[str, Any]:
-        self._personal_identity(trusted)
+    def _catalog_entry(self, body: dict[str, Any], trusted: Any, agent_id: str) -> dict[str, Any]:
+        self._personal_identity(trusted, agent_id)
         entry = getattr(trusted, "catalog_recipe", None)
         if not isinstance(entry, dict) or not entry:
             raise ServiceError(
@@ -2101,7 +2149,26 @@ class ExtensionOperationWorker:
             return
         from ..trusted_context import TrustedRequestContext
 
-        trusted = TrustedRequestContext(subject=subject, tenant_id=tenant_id)
+        if subject.startswith("organization:"):
+            organization_id = subject.partition(":")[2]
+            if not organization_id:
+                self.service.store.update(
+                    operation,
+                    status="FAILED",
+                    error={
+                        "code": "operation_identity_invalid",
+                        "message": "Operation identity is invalid",
+                    },
+                )
+                return
+            trusted = TrustedRequestContext(
+                subject=subject,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                channel_manage_agent_id=agent_id,
+            )
+        else:
+            trusted = TrustedRequestContext(subject=subject, tenant_id=tenant_id)
         profile, _ = self.service._profile(agent_id, trusted, recover_publication=False)
         self.service._require_profile_generation(profile, inputs.get("profile_generation"))
         plugin_id = inputs["plugin_id"]
