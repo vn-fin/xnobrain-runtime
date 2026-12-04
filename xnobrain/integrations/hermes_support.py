@@ -52,7 +52,7 @@ SKILL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_TEXT_CHARS = 200_000
 MAX_FILE_BYTES = 5 * 1024 * 1024
 TODO_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
-CONNECT_KINDS = {"catalog_mcp", "plugin_mcp", "custom_mcp"}
+CONNECT_KINDS = {"catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp"}
 CONNECT_AUTH_KINDS = {"oauth", "api_key", "none"}
 CHANNEL_CONNECT_KIND = "channel"
 CHANNEL_CONNECT_PLATFORMS = set(platform_ids())
@@ -235,15 +235,19 @@ def _integration_connect_event(result: Any) -> dict[str, Any] | None:
             request["organization_id"] = organization_id
         return {"event": "integration.connect_requested", "request": request}
 
-    if kind not in CONNECT_KINDS or auth_kind not in CONNECT_AUTH_KINDS:
+    if kind not in CONNECT_KINDS:
+        return None
+    # `manage_mcp` lists existing servers and carries no auth kind.
+    if kind != "manage_mcp" and auth_kind not in CONNECT_AUTH_KINDS:
         return None
     request = {
         "id": request_id,
         "kind": kind,
         "agent_id": agent_id,
         "display_name": display_name,
-        "auth_kind": auth_kind,
     }
+    if auth_kind in CONNECT_AUTH_KINDS:
+        request["auth_kind"] = auth_kind
     for key in ("catalog_id", "plugin_id", "server_name", "url", "reason"):
         value = text(key)
         if value is not None:
