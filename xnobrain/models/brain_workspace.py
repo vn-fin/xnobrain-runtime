@@ -108,7 +108,10 @@ class BrainTaskSave(BaseModel):
     folder_id: str | None = Field(
         default=None,
         max_length=128,
-        description="Task folder ID from brain_task_list or brain_task_folder_save. Pass empty string '' to remove from folder.",
+        description=(
+            "Required when creating a Task. Task folder ID from brain_task_list or "
+            "brain_task_folder_save. Every Task (team agent) must belong to a Task folder."
+        ),
     )
     department_id: str | None = Field(default=None, max_length=128)
     orchestrator_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -127,6 +130,16 @@ class BrainTaskSave(BaseModel):
     def validate_save(self) -> "BrainTaskSave":
         if self.task_id is None and not (self.name and self.name.strip()):
             raise ValueError("name is required when creating a task")
+        if self.task_id is None and not (self.folder_id and self.folder_id.strip()):
+            raise ValueError(
+                "folder_id is required when creating a task; create or select a Task folder first with brain_task_folder_save"
+            )
+        if (
+            self.task_id is not None
+            and "folder_id" in self.model_fields_set
+            and not (self.folder_id and self.folder_id.strip())
+        ):
+            raise ValueError("folder_id cannot be empty; every task must belong to a Task folder")
         return self
 
 
@@ -134,6 +147,26 @@ class BrainTaskDelete(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_id: str = Field(min_length=1, max_length=128)
+
+
+class BrainTaskRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Existing Task/Team ID from brain_task_list.",
+    )
+    prompt: str = Field(
+        min_length=1,
+        max_length=20_000,
+        description="Request or objective for the Team to execute.",
+    )
+    synthesis_instruction: str | None = Field(
+        default=None,
+        max_length=10_000,
+        description="Optional guidance for combining parallel team stage outputs.",
+    )
 
 
 class BrainTaskFolderSave(BaseModel):

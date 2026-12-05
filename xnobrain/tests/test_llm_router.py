@@ -2157,6 +2157,29 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
             suggest.assert_not_called()
             self.assertNotIn(b'"event":"run.suggestions"', payload)
 
+    def test_sanitize_suggestions_filters_assistant_voice(self) -> None:
+        from xnobrain.integrations.conversation_stream import _sanitize_suggestions
+
+        cleaned = _sanitize_suggestions(
+            "\n".join(
+                [
+                    "1. Bạn muốn tôi gỡ Brain khỏi task không?",
+                    "2. Would you like me to run this now?",
+                    "3. Giữ Brain làm điều phối",
+                    "4. Gỡ Brain khỏi vai trò điều phối",
+                    "5. Chạy thử task ngay",
+                ]
+            )
+        )
+        self.assertEqual(
+            cleaned,
+            [
+                "Giữ Brain làm điều phối",
+                "Gỡ Brain khỏi vai trò điều phối",
+                "Chạy thử task ngay",
+            ],
+        )
+
     async def test_native_session_runner_loads_existing_history(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

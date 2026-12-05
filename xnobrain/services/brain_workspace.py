@@ -15,12 +15,14 @@ from ..models.brain_workspace import (
     BrainTaskFolderDelete,
     BrainTaskFolderSave,
     BrainTaskList,
+    BrainTaskRun,
     BrainTaskSave,
 )
 from ..repositories.base import StoreError
 from .base import ServiceError
 from .constants import SAFE_TOOLSETS
 from .conversation_authority import require_run
+from .teams import resolve_team_lead
 
 
 class BrainWorkspaceService:
@@ -98,6 +100,35 @@ class BrainWorkspaceService:
         if updates is not None:
             updates.require_dispatch()
 
+    @staticmethod
+    def _reject_brain_in_team_inputs(body: BrainTaskSave, provided: set[str]) -> None:
+        if any(member.agent_id.strip() == BIG_BROTHER_AGENT_ID for member in (body.members or [])):
+            raise ServiceError(
+                "Brain (big-brother) cannot be a member of a Task/Team. Only specialist agents belong inside a Team; Brain works with teams using brain_task_run.",
+                status=422,
+                code="brain_not_allowed_in_team",
+            )
+        if any(
+            (step.agent_id or "").strip() == BIG_BROTHER_AGENT_ID for step in (body.workflow or [])
+        ):
+            raise ServiceError(
+                "Workflow steps inside a Task/Team cannot use Brain (big-brother). Assign specialist agents only.",
+                status=422,
+                code="brain_not_allowed_in_team",
+            )
+        if (
+            "orchestrator_id" in provided
+            and (body.orchestrator_id or "").strip() == BIG_BROTHER_AGENT_ID
+        ) or (
+            "synthesis_agent_id" in provided
+            and (body.synthesis_agent_id or "").strip() == BIG_BROTHER_AGENT_ID
+        ):
+            raise ServiceError(
+                "Teams cannot use Brain (big-brother) as orchestrator_id or synthesis_agent_id. Select a specialist agent or omit orchestrator_id to pick one automatically.",
+                status=422,
+                code="brain_not_allowed_in_team",
+            )
+
     async def execute(
         self,
         name: str,
@@ -107,6 +138,8 @@ class BrainWorkspaceService:
         session: str,
         run_id: str,
         trusted: Any,
+        tool_progress_callback: Any = None,
+        admission: Any = None,
     ) -> dict[str, Any]:
         def guard() -> Any:
             return self.authority(agent, session, run_id, trusted)
@@ -234,23 +267,61 @@ class BrainWorkspaceService:
             body = BrainTaskSave.model_validate(args)
             self._require_dispatch()
             provided = body.model_fields_set
-            if "folder_id" in provided and body.folder_id:
-                folder_id = body.folder_id.strip()
-                known_folders = {str(item["id"]) for item in self._safe_list_folders(verified)}
+            self._reject_brain_in_team_inputs(body, provided)
+            known_folders = {str(item["id"]) for item in self._safe_list_folders(verified)}
+            if body.task_id is None:
+                folder_id = (body.folder_id or "").strip()
+                if not folder_id:
+                    raise ServiceError(
+                        "A Task folder is required before creating a Task. Call brain_task_folder_save first, then pass its folder_id.",
+                        status=422,
+                        code="task_folder_required",
+                    )
                 if folder_id not in known_folders:
                     raise ServiceError(
-                        f"Task folder '{folder_id}' was not found",
+                        f"Task folder '{folder_id}' was not found. Call brain_task_list or brain_task_folder_save first.",
+                        status=404,
+                        code="task_folder_not_found",
+                    )
+            elif "folder_id" in provided:
+                folder_id = (body.folder_id or "").strip()
+                if not folder_id:
+                    raise ServiceError(
+                        "Every Task must belong to a Task folder; folder_id cannot be cleared.",
+                        status=422,
+                        code="task_folder_required",
+                    )
+                if folder_id not in known_folders:
+                    raise ServiceError(
+                        f"Task folder '{folder_id}' was not found. Call brain_task_list or brain_task_folder_save first.",
                         status=404,
                         code="task_folder_not_found",
                     )
 
             if body.task_id is None:
+                member_dicts = [member.model_dump(mode="json") for member in (body.members or [])]
+                workflow_dicts = [
+                    step.model_dump(mode="json", exclude_none=True)
+                    for step in (body.workflow or [])
+                ]
+                lead_id = resolve_team_lead(
+                    {
+                        "orchestrator_id": (body.orchestrator_id or "").strip(),
+                        "synthesis_agent_id": (body.synthesis_agent_id or "").strip(),
+                        "members": member_dicts,
+                        "workflow": workflow_dicts,
+                    }
+                )
+                if not lead_id or lead_id == BIG_BROTHER_AGENT_ID:
+                    raise ServiceError(
+                        "Create at least one specialist agent first. Teams cannot include or consist only of Brain (big-brother).",
+                        status=422,
+                        code="team_requires_specialist_member",
+                    )
                 payload: dict[str, Any] = {
                     "name": (body.name or "").strip(),
-                    "orchestrator_id": (body.orchestrator_id or BIG_BROTHER_AGENT_ID).strip(),
-                    "members": [
-                        member.model_dump(mode="json") for member in (body.members or [])
-                    ],
+                    "orchestrator_id": lead_id,
+                    "members": member_dicts,
                 }
                 if body.description is not None:
                     payload["description"] = body.description
@@ -261,9 +332,7 @@ class BrainWorkspaceService:
                 if body.synthesis_instruction is not None:
                     payload["synthesis_instruction"] = body.synthesis_instruction
                 if body.workflow is not None:
-                    payload["workflow"] = [
-                        step.model_dump(mode="json", exclude_none=True) for step in body.workflow
-                    ]
+                    payload["workflow"] = workflow_dicts
                 if body.folder_id:
                     payload["folder_id"] = body.folder_id.strip()
                 if body.department_id:
@@ -315,8 +384,35 @@ class BrainWorkspaceService:
                 merged["max_depth"] = body.max_depth
             if "enabled" in provided and body.enabled is not None:
                 merged["enabled"] = body.enabled
+            non_brain_members = [
+                member
+                for member in (merged.get("members") or [])
+                if str((member or {}).get("agent_id") or "").strip() != BIG_BROTHER_AGENT_ID
+            ]
+            if non_brain_members:
+                merged["members"] = non_brain_members
+            resolved_lead = resolve_team_lead(merged)
+            if resolved_lead and resolved_lead != BIG_BROTHER_AGENT_ID:
+                if merged.get("orchestrator_id") == BIG_BROTHER_AGENT_ID:
+                    merged["orchestrator_id"] = resolved_lead
+                if merged.get("synthesis_agent_id") == BIG_BROTHER_AGENT_ID:
+                    merged["synthesis_agent_id"] = resolved_lead
             updated = self.platform.update_team(body.task_id, merged)
             return {"task": updated, "created": False}
+
+        if name == "brain_task_run":
+            body = BrainTaskRun.model_validate(args)
+            self._require_dispatch()
+            return await self.platform.team_chat.execute_team_workflow(
+                body.task_id,
+                body.prompt,
+                parent_run_id=run_id,
+                synthesis_instruction=body.synthesis_instruction,
+                emit_worker_event=tool_progress_callback,
+                admission=admission,
+                tool_name="brain_task_run",
+                synthesize_parallel_leaves=True,
+            )
 
         if name == "brain_task_delete":
             body = BrainTaskDelete.model_validate(args)

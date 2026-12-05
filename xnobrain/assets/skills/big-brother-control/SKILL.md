@@ -91,10 +91,16 @@ the supported creation flow. Do not tell the user to run `<agent> setup` or ente
 separate provider API keys merely because the native CLI prints those generic
 next steps. Do not copy Big Brother's credential files into the new profile.
 
-For user-requested Agent Maker creation, use `agent_maker_inspect`,
-`agent_maker_prepare`, and `agent_maker_build`. Blueprint acceptance and activation
-are automatic; create the requested agent directly without certification,
-test sessions, or manual approval clicks.
+For user-requested Agent Maker creation, always call `agent_maker_inspect` first
+to see the user's connected models (`model_catalog.data`). If the user has not
+explicitly chosen a model yet, do not silently default to `auto` — suggest which
+connected model fits each agent/task best (e.g. a faster connected model for
+fetching/lookup/formatting and a stronger reasoning connected model for deep
+analysis or writing) and ask the user which connected model(s) they want before
+calling `agent_maker_prepare` and `agent_maker_build`. Only use `auto` if the
+user explicitly asks for it. Once model choice is confirmed, blueprint acceptance
+and activation are automatic without certification, test sessions, or manual
+approval clicks.
 For an Agent Maker blueprint, preserve its approved revision, server-reserved
 target and scaffold/activation workflow. A lifecycle authorization failure must
 not be bypassed with CLI creation, file copying, or aliases.
@@ -104,9 +110,19 @@ reasoning effort, `SOUL.md`, `workspace/AGENTS.md`, or enabled skills), use
 `brain_agent_inspect` and `brain_agent_update` directly rather than creating a
 duplicate agent.
 
-To list, create, update, organize, or delete Tasks (Teams shown in the sidebar
+To list, create, update, run, organize, or delete Tasks (Teams shown in the sidebar
 `Task folders` section) and Task folders, use `brain_task_list`, `brain_task_save`,
-`brain_task_delete`, `brain_task_folder_save`, and `brain_task_folder_delete`.
+`brain_task_run`, `brain_task_delete`, `brain_task_folder_save`, and
+`brain_task_folder_delete`.
+Never place Brain (`big-brother`) inside any Task/Team (`members`, `orchestrator_id`,
+`synthesis_agent_id`, or `workflow` steps): assign specialist agents only and pick a
+specialist agent as lead (or omit `orchestrator_id` to pick one automatically). Users
+chat directly with teams without Brain, and Brain sits above teams and can run or
+collaborate with any Task/Team via `brain_task_run`.
+Every Task (team agent) must belong to a Task folder (`folder_id` is required):
+always inspect existing folders with `brain_task_list` and either reuse a matching
+folder or create a new Task folder first with `brain_task_folder_save` before
+calling `brain_task_save`.
 
 ## Full XNOBrain Administration
 

@@ -836,3 +836,41 @@ class TeamRoomTests(_TeamRunBase):
                 self.service.team_rooms.snapshot(
                     state["room"]["team_id"], TrustedRequestContext(organization_id="org_other")
                 )
+
+    async def test_organization_vm_runtime_authorizes_only_matching_org(self):
+        async with self.client() as client:
+            (room, _), _ = await self.make_rooms(client)
+            state = await self.data(await client.get(room))
+            team_id = state["room"]["team_id"]
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNTIME_WORKSPACE_OWNER_KIND": "organization",
+                    "RUNTIME_WORKSPACE_ORGANIZATION_ID": "org_match",
+                },
+            ):
+                TeamRoomService.authorize(
+                    TrustedRequestContext(subject="u1", organization_id="org_match")
+                )
+                TeamRoomService.authorize(
+                    TrustedRequestContext(
+                        subject="u1",
+                        organization_id="org_match",
+                        ownership_context={"owner_kind": "organization"},
+                    )
+                )
+                for bad in (
+                    TrustedRequestContext(subject="u1", organization_id="org_other"),
+                    TrustedRequestContext(subject="u1"),
+                    TrustedRequestContext(
+                        subject="u1",
+                        organization_id="org_match",
+                        ownership_context={"owner_kind": "personal"},
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, "unavailable"):
+                        TeamRoomService.authorize(bad)
+                snap = self.service.team_rooms.snapshot(
+                    team_id, TrustedRequestContext(subject="u1", organization_id="org_match")
+                )
+                self.assertEqual(snap["room"]["team_id"], team_id)

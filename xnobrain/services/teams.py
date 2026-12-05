@@ -59,6 +59,33 @@ def enabled_team_agent_ids(team: Mapping[str, Any]) -> list[str]:
     return [agent_id for agent_id in participants if members.get(agent_id, True)]
 
 
+def resolve_team_lead(team: Mapping[str, Any]) -> str:
+    """Resolve the lead specialist agent ID for a team without picking Brain if avoidable."""
+    orchestrator_id = str(team.get("orchestrator_id") or "").strip()
+    if orchestrator_id and orchestrator_id != BIG_BROTHER_AGENT_ID:
+        return orchestrator_id
+    synthesis_agent_id = str(team.get("synthesis_agent_id") or "").strip()
+    if synthesis_agent_id and synthesis_agent_id != BIG_BROTHER_AGENT_ID:
+        return synthesis_agent_id
+    for step in reversed(list(team.get("workflow") or ())):
+        if isinstance(step, Mapping):
+            step_agent = str(step.get("agent_id") or "").strip()
+            if step_agent and step_agent != BIG_BROTHER_AGENT_ID:
+                return step_agent
+    members = list(team.get("members") or ())
+    for member in members:
+        if isinstance(member, Mapping) and member.get("enabled", True):
+            member_id = str(member.get("agent_id") or "").strip()
+            if member_id and member_id != BIG_BROTHER_AGENT_ID:
+                return member_id
+    for member in members:
+        if isinstance(member, Mapping):
+            member_id = str(member.get("agent_id") or "").strip()
+            if member_id and member_id != BIG_BROTHER_AGENT_ID:
+                return member_id
+    return orchestrator_id
+
+
 def _default_team_description(team: Mapping[str, Any]) -> str:
     count = len(enabled_team_agent_ids(team))
     unit = "agent" if count == 1 else "agents"
@@ -105,8 +132,12 @@ class TeamsServiceMixin:
     ) -> list[dict[str, str]]:
         bundled: list[dict[str, str]] = []
         seen: set[str] = set()
-        for agent_id in enabled_team_agent_ids(team):
+        ids = enabled_team_agent_ids(team)
+        has_specialist = any(agent_id and agent_id != BIG_BROTHER_AGENT_ID for agent_id in ids)
+        for agent_id in ids:
             if not agent_id or agent_id in seen:
+                continue
+            if has_specialist and agent_id == BIG_BROTHER_AGENT_ID:
                 continue
             seen.add(agent_id)
             meta = agents_by_id.get(agent_id) or {}

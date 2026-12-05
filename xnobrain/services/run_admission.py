@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -186,6 +186,40 @@ class RunAdmissionService:
             status=503,
             code="capacity_service_unavailable",
         )
+
+    @asynccontextmanager
+    async def admit_ephemeral(self, run_id: str, kind: str = "team"):
+        """Register, claim, and release an immediate admission for an ephemeral run."""
+        admission = await self.client.register(run_id, kind=kind, immediate=True)
+        if admission.get("state") != "offered":
+            with suppress(ServiceError):
+                await self.client.receipt(admission, "cancelled")
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            )
+        admission = await self.client.claim(admission)
+        if admission.get("state") != "starting":
+            with suppress(ServiceError):
+                await self.client.receipt(admission, "cancelled")
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            )
+        final_state = "finished"
+        try:
+            with admitted_root(admission):
+                with suppress(ServiceError):
+                    await self.client.receipt(admission, "running")
+                yield admission
+        except BaseException:
+            final_state = "cancelled"
+            raise
+        finally:
+            with suppress(ServiceError):
+                await self.client.receipt(admission, final_state)
 
     async def _loop(self):
         while True:

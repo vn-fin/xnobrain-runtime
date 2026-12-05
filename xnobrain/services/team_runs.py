@@ -33,7 +33,7 @@ from .errors import EXPECTED_ERRORS
 from .team_room_context import ROOM_RUN_PREFIX
 
 MAX_ACTIVE_TEAM_RUNS = 4
-TEST_RUN_TIMEOUT_SECONDS = 90.0
+TEST_RUN_TIMEOUT_SECONDS: float | None = None
 SUMMARY_CAP = 100_000
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
@@ -130,14 +130,34 @@ class TeamRunService:
         started = time.monotonic()
         collected_messages: list[dict[str, Any]] = []
         temp_sessions: list[tuple[str, str]] = []
+        capacity = getattr(self.platform, "run_admission", None)
         try:
-            summary = await asyncio.wait_for(
-                self._execute_workflow(record, team, workflow),
-                timeout=self._test_run_timeout_seconds,
-            )
+            timeout = self._test_run_timeout_seconds
+            if capacity is not None and hasattr(capacity, "admit_ephemeral"):
+                async with capacity.admit_ephemeral(record["id"], kind="team"):
+                    coro = self._execute_workflow(record, team, workflow)
+                    summary = (
+                        await asyncio.wait_for(coro, timeout=timeout)
+                        if timeout is not None and timeout > 0
+                        else await coro
+                    )
+            else:
+                coro = self._execute_workflow(record, team, workflow)
+                summary = (
+                    await asyncio.wait_for(coro, timeout=timeout)
+                    if timeout is not None and timeout > 0
+                    else await coro
+                )
         except asyncio.TimeoutError as error:
+            limit = max(1, int(round(self._test_run_timeout_seconds or 0)))
             raise ServiceError(
-                "test run exceeded 90s time limit", status=504, code="test_run_timeout"
+                f"test run exceeded {limit}s time limit", status=504, code="test_run_timeout"
+            ) from error
+        except ServiceError as error:
+            if error.status in {429, 503}:
+                raise
+            raise ServiceError(
+                str(error) or "test run failed", status=422, code="test_run_failed"
             ) from error
         except EXPECTED_ERRORS as error:
             raise ServiceError(

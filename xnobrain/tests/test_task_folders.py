@@ -121,11 +121,11 @@ class TaskFoldersTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(team_a_data["department_id"], "dept_macro")
             self.assertEqual(
                 [item["id"] for item in team_a_data["bundled_agents"]],
-                ["big-brother", analyst_id],
+                [analyst_id],
             )
             self.assertEqual(
                 [item["title"] for item in team_a_data["bundled_agents"]],
-                ["Brain", "Quant Analyst"],
+                ["Quant Analyst"],
             )
 
             team_b = await client.post(

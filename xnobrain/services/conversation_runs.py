@@ -679,7 +679,13 @@ class ConversationRunService:
             )
         return children
 
-    def _bind_child_session_context(self, record: Mapping[str, Any], child_session_id: str) -> None:
+    def _bind_child_session_context(
+        self,
+        record: Mapping[str, Any],
+        child_session_id: str,
+        *,
+        child_agent_id: str | None = None,
+    ) -> None:
         if not child_session_id:
             return
         agent_id = str(record.get("agent_id") or "").strip()
@@ -719,10 +725,21 @@ class ConversationRunService:
                 base["channel_platform"] = record.get("channel_platform")
         if not actor:
             return
+        target_agent_id = str(child_agent_id or "").strip() or agent_id
+        target_profile = profile
+        if target_agent_id != agent_id:
+            try:
+                candidate_profile = self.repository.live_profile_path(target_agent_id)
+            except StoreError:
+                candidate_profile = None
+            if candidate_profile is not None and candidate_profile.is_dir():
+                target_profile = candidate_profile
+            else:
+                target_agent_id = agent_id
         child_record = {
             **base,
             "conversation_id": child_session_id,
-            "agent_id": agent_id,
+            "agent_id": target_agent_id,
             "actor_user_id": actor,
             "actor_tenant_id": tenant,
             "parent_conversation_id": parent_id,
@@ -732,7 +749,7 @@ class ConversationRunService:
             "legacy_backfill": False,
         }
         try:
-            self.repository.create_conversation_context(profile, child_record)
+            self.repository.create_conversation_context(target_profile, child_record)
         except StoreError as error:
             if error.code != "conversation_context_exists":
                 raise
@@ -1308,7 +1325,20 @@ class ConversationRunService:
                     raw_child_session = child_session_id
                 if raw_child_session:
                     # Persist child session ownership before exposing worker events to SSE streams.
-                    self._bind_child_session_context(next_record, raw_child_session)
+                    child_agent = (
+                        str(payload.get("agent_id") or "").strip()
+                        or (
+                            str(children[child_id].get("agent_id") or "").strip()
+                            if child_id and child_id in children
+                            else ""
+                        )
+                        or None
+                    )
+                    self._bind_child_session_context(
+                        next_record,
+                        raw_child_session,
+                        child_agent_id=child_agent,
+                    )
             elif event_name == "execution.budget.updated":
                 budget = dict(next_record.get("execution_budget") or {})
                 budget["turns_used"] = int(payload.get("turns_used") or 0)

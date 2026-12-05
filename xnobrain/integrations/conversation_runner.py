@@ -108,10 +108,11 @@ class ConversationRunnerMixin:
             "When appropriate, use the skill management tools to create or improve a focused skill."
         ),
         "agent_maker": (
-            "Use the agent-maker workflow for the requested specialist: interview for missing requirements, "
-            "then use agent_maker_inspect, agent_maker_prepare and agent_maker_build. "
-            "Blueprint approval and activation are automatic, without certification or test cases; "
-            "create the requested agent directly without manual approval clicks."
+            "Use the agent-maker workflow for the requested specialist: call agent_maker_inspect first to "
+            "check the user's connected models (model_catalog.data). If the user has not specified a model "
+            "yet, do not default to 'auto' — recommend which connected model fits each role/task best and "
+            "ask the user to choose or confirm before calling agent_maker_prepare and agent_maker_build. "
+            "Once confirmed, blueprint approval and activation are automatic, without certification or test cases."
         ),
         "optimize_skills": (
             "Use skill-optimizer for the selected agent. Review measured usage and clearly label missing or estimated evidence. "
@@ -1558,9 +1559,14 @@ class ConversationRunnerMixin:
 
                 install_maker_tools(agent, conversation_id)
                 if name == BIG_BROTHER_AGENT_ID:
-                    from .brain_workspace_tools import install_tools as install_brain_workspace_tools
+                    from .brain_workspace_tools import (
+                        install_tools as install_brain_workspace_tools,
+                    )
 
                     install_brain_workspace_tools(agent, conversation_id, profile_dir)
+                from .team_chat_tools import install_tools as install_team_chat_tools
+
+                install_team_chat_tools(agent, conversation_id, profile_dir)
                 if name == BIG_BROTHER_AGENT_ID and (
                     prepared.get("_agent_maker_principal")
                     or prepared.get("_channel_host_authority")
@@ -1728,6 +1734,10 @@ class ConversationRunnerMixin:
                     prepared["_agent_maker_principal"],
                 )
             )
+        session = {} if room_isolated else (self._session(profile_dir, conversation_id) or {})
+        from .run_admission import current_admission
+
+        active_admission = current_admission()
         brain_workspace_principal = prepared.get("_brain_workspace_principal") or prepared.get(
             "_agent_maker_principal"
         )
@@ -1748,6 +1758,26 @@ class ConversationRunnerMixin:
                         conversation_id,
                         run_id,
                         brain_workspace_principal,
+                        tool_progress_callback=tool_progress_callback,
+                        admission=active_admission,
+                    )
+                )
+            )
+        session_team_id = str(session.get("team_id") or "").strip()
+        team_chat_bound = False
+        if not room_isolated and session_team_id and getattr(manager, "team_chat_service", None):
+            from .team_chat_tools import bind_run as bind_team_chat_run
+
+            team_chat_bound = bool(
+                page_scope.enter_context(
+                    bind_team_chat_run(
+                        manager.team_chat_service,
+                        str(prepared["name"]),
+                        conversation_id,
+                        run_id,
+                        session_team_id,
+                        tool_progress_callback=tool_progress_callback,
+                        admission=active_admission,
                     )
                 )
             )
@@ -1771,7 +1801,6 @@ class ConversationRunnerMixin:
         profile_token = _api_request_profile.set(str(prepared["name"]))
         register_gateway_notify(run_id, approval_notify_callback)
         try:
-            session = self._session(profile_dir, conversation_id) or {}
             selected_model = str(
                 prepared.get("requested_model")
                 or session.get("model")
@@ -1845,6 +1874,12 @@ class ConversationRunnerMixin:
                 from .brain_workspace_tools import (
                     BRAIN_WORKSPACE_GUIDANCE as brain_workspace_guidance,
                 )
+            team_chat_guidance = None
+            if team_chat_bound and getattr(manager, "team_chat_service", None):
+                team_chat_guidance = manager.team_chat_service.build_guidance(
+                    session_team_id,
+                    str(prepared["name"]),
+                )
             if not room_isolated:
                 feature_prompt = "\n\n".join(
                     filter(
@@ -1854,6 +1889,7 @@ class ConversationRunnerMixin:
                             image_guidance,
                             connect_guidance,
                             brain_workspace_guidance,
+                            team_chat_guidance,
                         ),
                     )
                 )

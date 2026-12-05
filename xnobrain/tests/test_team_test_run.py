@@ -244,6 +244,7 @@ class TeamTestRunTests(unittest.IsolatedAsyncioTestCase):
                 return {"response": "late"}
 
             original_timeout = self.service.team_runs._test_run_timeout_seconds
+            self.assertIsNone(original_timeout)
             self.service.team_runs._test_run_timeout_seconds = 0.02
             try:
                 with patch.object(self.service.agents, "chat", side_effect=slow_chat):

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import uuid
 from contextlib import suppress
@@ -75,11 +76,18 @@ class TeamRoomService:
     @staticmethod
     def authorize(principal):
         context = principal.ownership_context or {}
-        if (
-            principal.organization_id
-            or context.get("owner_kind", "personal") != "personal"
-            or (managed() and not principal.subject)
-        ):
+        workspace_owner_kind = os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip()
+        workspace_org_id = os.environ.get("RUNTIME_WORKSPACE_ORGANIZATION_ID", "").strip()
+        if managed() and not principal.subject:
+            raise not_found()
+        if workspace_owner_kind == "organization" and workspace_org_id:
+            owner_kind = context.get("owner_kind")
+            if principal.organization_id != workspace_org_id or (
+                owner_kind and owner_kind != "organization"
+            ):
+                raise not_found()
+            return
+        if principal.organization_id or context.get("owner_kind", "personal") != "personal":
             raise not_found()
 
     @staticmethod
