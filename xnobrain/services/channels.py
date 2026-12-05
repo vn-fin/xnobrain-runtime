@@ -1470,6 +1470,50 @@ class ChannelsService:
             "approved": approved,
         }
 
+    async def set_home_target(
+        self, agent_id: str, platform: str, target_id: Any, trusted: Any = None
+    ) -> dict[str, Any]:
+        """Set or clear the cron home target, only from approved senders/groups."""
+        self._require_feature()
+        platform = self._pairing_platform(platform)
+        target = None if target_id is None else str(target_id).strip()
+        if target is not None:
+            profile = self._profile(agent_id)
+            approved = {
+                item["user_id"]
+                for item in (await self.list_pairings(agent_id, platform, trusted))["approved"]
+            }
+            try:
+                groups = await self.list_groups(agent_id, platform, trusted)
+            except ServiceError:
+                groups = {"approved": []}  # platform without group support
+            approved |= {item["group_id"] for item in groups["approved"]}
+            for key in self._home_allowed_envs(platform):
+                approved |= {
+                    item.strip()
+                    for item in str(self.repository.env(profile).get(key) or "").split(",")
+                    if item.strip()
+                }
+            if target not in approved:
+                raise ServiceError(
+                    "home target must be an approved sender or group",
+                    status=422,
+                    code="home_target_not_approved",
+                )
+        patch = {"home_channel": target}
+        if platform == "zalo":
+            state = self.patch_channel(agent_id, patch, trusted)
+        else:
+            state = self._patch_bot(agent_id, patch, trusted, platform)
+        return {"platform": platform, "home_channel": state.get("home_channel")}
+
+    @staticmethod
+    def _home_allowed_envs(platform: str) -> tuple[str, ...]:
+        if platform == "zalo":
+            return ("ZALO_ALLOWED_USERS",)
+        entry = get_platform(platform)
+        return tuple(entry.allowed_users_envs) if entry is not None else ()
+
     async def approve_pairing(
         self, agent_id: str, platform: str, request_id: str, trusted: Any = None
     ) -> dict[str, Any]:
