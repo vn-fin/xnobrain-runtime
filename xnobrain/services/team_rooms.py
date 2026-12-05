@@ -271,11 +271,17 @@ class TeamRoomService:
             return "status", None, {}, set()
         target = self._target(team, body)
         members = [row for row in team["members"] if row.get("enabled", True)]
-        if mentioned or not needs_workflow(body["text"]) or not (members or team.get("workflow")):
+        defined_workflow = list(team.get("workflow") or [])
+        prefer_workflow = len(defined_workflow) >= 2
+        if (
+            mentioned
+            or (not prefer_workflow and not needs_workflow(body["text"]))
+            or not (members or defined_workflow)
+        ):
             self._require_member(team, target)
             return "direct", target, {}, {target}
         input_body = {"task": body["text"]}
-        if not team.get("workflow"):
+        if not defined_workflow:
             steps = []
             for index, member in enumerate(members):
                 steps.append(

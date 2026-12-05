@@ -123,6 +123,10 @@ Every Task (team agent) must belong to a Task folder (`folder_id` is required):
 always inspect existing folders with `brain_task_list` and either reuse a matching
 folder or create a new Task folder first with `brain_task_folder_save` before
 calling `brain_task_save`.
+When the user asks to create a multi-step workflow for a Task/Team, always define
+ordered `workflow` stages with explicit `needs` dependencies in `brain_task_save`;
+Task chat automatically prioritizes running that saved multi-stage workflow on
+every non-`@mention` message.
 
 ## Full XNOBrain Administration
 

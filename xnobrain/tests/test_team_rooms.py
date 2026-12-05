@@ -874,3 +874,36 @@ class TeamRoomTests(_TeamRunBase):
                     team_id, TrustedRequestContext(subject="u1", organization_id="org_match")
                 )
                 self.assertEqual(snap["room"]["team_id"], team_id)
+
+    async def test_defined_multi_stage_workflow_runs_by_default_without_keywords(self):
+        async with self.client() as client:
+            (room, _), (_leader, scout, sale) = await self.make_rooms(client)
+            definition = room.removesuffix("/room")
+            team = await self.data(await client.get(definition))
+            team["workflow"] = [
+                {"id": "fetch", "agent_id": scout, "task": "Fetch market price", "needs": []},
+                {
+                    "id": "report",
+                    "agent_id": sale,
+                    "task": "Write final report",
+                    "needs": ["fetch"],
+                },
+            ]
+            await self.data(await client.put(definition, json=team))
+
+            # Plain message without multi-step keywords must run the fixed multi-stage workflow.
+            accepted = await self.data(await self.send(client, room, "plain-wf", "Phan tich FPT"))
+            turn = accepted["turns"][-1]
+            await self.wait_for_turn(client, room, turn["id"], "completed")
+            called_agents = [agent_id for agent_id, _, _ in self.calls]
+            self.assertIn(scout, called_agents)
+            self.assertIn(sale, called_agents)
+
+            # Explicit @mention must still route directly to the mentioned agent only.
+            self.calls.clear()
+            direct = await self.data(
+                await self.send(client, room, "direct-mention", "@Scout lay gia FPT")
+            )
+            direct_turn = direct["turns"][-1]
+            await self.wait_for_turn(client, room, direct_turn["id"], "completed")
+            self.assertEqual([agent_id for agent_id, _, _ in self.calls], [scout])
