@@ -73,6 +73,9 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                 # Unit profiles must not inherit the source container's packaged
                 # Hermes catalog; tests add only the skills they assert below.
                 "RUNTIME_INCLUDE_PACKAGED_SKILLS": "false",
+                "HERMES_INSTALL_DIR": "",
+                "HERMES_BUNDLED_SKILLS": "",
+                "RUNTIME_ACCOUNTING_MODE": "legacy",
                 "RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": "",
             },
         )
