@@ -41,6 +41,8 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
         raise ServiceError(
             "verified identity required", status=401, code="trusted_context_required"
         )
+    raw_team_id = body.get("team_id")
+    team_id = str(raw_team_id).strip() or None if raw_team_id is not None else None
     material = {
         "subject": actor,
         "profile_identity": [profile_identity.st_dev, profile_identity.st_ino],
@@ -51,6 +53,8 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
         "context": context,
         "title": body.get("title") or "New Session",
     }
+    if team_id is not None:
+        material["team_id"] = team_id
     fingerprint = hashlib.sha256(
         json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -99,17 +103,17 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
             )
         else:
             # Persist immutable context before inserting the native session.
-            service.repository.create_conversation_context(
-                profile,
-                {
-                    **context,
-                    "agent_id": agent,
-                    "conversation_id": conversation,
-                    "actor_user_id": actor,
-                    "actor_tenant_id": tenant,
-                    "legacy_backfill": False,
-                },
-            )
+            sidecar = {
+                **context,
+                "agent_id": agent,
+                "conversation_id": conversation,
+                "actor_user_id": actor,
+                "actor_tenant_id": tenant,
+                "legacy_backfill": False,
+            }
+            if team_id is not None:
+                sidecar["team_id"] = team_id
+            service.repository.create_conversation_context(profile, sidecar)
         try:
             payload = service.agents.get_conversation(agent, conversation)
         except AgentAPIError as error:
@@ -121,9 +125,18 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
                     status=410,
                     code="conversation_creation_deleted",
                 ) from error
-            payload = service.agents.create_conversation(
-                agent, {"id": conversation, "title": material["title"]}
-            )
+            create_payload: dict[str, object] = {
+                "id": conversation,
+                "title": material["title"],
+            }
+            if team_id is not None:
+                create_payload["team_id"] = team_id
+            payload = service.agents.create_conversation(agent, create_payload)
         receipt["state"] = "complete"
         repository.save(receipt)
-        return service._conversation_dto(agent, payload["conversation"], ownership_context=context)
+        return service._conversation_dto(
+            agent,
+            payload["conversation"],
+            ownership_context=context,
+            team_id=team_id,
+        )

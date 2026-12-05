@@ -4,6 +4,7 @@ from .channel_platforms import PLATFORMS
 from .hermes_support import (
     AGENT_NAME_RE,
     BIG_BROTHER_AGENT_ID,
+    BIG_BROTHER_DISPLAY_NAME,
     BIG_BROTHER_SKILL_CATEGORY,
     BIG_BROTHER_SKILL_ID,
     CREDENTIAL_FILES,
@@ -41,6 +42,8 @@ class AgentProfilesMixin:
         name = str(value or "").strip()
         if name.casefold() in {
             BIG_BROTHER_AGENT_ID,
+            BIG_BROTHER_DISPLAY_NAME.casefold(),
+            "brain",
             "big brother",
             "default",
         }:
@@ -200,9 +203,7 @@ class AgentProfilesMixin:
         kept = b"".join(
             line
             for line in dst.read_bytes().splitlines(keepends=True)
-            if not AgentProfilesMixin._is_channel_env_line(
-                line.decode("utf-8", errors="replace")
-            )
+            if not AgentProfilesMixin._is_channel_env_line(line.decode("utf-8", errors="replace"))
         )
         dst.write_bytes(kept)
 

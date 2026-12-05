@@ -200,7 +200,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         third = await self.composition.service.ensure_default_agent()
 
         self.assertEqual(first["id"], BIG_BROTHER_AGENT_ID)
-        self.assertEqual(second["display_name"], "Big Brother")
+        self.assertEqual(second["display_name"], "Brain")
         self.assertEqual(third["config"]["approval_mode"], "on")
         self.assertEqual(third["config"]["model"], "user-selected-model")
         agents = self.composition.service.list_agents()
@@ -229,13 +229,17 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             {item["skill_id"] for item in self.composition.service.list_default_skills()},
         )
         self.assertFalse((self.profiles / BIG_BROTHER_AGENT_ID).exists())
-        self.assertEqual(first["metadata"]["display_name"], "Big Brother")
+        self.assertEqual(first["metadata"]["display_name"], "Brain")
         self.assertEqual(
             self.composition.service.agents.describe_agent("default")["name"],
             BIG_BROTHER_AGENT_ID,
         )
         self.assertEqual(
             self.composition.service.agents.describe_agent("Big Brother")["name"],
+            BIG_BROTHER_AGENT_ID,
+        )
+        self.assertEqual(
+            self.composition.service.agents.describe_agent("Brain")["name"],
             BIG_BROTHER_AGENT_ID,
         )
         profile_config = yaml.safe_load(profile_config_path.read_text(encoding="utf-8"))

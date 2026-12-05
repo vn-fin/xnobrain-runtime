@@ -14,7 +14,14 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
         str(q.get("agent") or "").strip() or (_ for _ in ()).throw(ValueError("agent is required"))
     )
     return {
-        "teams_list": (s.list_teams, "teams retrieved successfully", 200),
+        "teams_list": (
+            lambda: s.list_teams(
+                folder_id=(q.get("folder_id") or "").strip() or None,
+                department_id=(q.get("department_id") or "").strip() or None,
+            ),
+            "teams retrieved successfully",
+            200,
+        ),
         "teams_create": (lambda: s.create_team(body), "team created successfully", 201),
         "teams_get": (lambda: s.get_team(p["team_id"]), "team retrieved successfully", 200),
         "teams_update": (
@@ -26,6 +33,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
         "teams_run": (
             lambda: s.run_team(p["team_id"], body),
             "team run completed successfully",
+            200,
+        ),
+        "teams_test_run": (
+            lambda: s.test_run_team(p["team_id"], body),
+            "team test run completed successfully",
             200,
         ),
         "team_runs_start": (

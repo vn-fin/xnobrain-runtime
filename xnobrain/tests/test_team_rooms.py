@@ -836,3 +836,74 @@ class TeamRoomTests(_TeamRunBase):
                 self.service.team_rooms.snapshot(
                     state["room"]["team_id"], TrustedRequestContext(organization_id="org_other")
                 )
+
+    async def test_organization_vm_runtime_authorizes_only_matching_org(self):
+        async with self.client() as client:
+            (room, _), _ = await self.make_rooms(client)
+            state = await self.data(await client.get(room))
+            team_id = state["room"]["team_id"]
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNTIME_WORKSPACE_OWNER_KIND": "organization",
+                    "RUNTIME_WORKSPACE_ORGANIZATION_ID": "org_match",
+                },
+            ):
+                TeamRoomService.authorize(
+                    TrustedRequestContext(subject="u1", organization_id="org_match")
+                )
+                TeamRoomService.authorize(
+                    TrustedRequestContext(
+                        subject="u1",
+                        organization_id="org_match",
+                        ownership_context={"owner_kind": "organization"},
+                    )
+                )
+                for bad in (
+                    TrustedRequestContext(subject="u1", organization_id="org_other"),
+                    TrustedRequestContext(subject="u1"),
+                    TrustedRequestContext(
+                        subject="u1",
+                        organization_id="org_match",
+                        ownership_context={"owner_kind": "personal"},
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, "unavailable"):
+                        TeamRoomService.authorize(bad)
+                snap = self.service.team_rooms.snapshot(
+                    team_id, TrustedRequestContext(subject="u1", organization_id="org_match")
+                )
+                self.assertEqual(snap["room"]["team_id"], team_id)
+
+    async def test_defined_multi_stage_workflow_runs_by_default_without_keywords(self):
+        async with self.client() as client:
+            (room, _), (_leader, scout, sale) = await self.make_rooms(client)
+            definition = room.removesuffix("/room")
+            team = await self.data(await client.get(definition))
+            team["workflow"] = [
+                {"id": "fetch", "agent_id": scout, "task": "Fetch market price", "needs": []},
+                {
+                    "id": "report",
+                    "agent_id": sale,
+                    "task": "Write final report",
+                    "needs": ["fetch"],
+                },
+            ]
+            await self.data(await client.put(definition, json=team))
+
+            # Plain message without multi-step keywords must run the fixed multi-stage workflow.
+            accepted = await self.data(await self.send(client, room, "plain-wf", "Phan tich FPT"))
+            turn = accepted["turns"][-1]
+            await self.wait_for_turn(client, room, turn["id"], "completed")
+            called_agents = [agent_id for agent_id, _, _ in self.calls]
+            self.assertIn(scout, called_agents)
+            self.assertIn(sale, called_agents)
+
+            # Explicit @mention must still route directly to the mentioned agent only.
+            self.calls.clear()
+            direct = await self.data(
+                await self.send(client, room, "direct-mention", "@Scout lay gia FPT")
+            )
+            direct_turn = direct["turns"][-1]
+            await self.wait_for_turn(client, room, direct_turn["id"], "completed")
+            self.assertEqual([agent_id for agent_id, _, _ in self.calls], [scout])

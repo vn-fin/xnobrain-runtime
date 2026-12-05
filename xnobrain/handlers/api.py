@@ -79,7 +79,13 @@ class APIHandlers(
             room
             or name == "build_sha"
             or name.startswith(
-                ("custom_page_", "ui_composition_", "ui_assistance_", "agent_projects_")
+                (
+                    "custom_page_",
+                    "ui_composition_",
+                    "ui_assistance_",
+                    "agent_projects_",
+                    "task_folders_",
+                )
             )
         ):
             response.headers["Cache-Control"] = "private, no-store"

@@ -145,6 +145,15 @@ def snapshot_intent(method: str, path: str) -> str:
         return "receipt"
     if method != "POST":
         return ""
+    task_bundle_prefix = SNAPSHOT_PREFIX + "organization-task-bundle/"
+    if path.startswith(task_bundle_prefix):
+        action = path[len(task_bundle_prefix) :]
+        if action in {"inspect", "import"}:
+            return "import"
+        parts = action.split("/")
+        if len(parts) == 2 and parts[0] and parts[1] == "export":
+            return "export"
+        return ""
     organization_prefix = SNAPSHOT_PREFIX + "organization/"
     if path.startswith(organization_prefix):
         action = path[len(organization_prefix) :]

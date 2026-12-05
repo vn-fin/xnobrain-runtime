@@ -18,7 +18,10 @@ When the user asks to create an agent, approval is automatic once requirements a
 
 To update an editable blueprint, call `agent_maker_prepare` with its `blueprint_id`
 and the complete updated specification. Omit `expected_revision` to update the
-current stored revision without inspecting it first. Supply `expected_revision`
+current stored revision without inspecting it first. Once a blueprint is `active`,
+it is immutable — to edit an already-created active agent (name, description, model,
+`SOUL.md`, `workspace/AGENTS.md`, or skills), call `brain_agent_inspect` and
+`brain_agent_update` directly instead of creating a duplicate blueprint. Supply `expected_revision`
 only when an explicit revision precondition is wanted. An identical retry returns
 the saved blueprint without advancing its revision again. For `agent_maker_build`,
 only `blueprint_id` and `idempotency_key` are required; revision and digest are

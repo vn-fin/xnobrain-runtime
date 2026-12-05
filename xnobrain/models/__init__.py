@@ -20,6 +20,8 @@ from .providers import *
 from .runtime_updates import *
 from .skill_doctor import *
 from .skill_optimizations import *
+from .task_folders import *
+from .team_test_run import *
 from .teams import *
 from .time_control import *
 from .workspaces import *

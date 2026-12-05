@@ -17,6 +17,7 @@ from typing import Any, Mapping
 import yaml
 from pydantic import ValidationError
 
+from ..defaults import BIG_BROTHER_MODEL_DEFAULT_MARKER
 from ..integrations.agent_certification import RuntimeCertificationExecutor
 from ..models.agent_blueprints import (
     AgentBlueprintRecord,
@@ -118,6 +119,7 @@ class AgentBlueprintsServiceMixin:
                             "lifecycle": "draft",
                             "paused": True,
                             "global_skills_inherited": False,
+                            BIG_BROTHER_MODEL_DEFAULT_MARKER: True,
                         },
                     },
                     sort_keys=False,
@@ -495,8 +497,14 @@ class AgentBlueprintsServiceMixin:
         stored = self.repository.get_agent_blueprint(owner_profile, blueprint_id)
         current = self._normalize_stored_record(stored)
         if current.get("status") not in {"requested", "blueprint_ready", "approved"}:
+            target_id = str(current.get("target_profile_id") or "").strip()
+            message = (
+                f"blueprint is already active and can no longer be edited; use brain_agent_update with agent_id='{target_id}' to edit the active agent directly"
+                if current.get("status") == "active" and target_id
+                else "blueprint can no longer be edited"
+            )
             raise ServiceError(
-                "blueprint can no longer be edited",
+                message,
                 status=409,
                 code="blueprint_not_editable",
             )
@@ -1347,7 +1355,13 @@ class AgentBlueprintsServiceMixin:
             if not isinstance(xnobrain, dict):
                 xnobrain = {}
                 config["xnobrain"] = xnobrain
-            xnobrain.update({"lifecycle": "active", "paused": False})
+            xnobrain.update(
+                {
+                    "lifecycle": "active",
+                    "paused": False,
+                    BIG_BROTHER_MODEL_DEFAULT_MARKER: True,
+                }
+            )
             # Activation never widens automation or network permissions.
             config["cron"] = {"enabled": False}
             mcp = config.get("mcp") if isinstance(config.get("mcp"), dict) else {}

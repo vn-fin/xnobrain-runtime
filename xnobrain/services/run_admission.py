@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -53,7 +53,11 @@ class RunAdmissionService:
         from ..integrations.run_admission import requires_immediate
 
         private = dict(payload)
-        for name in ("_agent_maker_principal", "_custom_page_principal"):
+        for name in (
+            "_agent_maker_principal",
+            "_brain_workspace_principal",
+            "_custom_page_principal",
+        ):
             private.pop(name, None)
         host_authority = private.pop("_channel_host_authority", None)
         if host_authority is not None:
@@ -182,6 +186,40 @@ class RunAdmissionService:
             status=503,
             code="capacity_service_unavailable",
         )
+
+    @asynccontextmanager
+    async def admit_ephemeral(self, run_id: str, kind: str = "team"):
+        """Register, claim, and release an immediate admission for an ephemeral run."""
+        admission = await self.client.register(run_id, kind=kind, immediate=True)
+        if admission.get("state") != "offered":
+            with suppress(ServiceError):
+                await self.client.receipt(admission, "cancelled")
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            )
+        admission = await self.client.claim(admission)
+        if admission.get("state") != "starting":
+            with suppress(ServiceError):
+                await self.client.receipt(admission, "cancelled")
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            )
+        final_state = "finished"
+        try:
+            with admitted_root(admission):
+                with suppress(ServiceError):
+                    await self.client.receipt(admission, "running")
+                yield admission
+        except BaseException:
+            final_state = "cancelled"
+            raise
+        finally:
+            with suppress(ServiceError):
+                await self.client.receipt(admission, final_state)
 
     async def _loop(self):
         while True:
@@ -473,6 +511,14 @@ class RunAdmissionService:
                     await self.client.receipt(admission, "cancelled")
                     return
                 self._validate(record, payload, trusted)
+                if (
+                    trusted is not None
+                    and not record.get("ui_assistance")
+                    and record.get("custom_page_datasets") is None
+                    and not record.get("custom_page_schedule")
+                    and not payload.get("_room_isolated")
+                ):
+                    payload["_brain_workspace_principal"] = trusted
                 if (
                     trusted is not None
                     and (record.get("ownership_context") or {}).get("owner_kind") == "personal"

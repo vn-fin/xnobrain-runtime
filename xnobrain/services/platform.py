@@ -50,6 +50,8 @@ from .sandboxes import SandboxesServiceMixin
 from .skill_doctor import SkillDoctorService
 from .skill_exports import SkillExportService
 from .skill_optimizations import SkillOptimizationService
+from .task_folders import TaskFoldersService
+from .team_chat import TeamChatService
 from .team_room_workspace import TeamRoomWorkspaceService
 from .team_rooms import TeamRoomService
 from .team_runs import TeamRunService
@@ -90,6 +92,7 @@ class PlatformService(
         self.router = router
         self.runtime = runtime
         self.agent_projects = AgentProjectsService(self)
+        self.task_folders = TaskFoldersService(self)
         self.organization_connector = OrganizationConnector(self)
         self.marketplace = MarketplaceService(repository, agents)
         self.skill_exports = SkillExportService(repository, agents)
@@ -129,6 +132,12 @@ class PlatformService(
 
         self.agent_maker = AgentMakerService(self)
         self.agents.agent_maker_service = self.agent_maker
+        from .brain_workspace import BrainWorkspaceService
+
+        self.brain_workspace = BrainWorkspaceService(self)
+        self.agents.brain_workspace_service = self.brain_workspace
+        self.team_chat = TeamChatService(self)
+        self.agents.team_chat_service = self.team_chat
         from .team_runs import TeamRunService
 
         self.team_runs = TeamRunService(repository, agents, self, self.analytics)

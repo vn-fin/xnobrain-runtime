@@ -310,6 +310,13 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.agents.received)
         self.client.receipt.assert_awaited_with(self.client.claim.return_value, "cancelled")
 
+    async def test_admit_ephemeral_cancels_instead_of_requeuing_on_error(self):
+        self.client.register.return_value = {**self.offer, "state": "offered", "nonce": "nonce"}
+        with self.assertRaises(RuntimeError):
+            async with self.capacity.admit_ephemeral("trun_fail", kind="team"):
+                raise RuntimeError("boom")
+        self.client.receipt.assert_awaited_with(self.client.claim.return_value, "cancelled")
+
 
 class CPUCapacityQueueTests(CapacityQueueTests):
     pressure_reason = "pool_cpu_pressure"
