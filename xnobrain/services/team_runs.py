@@ -177,7 +177,10 @@ class TeamRunService:
             raise ServiceError(
                 "test run produced empty output", status=422, code="test_run_failed"
             )
-        citations = extract_citations_from_messages(collected_messages)
+        citations = extract_citations_from_messages(
+            collected_messages,
+            output_text=output_markdown,
+        )
         bundled_agents = self._test_bundled_agents(team, workflow)
         bundle_digest = compute_task_bundle_digest(
             team,
@@ -780,6 +783,12 @@ class TeamRunService:
                     "Do not ask for clarification or write memory. Return only a final summary.\n\n"
                     f"Task: {step['task']}"
                 )
+                if record.get("mode") == "test":
+                    prompt += (
+                        "\n\nSource citation requirement: whenever you report figures, facts, "
+                        "or documents retrieved from the web, MCP tools, APIs, or workspace files, "
+                        "cite the exact source name, URL or MCP tool/query, and data date/period."
+                    )
                 if upstream and communication_level >= 1:
                     prompt += "\n\nUpstream results:\n" + "\n\n".join(upstream)
                 if coordinator_guidance:
@@ -915,6 +924,13 @@ class TeamRunService:
         synthesis = (
             record["synthesis_instruction"]
             + artifact_guidance
+            + (
+                "\n\nSource citation requirement: preserve and clearly list all data sources "
+                "(web URLs, MCP tools/queries, APIs, and files) used by the worker stages so "
+                "organization reviewers can verify every figure and claim."
+                if record.get("mode") == "test"
+                else ""
+            )
             + "\n\n"
             + "\n\n".join(
                 f"[{item['id']}] {item['role']}: {item.get('summary') or item.get('error', 'worker_failed')}"
