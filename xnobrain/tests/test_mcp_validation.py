@@ -114,6 +114,29 @@ class MCPValidationTests(unittest.TestCase):
                 self.adapter.update_mcp("agent", servers)
             self.assertEqual(self.adapter.config, {})
 
+    def test_stdio_idle_timeout_round_trips_and_is_bounded(self) -> None:
+        for extra in ({"idle_timeout_seconds": 30}, {"lifecycle": {"idle_timeout_seconds": 86400}}):
+            with self.subTest(extra=extra):
+                self.adapter.update_mcp("agent", {"local": {"command": "npx", **extra}})
+                self.assertEqual(
+                    self.adapter.get_mcp("agent")["servers"]["local"], {"command": "npx", **extra}
+                )
+        url = "https://example.com/mcp"
+        invalid = (
+            {"command": "npx", "idle_timeout_seconds": 0},
+            {"command": "npx", "idle_timeout_seconds": 86401},
+            {"command": "npx", "idle_timeout_seconds": True},
+            {"command": "npx", "idle_timeout_seconds": "5"},
+            {"command": "npx", "lifecycle": {"idle_timeout_seconds": -1}},
+            {"command": "npx", "lifecycle": {"other": 1}},
+            {"command": "npx", "lifecycle": 5},
+            {"url": url, "idle_timeout_seconds": 30},
+            {"url": url, "lifecycle": {"idle_timeout_seconds": 30}},
+        )
+        for entry in invalid:
+            with self.subTest(entry=entry), self.assertRaises(AgentAPIError):
+                self.adapter.update_mcp("agent", {"bad": entry})
+
     def test_shadow_servers_are_hidden_and_preserved_on_edit(self) -> None:
         self.adapter.config = {
             "mcp_servers": {"plugin__docs": {"enabled": False, "xnobrain_plugin_shadow": True}}

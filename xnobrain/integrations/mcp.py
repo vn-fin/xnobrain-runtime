@@ -92,6 +92,8 @@ class MCPIntegrationMixin:
                 "xnobrain_connection_id",
                 "xnobrain_platform_id",
             }
+            if "command" in entry:
+                allowed |= {"idle_timeout_seconds", "lifecycle"}
             for key in entry:
                 if key not in allowed:
                     issues.append(f"{name}.{key} is not supported")
@@ -132,6 +134,28 @@ class MCPIntegrationMixin:
             for field in ("env", "headers"):
                 if field in entry:
                     issues.extend(validate_string_map(f"{name}.{field}", entry[field]))
+            idle_values = []
+            if "idle_timeout_seconds" in entry and "command" in entry:
+                idle_values.append((f"{name}.idle_timeout_seconds", entry["idle_timeout_seconds"]))
+            if "lifecycle" in entry and "command" in entry:
+                lifecycle = entry["lifecycle"]
+                if not isinstance(lifecycle, Mapping):
+                    issues.append(f"{name}.lifecycle must be an object")
+                else:
+                    for key in lifecycle:
+                        if key != "idle_timeout_seconds":
+                            issues.append(f"{name}.lifecycle.{key} is not supported")
+                    if "idle_timeout_seconds" in lifecycle:
+                        idle_values.append(
+                            (
+                                f"{name}.lifecycle.idle_timeout_seconds",
+                                lifecycle["idle_timeout_seconds"],
+                            )
+                        )
+            for path, value in idle_values:
+                # Matches managed_mcp's stdio idle stop: whole seconds, at most one day.
+                if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 86400:
+                    issues.append(f"{path} must be an integer between 1 and 86400")
             if "tools" in entry:
                 tools = entry["tools"]
                 if not isinstance(tools, Mapping):
