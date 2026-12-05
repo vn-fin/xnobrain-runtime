@@ -386,6 +386,13 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "channel group settings updated",
             200,
         ),
+        "channels_home_target_set": (
+            lambda: service.set_home_target(
+                path["agent_id"], path["platform"], body.get("target_id"), trusted
+            ),
+            "channel home target updated",
+            200,
+        ),
         "channels_internal_groups_seen": (
             lambda: service.record_group_seen(body, token),
             "channel group seen recorded",
