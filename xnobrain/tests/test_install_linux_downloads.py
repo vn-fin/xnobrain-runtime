@@ -20,8 +20,8 @@ class InstallerDownloadTests(unittest.TestCase):
             installer,
         )
         self.assertIn('export PIP_RETRIES="${PIP_RETRIES:-5}"', installer)
-        self.assertIn('export npm_config_fetch_retries="${npm_config_fetch_retries:-5}"', installer)
-        self.assertIn("Acquire::Retries=5", installer)
+        self.assertIn('export npm_config_fetch_retries="${npm_config_fetch_retries:-8}"', installer)
+        self.assertIn("Acquire::Retries=10", installer)
 
     def test_native_vm_installer_uses_apt_download_retries(self):
         script = (ROOT / "deploy" / "incus" / "install-native-runtime.sh").read_text(

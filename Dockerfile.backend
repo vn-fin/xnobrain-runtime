@@ -78,6 +78,7 @@ RUN printf '%s\n' \
 # disposable build home prevents image build state from becoming user data;
 # runtime profiles remain exclusively under /opt/data. Installer download and
 # compiler caches speed up rebuilds without becoming runtime image content.
+COPY requirements-platforms.txt /tmp/requirements-platforms.txt
 RUN --mount=type=cache,target=/root/.npm \
     --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cache/node-gyp \
@@ -100,29 +101,8 @@ RUN --mount=type=cache,target=/root/.npm \
     && install -m 0755 /opt/hermes-build-home/bin/uv /usr/local/bin/uv \
     && test "$(git -C /usr/local/lib/hermes-agent rev-parse HEAD)" = "${HERMES_COMMIT}" \
     && uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python \
-      'edge-tts==7.2.7' \
-      'python-telegram-bot[webhooks]==22.8' \
-      'discord.py[voice]==2.7.1' \
-      'brotlicffi==1.2.0.1' \
-      'slack-bolt==1.30.0' \
-      'slack-sdk==3.43.0' \
-      'mautrix[encryption]==0.21.1' \
-      'aiosqlite==0.22.1' \
-      'asyncpg==0.31.0' \
-      'aiohttp-socks==0.11.0' \
-      'aiohttp==3.14.3' \
-      'lark-oapi==1.6.8' \
-      'dingtalk-stream==0.24.3' \
-      'alibabacloud-dingtalk==2.2.42' \
-      'qrcode==7.4.2' \
-      'google-cloud-pubsub==2.39.0' \
-      'google-api-python-client==2.194.0' \
-      'google-auth==2.55.1' \
-      'google-auth-oauthlib==1.3.1' \
-      'google-auth-httplib2==0.3.1' \
-      'httplib2==0.32.0' \
-      'pyasn1==0.6.4' \
-    && rm -f /tmp/hermes-install.sh \
+      -r /tmp/requirements-platforms.txt \
+    && rm -f /tmp/hermes-install.sh /tmp/requirements-platforms.txt \
     && rm -rf /opt/hermes-build-home
 
 # Bundled Hermes platform plugins. Bridge dependencies are installed at build
