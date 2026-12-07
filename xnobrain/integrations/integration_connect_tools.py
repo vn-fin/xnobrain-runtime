@@ -43,7 +43,10 @@ CONNECT_GUIDANCE = (
     f"{_CONNECT_PLATFORM_EXAMPLES}. For an "
     "app, try kind='catalog_mcp' with catalog_id set to the lowercase app name "
     "first (for example 'composio'); the XNOBrain catalog is not the Hermes plugin "
-    "index, so do not use `hermes plugins search` to decide. If the result is "
+    "index, so do not use `hermes plugins search` to decide. When the user says "
+    '"plugin", "app" or a service name, use kind=\'catalog_mcp\'; use '
+    "kind='plugin_mcp' only for an MCP server declared by a plugin already installed "
+    "on the agent. If the result is "
     "catalog_unknown, retry with one of its candidates; use kind='custom_mcp' only "
     "when no candidate fits, and it accepts an optional server_name. To list or "
     "disconnect an agent's MCP servers, use kind='manage_mcp', but only when the "
@@ -61,8 +64,10 @@ ORGANIZATION_CONNECT_GUIDANCE = (
     "server, integration, connector or app, call xnobrain_integration_connect. Use "
     "kind='channel' with the requested platform, or kind='catalog_mcp' (then "
     "kind='plugin_mcp', 'custom_mcp' or 'manage_mcp') for an agent this organization "
-    "workspace manages. The card configures this agent. Never ask for tokens, API "
-    "keys or QR callback values in chat."
+    'workspace manages. When the administrator says "plugin", "app" or a service '
+    "name, use kind='catalog_mcp'; use kind='plugin_mcp' only for an MCP server "
+    "declared by a plugin already installed on this agent. The card configures this "
+    "agent. Never ask for tokens, API keys or QR callback values in chat."
 )
 
 
@@ -197,7 +202,12 @@ def _connect_request(
         if request.kind == "catalog_mcp":
             payload = _catalog_request(service, request, target, mcp_grant)
         elif request.kind == "plugin_mcp":
-            payload = _plugin_request(service, request, target, trusted)
+            try:
+                payload = _plugin_request(service, request, target, trusted)
+            except _ConnectError as error:
+                if error.code != "plugin_mcp_unknown":
+                    raise
+                payload = _plugin_catalog_fallback(service, request, target, mcp_grant)
         elif request.kind == "manage_mcp":
             payload = _manage_request(target)
         else:
@@ -316,6 +326,38 @@ def _plugin_request(service, request: IntegrationConnectArguments, target: str, 
     elif isinstance(plugin_revision, int) and not isinstance(plugin_revision, bool):
         payload["plugin_revision"] = plugin_revision
     return payload
+
+
+def _plugin_catalog_fallback(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    mcp_grant: str = "",
+) -> dict:
+    """Resolve a plugin_mcp request through the catalog by its name.
+
+    Models often say "plugin" for an app that only lives in the XNOBrain catalog.
+    Retry the plugin and server names as catalog ids, exactly like a
+    kind='catalog_mcp' request, so one wrong guess costs no extra model turn.
+    """
+    names = (str(request.plugin_id or "").strip(), str(request.server_name or "").strip())
+    candidates_error = None
+    for name in dict.fromkeys(names):
+        if not name:
+            continue
+        catalog_request = request.model_copy(
+            update={"kind": "catalog_mcp", "catalog_id": name.lower()}
+        )
+        try:
+            return _catalog_request(service, catalog_request, target, mcp_grant)
+        except _ConnectError as error:
+            if error.code != "catalog_unknown":
+                raise
+            if error.candidates:
+                candidates_error = error
+    if candidates_error is not None:
+        raise candidates_error
+    raise _ConnectError("plugin_mcp_unknown")
 
 
 def _custom_request(request: IntegrationConnectArguments, target: str) -> dict:
@@ -437,7 +479,10 @@ def _function_schema() -> dict:
             "For an app, try kind='catalog_mcp' with catalog_id (lowercase app name, "
             "e.g. 'composio') first; on catalog_unknown retry with a returned candidate, "
             "and use kind='custom_mcp' only when nothing fits; custom_mcp accepts an "
-            "optional server_name. To list or disconnect an agent's MCP servers, use "
+            'optional server_name. When the user says "plugin", "app" or a '
+            "service name, use kind='catalog_mcp'; use kind='plugin_mcp' only for an "
+            "MCP server declared by a plugin already installed on the agent. To list "
+            "or disconnect an agent's MCP servers, use "
             "kind='manage_mcp', only when the user asks for that and never alongside an "
             "add or connect request. The XNOBrain catalog is not the "
             "Hermes plugin index. It shows a connect card in the web chat "

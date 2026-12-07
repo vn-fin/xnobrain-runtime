@@ -162,6 +162,52 @@ class IntegrationConnectToolTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "plugin_mcp_unknown")
         self.assertEqual(self.service.list_plugins_calls[-1][1], False)
 
+    def test_plugin_mcp_falls_back_to_catalog_by_plugin_id(self):
+        result = self._call(
+            {
+                "kind": "plugin_mcp",
+                "plugin_id": "Notion",
+                "server_name": "notion-mcp",
+                "reason": "You asked for the Notion plugin.",
+            }
+        )
+        self.assertTrue(result["success"])
+        request = result["connect_request"]
+        self.assertEqual(request["kind"], "catalog_mcp")
+        self.assertEqual(request["agent_id"], "big-brother")
+        self.assertEqual(request["catalog_id"], "notion")
+        self.assertEqual(request["display_name"], "Notion")
+        self.assertEqual(request["auth_kind"], "oauth")
+        self.assertEqual(request["recipe_revision"], 2)
+        self.assertEqual(request["reason"], "You asked for the Notion plugin.")
+        self.assertEqual(self.service.list_plugins_calls[-1][1], False)
+
+    def test_plugin_mcp_falls_back_to_catalog_by_server_name(self):
+        result = self._call({"kind": "plugin_mcp", "plugin_id": "sample", "server_name": "Linear"})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["connect_request"]["kind"], "catalog_mcp")
+        self.assertEqual(result["connect_request"]["catalog_id"], "linear")
+
+    def test_plugin_mcp_fallback_keeps_catalog_installability_rules(self):
+        result = self._call(
+            {"kind": "plugin_mcp", "plugin_id": "desktop-only", "server_name": "desktop-only"}
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "catalog_unsupported")
+
+    def test_plugin_mcp_unknown_everywhere_returns_catalog_candidates(self):
+        result = self._call({"kind": "plugin_mcp", "plugin_id": "notoin", "server_name": "notoin"})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "catalog_unknown")
+        self.assertIn("notion", result["error"]["candidates"])
+
+    def test_plugin_mcp_unknown_without_catalog_match_keeps_plugin_mcp_unknown(self):
+        result = self._call(
+            {"kind": "plugin_mcp", "plugin_id": "context7", "server_name": "context7"}
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "plugin_mcp_unknown")
+
     def test_custom_url_must_be_public_https_without_query_or_userinfo(self):
         for url in (
             "http://mcp.example.com/mcp",
@@ -492,6 +538,21 @@ class OrganizationConnectAuthorityTests(unittest.TestCase):
         self.assertEqual(result["connect_request"]["kind"], "plugin_mcp")
         self.assertEqual(result["connect_request"]["agent_id"], self.managed)
 
+    def test_org_plugin_catalog_fallback_targets_the_granted_agent(self):
+        result = self._call({"kind": "plugin_mcp", "plugin_id": "notion"})
+        self.assertTrue(result["success"])
+        request = result["connect_request"]
+        self.assertEqual(request["kind"], "catalog_mcp")
+        self.assertEqual(request["catalog_id"], "notion")
+        self.assertEqual(request["agent_id"], self.managed)
+
+    def test_org_plugin_catalog_fallback_still_rejects_another_agent(self):
+        result = self._call(
+            {"kind": "plugin_mcp", "plugin_id": "notion", "agent_id": "other-agent"}
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "integration_connect_authority_required")
+
     def test_org_different_agent_is_rejected(self):
         for args in (
             {"kind": "catalog_mcp", "catalog_id": "notion", "agent_id": "other-agent"},
@@ -724,6 +785,17 @@ class ConnectGuidanceTests(unittest.TestCase):
             self.assertIn("catalog_unknown", text)
             self.assertIn("Hermes plugin index", text)
             self.assertLess(text.index("catalog_mcp"), text.index("custom_mcp"))
+
+    def test_guidance_prefers_catalog_mcp_for_plugin_or_app_wording(self):
+        from xnobrain.integrations import integration_connect_tools as tools
+
+        for text in (
+            tools.CONNECT_GUIDANCE,
+            tools.ORGANIZATION_CONNECT_GUIDANCE,
+            tools._function_schema()["description"],
+        ):
+            self.assertIn('"plugin"', text)
+            self.assertIn("kind='plugin_mcp' only for an MCP server", text)
 
 
 class ControlMcpFetchCatalogTests(unittest.TestCase):
