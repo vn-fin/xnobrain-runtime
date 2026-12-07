@@ -57,9 +57,12 @@ INSTRUCTION = (
     "Never ask for credentials in chat."
 )
 ORGANIZATION_CONNECT_GUIDANCE = (
-    "When an organization administrator asks to connect a messaging channel, "
-    "call xnobrain_integration_connect with kind='channel' and the requested platform. "
-    "The card configures this agent. Never ask for tokens or QR callback values in chat."
+    "When an organization administrator asks to connect a messaging channel, an MCP "
+    "server, integration, connector or app, call xnobrain_integration_connect. Use "
+    "kind='channel' with the requested platform, or kind='catalog_mcp' (then "
+    "kind='plugin_mcp', 'custom_mcp' or 'manage_mcp') for an agent this organization "
+    "workspace manages. The card configures this agent. Never ask for tokens, API "
+    "keys or QR callback values in chat."
 )
 
 
@@ -153,15 +156,19 @@ def _connect_request(
     mcp_grant: str = "",
 ) -> dict:
     organization_id = str(getattr(trusted, "organization_id", "") or "")
-    managed_agent_id = getattr(trusted, "channel_manage_agent_id", "")
-    if organization_id and request.kind != CHANNEL_KIND:
-        raise _ConnectError("integration_connect_authority_required")
+    managed_agent_id = str(getattr(trusted, "channel_manage_agent_id", "") or "")
     target = str(request.agent_id or managed_agent_id or BIG_BROTHER_AGENT_ID).strip()
+    has_subject = isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)
+    # An organization workspace may install or connect an MCP server only for the
+    # single agent named by the Control-signed management grant, mirroring the
+    # Library plugin page. Any other organization agent fails closed.
+    if organization_id and request.kind != CHANNEL_KIND and not (
+        managed_agent_id and has_subject and target == managed_agent_id
+    ):
+        raise _ConnectError("integration_connect_authority_required")
     if not target:
         raise _ConnectError("agent_not_found")
-    if request.kind != CHANNEL_KIND and not (
-        isinstance(trusted, TrustedRequestContext) and trusted.subject
-    ):
+    if request.kind != CHANNEL_KIND and not has_subject:
         raise _ConnectError("trusted_context_required")
 
     if request.kind == CHANNEL_KIND:

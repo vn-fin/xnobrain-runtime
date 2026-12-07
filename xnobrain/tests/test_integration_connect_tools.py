@@ -437,6 +437,100 @@ class IntegrationConnectToolTests(unittest.TestCase):
             self.assertEqual(child.tools, [])
 
 
+class OrganizationConnectAuthorityTests(unittest.TestCase):
+    """Organization plugin/MCP connects follow the signed managed-agent grant."""
+
+    def setUp(self):
+        self.service = FakeExtensionsService()
+        self.channels = FakeChannelsService()
+        self.session = uuid.uuid4().hex
+        self.managed = "org-agent"
+
+    def _trusted(self, *, managed_agent_id="org-agent", subject="admin-1"):
+        return TrustedRequestContext(
+            subject=subject,
+            tenant_id="tenant-1",
+            organization_id="org-1",
+            channel_manage_agent_id=managed_agent_id,
+        )
+
+    def _call(self, args, *, trusted=None, mcp_grant="test-mcp-grant"):
+        with (
+            mock.patch.object(
+                control_mcp, "fetch_catalog", lambda _grant: self.service.catalog_data
+            ),
+            connect.bind_run(
+                self.service,
+                self.session,
+                trusted if trusted is not None else self._trusted(),
+                channels_service=self.channels,
+                mcp_grant=mcp_grant,
+            ),
+        ):
+            return json.loads(connect.call(connect.TOOL_NAME, args, session_id=self.session))
+
+    def test_org_matching_managed_agent_returns_catalog_request(self):
+        result = self._call(
+            {"kind": "catalog_mcp", "catalog_id": "notion", "agent_id": self.managed}
+        )
+        self.assertTrue(result["success"])
+        request = result["connect_request"]
+        self.assertEqual(request["kind"], "catalog_mcp")
+        self.assertEqual(request["agent_id"], self.managed)
+        self.assertEqual(request["catalog_id"], "notion")
+
+    def test_org_matching_managed_agent_defaults_to_the_granted_agent(self):
+        result = self._call({"kind": "catalog_mcp", "catalog_id": "notion"})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["connect_request"]["agent_id"], self.managed)
+
+    def test_org_matching_managed_agent_returns_plugin_request(self):
+        result = self._call(
+            {"kind": "plugin_mcp", "plugin_id": "sample", "server_name": "docs"}
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(result["connect_request"]["kind"], "plugin_mcp")
+        self.assertEqual(result["connect_request"]["agent_id"], self.managed)
+
+    def test_org_different_agent_is_rejected(self):
+        for args in (
+            {"kind": "catalog_mcp", "catalog_id": "notion", "agent_id": "other-agent"},
+            {"kind": "manage_mcp", "agent_id": "other-agent"},
+            {
+                "kind": "custom_mcp",
+                "url": "https://mcp.example.com/mcp",
+                "agent_id": "other-agent",
+            },
+        ):
+            with self.subTest(kind=args["kind"]):
+                result = self._call(args)
+                self.assertFalse(result["success"])
+                self.assertEqual(
+                    result["error"]["code"], "integration_connect_authority_required"
+                )
+
+    def test_org_without_managed_grant_is_rejected(self):
+        trusted = self._trusted(managed_agent_id="")
+        result = self._call({"kind": "catalog_mcp", "catalog_id": "notion"}, trusted=trusted)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "integration_connect_authority_required")
+
+    def test_org_without_subject_is_rejected(self):
+        trusted = self._trusted(subject="")
+        # bind_run refuses an unverified principal, so the unbound call fails closed.
+        result = self._call({"kind": "catalog_mcp", "catalog_id": "notion"}, trusted=trusted)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "integration_connect_authority_required")
+
+    def test_personal_workspace_is_unchanged(self):
+        trusted = TrustedRequestContext(subject="person-1", tenant_id="tenant-1")
+        result = self._call(
+            {"kind": "catalog_mcp", "catalog_id": "notion"}, trusted=trusted
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(result["connect_request"]["agent_id"], "big-brother")
+
+
 class IntegrationConnectEventTests(unittest.TestCase):
     def test_valid_result_keeps_only_whitelisted_keys(self):
         event = _integration_connect_event(
