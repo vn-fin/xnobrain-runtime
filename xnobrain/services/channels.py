@@ -1363,7 +1363,13 @@ class ChannelsService:
     def _pairing_store(self, agent_id: str):
         from ..integrations.hermes_pairings import get_channel_pairing_store
 
-        return get_channel_pairing_store(agent_id, self._root_profile().name)
+        root_profile = self._root_profile()
+        root_name = root_profile.name
+        if Path(self._profile(agent_id)).resolve() == root_profile:
+            # The gateway keeps the root agent's requests in the default scope,
+            # keyed by the default store rather than the root directory name.
+            root_name = agent_id
+        return get_channel_pairing_store(agent_id, root_name)
 
     def _delete_bot_history(self, profile: Path, chat_id: str | None = None) -> None:
         """Delete stored bot conversation files; log counts only, never raise."""
