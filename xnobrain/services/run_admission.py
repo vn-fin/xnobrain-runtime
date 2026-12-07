@@ -473,16 +473,23 @@ class RunAdmissionService:
                     await self.client.receipt(admission, "cancelled")
                     return
                 self._validate(record, payload, trusted)
-                if (
+                owner_kind = (record.get("ownership_context") or {}).get("owner_kind")
+                personal = trusted is not None and owner_kind == "personal"
+                # An organization run gets the maker principal only when Control's
+                # signed management grant names this exact agent.
+                granted = bool(
                     trusted is not None
-                    and (record.get("ownership_context") or {}).get("owner_kind") == "personal"
-                ):
+                    and owner_kind == "organization"
+                    and getattr(trusted, "organization_id", "")
+                    and getattr(trusted, "channel_manage_agent_id", "")
+                    == record.get("agent_id")
+                )
+                if personal:
                     payload["_custom_page_principal"] = trusted
-                    if (
-                        not record.get("ui_assistance")
-                        and record.get("custom_page_datasets") is None
-                    ):
-                        payload["_agent_maker_principal"] = trusted
+                if (personal or granted) and not record.get("ui_assistance") and (
+                    record.get("custom_page_datasets") is None
+                ):
+                    payload["_agent_maker_principal"] = trusted
                 capacity = {
                     **(record.get("capacity") or {}),
                     "state": "admitted",

@@ -40,6 +40,7 @@ from xnobrain.trusted_context import (
     decode_verified_conversation_context,
     decode_verified_native_provider_intent,
     principal_signature,
+    run_start_agent,
     snapshot_intent,
     snapshot_signature,
     verify_channel_manager,
@@ -255,9 +256,10 @@ def _verified_channel_manager_headers(
     subject: str,
     tenant_id: str,
     organization_id: str,
+    raw_query: str = "",
 ) -> list[tuple[str, str]]:
     """Relay one Control-signed management grant for the path's exact agent."""
-    path_agent = agent_management_path_agent(path)
+    path_agent = agent_management_path_agent(path) or run_start_agent(path, method, raw_query)
     if not path_agent:
         return []
     captured = {CHANNEL_MANAGE_AGENT_HEADER: [], CHANNEL_MANAGE_SIGNATURE_HEADER: []}
@@ -563,7 +565,14 @@ class RuntimeGatewayService(
         )
         relay_headers.extend(
             _verified_channel_manager_headers(
-                head.headers, self._token, method, path, subject, tenant_id, organization_id
+                head.headers,
+                self._token,
+                method,
+                path,
+                subject,
+                tenant_id,
+                organization_id,
+                raw_query,
             )
         )
         relay_headers.extend(

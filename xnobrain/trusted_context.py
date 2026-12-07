@@ -11,6 +11,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+from urllib.parse import parse_qsl
 
 TRUSTED_SUBJECT_HEADER = "x-xnobrain-verified-subject"
 TRUSTED_TENANT_HEADER = "x-xnobrain-verified-tenant"
@@ -70,6 +71,9 @@ _AGENT_MANAGEMENT_FAMILIES = frozenset(
         "agents-extension-operations",
         "agents-mcp",
     }
+)
+_RUN_START_PATH = re.compile(
+    r"^/xnobrain/api/runtime/v1/(?:sessions|conversations)/[^/]+/runs$"
 )
 
 
@@ -346,6 +350,31 @@ def agent_management_path_agent(path: str) -> str:
     return agent if family in _AGENT_MANAGEMENT_FAMILIES else ""
 
 
+def run_start_agent(path: str, method: str, raw_query: str) -> str:
+    """Return the agent bound by the exact run-start request, or ``""``.
+
+    Control signs the run-start request with the profile named by its ``agent``
+    query parameter. Only that single POST route may carry the grant; every
+    other session path keeps dropping it.
+    """
+    if str(method or "").upper() != "POST" or not _RUN_START_PATH.fullmatch(str(path or "")):
+        return ""
+    try:
+        values = [
+            value
+            for name, value in parse_qsl(
+                str(raw_query or "").lstrip("?"), keep_blank_values=True, max_num_fields=32
+            )
+            if name == "agent"
+        ]
+    except ValueError:
+        return ""
+    if len(values) != 1:
+        return ""
+    agent = values[0].strip()
+    return agent if _NATIVE_AGENT_ID.fullmatch(agent) else ""
+
+
 def native_provider_intent_signature(
     token: str,
     method: str,
@@ -588,7 +617,10 @@ def from_request(request: Any) -> TrustedRequestContext:
         _single_header(headers, CHANNEL_MANAGE_AGENT_HEADER),
         _single_header(headers, CHANNEL_MANAGE_SIGNATURE_HEADER),
     )
-    if managed_agent != agent_management_path_agent(request.url.path):
+    bound_agent = agent_management_path_agent(request.url.path) or run_start_agent(
+        request.url.path, request.method, request.url.query
+    )
+    if managed_agent != bound_agent:
         managed_agent = ""
     return TrustedRequestContext(
         subject,

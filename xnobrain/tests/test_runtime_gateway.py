@@ -57,13 +57,20 @@ def _management_signature(
     return hmac.new(TOKEN.encode(), material.encode(), hashlib.sha256).hexdigest()
 
 
-def _head(*, headers=(), principal=True, path="/xnobrain/api/runtime/v1/test"):
+def _head(
+    *,
+    headers=(),
+    principal=True,
+    path="/xnobrain/api/runtime/v1/test",
+    method="POST",
+    raw_query="mode=stream",
+):
     return gateway_pb2.RuntimeGatewayServiceProxyRequest(
         head=http_pb2.HttpRequestHead(
             request_id="request-1",
-            method="POST",
+            method=method,
             path=path,
-            raw_query="mode=stream",
+            raw_query=raw_query,
             headers=list(headers),
             principal=http_pb2.VerifiedPrincipal(
                 user_id="user-1" if principal else "",
@@ -361,6 +368,71 @@ class RuntimeGatewayTests(unittest.IsolatedAsyncioTestCase):
         relayed = {name.lower(): value for name, value in self.received["headers"]}
         self.assertNotIn(CHANNEL_MANAGE_AGENT_HEADER, relayed)
         self.assertNotIn(CHANNEL_MANAGE_SIGNATURE_HEADER, relayed)
+
+    async def test_relays_run_start_grant_only_for_the_query_agent(self) -> None:
+        run_path = "/xnobrain/api/runtime/v1/sessions/ses-1/runs"
+        cases = (
+            (run_path, "POST", "agent=agent-1", "agent-1", None, True),
+            (
+                "/xnobrain/api/runtime/v1/conversations/ses-1/runs",
+                "POST",
+                "agent=agent-1",
+                "agent-1",
+                None,
+                True,
+            ),
+            (run_path, "POST", "agent=agent-2", "agent-1", None, False),
+            (run_path, "POST", "mode=stream", "agent-1", None, False),
+            (run_path, "GET", "agent=agent-1", "agent-1", None, False),
+            (run_path, "POST", "agent=agent-1", "agent-1", "forged", False),
+            (
+                "/xnobrain/api/runtime/v1/sessions/ses-1/messages",
+                "POST",
+                "agent=agent-1",
+                "agent-1",
+                None,
+                False,
+            ),
+        )
+        for path, method, query, agent, signature, expected in cases:
+            with self.subTest(path=path, method=method, query=query, expected=expected):
+                self.received.clear()
+                headers = (
+                    http_pb2.Header(
+                        name=CHANNEL_MANAGE_AGENT_HEADER, values=[agent.encode()]
+                    ),
+                    http_pb2.Header(
+                        name=CHANNEL_MANAGE_SIGNATURE_HEADER,
+                        values=[
+                            (
+                                signature
+                                or _management_signature(path, method=method, agent=agent)
+                            ).encode()
+                        ],
+                    ),
+                )
+                call = self.stub.Proxy(
+                    _frames(
+                        _head(
+                            path=path,
+                            method=method,
+                            raw_query=query,
+                            headers=headers,
+                        ),
+                        gateway_pb2.RuntimeGatewayServiceProxyRequest(end=http_pb2.StreamEnd()),
+                    ),
+                    metadata=(("x-xnobrain-internal-token", TOKEN),),
+                )
+                _ = [response async for response in call]
+                relayed = {name.lower(): value for name, value in self.received["headers"]}
+                self.assertEqual(
+                    relayed.get(CHANNEL_MANAGE_AGENT_HEADER),
+                    agent if expected else None,
+                )
+                self.assertEqual(
+                    relayed.get(CHANNEL_MANAGE_SIGNATURE_HEADER),
+                    headers[1].values[0].decode() if expected else None,
+                )
 
     async def test_snapshot_intent_only_relays_for_signed_exact_path(self) -> None:
         path = "/xnobrain/api/runtime/v1/community/snapshots/source/export"
