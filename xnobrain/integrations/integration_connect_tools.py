@@ -53,7 +53,9 @@ CONNECT_GUIDANCE = (
     "user asks for that; never add it to an add or connect request. It shows a connect "
     "card where the user enters credentials or signs in. Do not use "
     "`agent mcp add`, the terminal or config edits for this, and never ask for API "
-    "keys, tokens or QR callback values in chat."
+    "keys, tokens or QR callback values in chat. When you are unsure what the "
+    "agent already has, call xnobrain_integration_status first and follow the "
+    "brain-integrations skill."
 )
 INSTRUCTION = (
     "A connect card is shown in the web chat. Ask the user to finish there. "
@@ -67,7 +69,9 @@ ORGANIZATION_CONNECT_GUIDANCE = (
     'workspace manages. When the administrator says "plugin", "app" or a service '
     "name, use kind='catalog_mcp'; use kind='plugin_mcp' only for an MCP server "
     "declared by a plugin already installed on this agent. The card configures this "
-    "agent. Never ask for tokens, API keys or QR callback values in chat."
+    "agent. Never ask for tokens, API keys or QR callback values in chat. When you "
+    "are unsure what the agent already has, call xnobrain_integration_status first "
+    "and follow the brain-integrations skill."
 )
 
 
@@ -122,11 +126,10 @@ def _error(code: str, candidates: list[str] | None = None) -> str:
 
 def call(name, args, **kwargs):
     session = str(kwargs.get("session_id") or "")
-    with _LOCK:
-        binding = _BINDINGS.get(session)
-        if binding is None:
-            return _error("integration_connect_authority_required")
-        service, channels_service, trusted, host_authority, mcp_grant = binding
+    binding = current_binding(session)
+    if binding is None:
+        return _error("integration_connect_authority_required")
+    service, channels_service, trusted, host_authority, mcp_grant = binding[:5]
     try:
         request = IntegrationConnectArguments.model_validate(args or {})
         payload = _connect_request(
@@ -152,6 +155,40 @@ def call(name, args, **kwargs):
     )
 
 
+def current_binding(session):
+    """Return the verified binding for a run, shared by the connect tools."""
+    with _LOCK:
+        return _BINDINGS.get(str(session or ""))
+
+
+def resolve_target(
+    trusted,
+    requested_agent_id=None,
+    *,
+    allow_organization_channel: bool = False,
+) -> tuple[str, str]:
+    """Resolve and authorize the agent targeted by an integration card.
+
+    Organization workspaces may act only on the single agent named by the
+    Control-signed management grant. Channel connects keep their historical
+    owner check inside the channel service, so only callers that explicitly
+    allow it may skip the grant requirement.
+    """
+    organization_id = str(getattr(trusted, "organization_id", "") or "")
+    managed_agent_id = str(getattr(trusted, "channel_manage_agent_id", "") or "")
+    target = str(requested_agent_id or managed_agent_id or BIG_BROTHER_AGENT_ID).strip()
+    has_subject = isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)
+    if organization_id and not allow_organization_channel and not (
+        managed_agent_id and has_subject and target == managed_agent_id
+    ):
+        raise _ConnectError("integration_connect_authority_required")
+    if not target:
+        raise _ConnectError("agent_not_found")
+    if not allow_organization_channel and not has_subject:
+        raise _ConnectError("trusted_context_required")
+    return target, organization_id
+
+
 def _connect_request(
     service,
     channels_service,
@@ -160,22 +197,11 @@ def _connect_request(
     host_authority,
     mcp_grant: str = "",
 ) -> dict:
-    organization_id = str(getattr(trusted, "organization_id", "") or "")
-    managed_agent_id = str(getattr(trusted, "channel_manage_agent_id", "") or "")
-    target = str(request.agent_id or managed_agent_id or BIG_BROTHER_AGENT_ID).strip()
-    has_subject = isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)
-    # An organization workspace may install or connect an MCP server only for the
-    # single agent named by the Control-signed management grant, mirroring the
-    # Library plugin page. Any other organization agent fails closed.
-    if organization_id and request.kind != CHANNEL_KIND and not (
-        managed_agent_id and has_subject and target == managed_agent_id
-    ):
-        raise _ConnectError("integration_connect_authority_required")
-    if not target:
-        raise _ConnectError("agent_not_found")
-    if request.kind != CHANNEL_KIND and not has_subject:
-        raise _ConnectError("trusted_context_required")
-
+    target, organization_id = resolve_target(
+        trusted,
+        request.agent_id,
+        allow_organization_channel=request.kind == CHANNEL_KIND,
+    )
     if request.kind == CHANNEL_KIND:
         if channels_service is None:
             raise _ConnectError("channel_connect_unavailable")
@@ -530,6 +556,7 @@ def bind_run(
     channels_service=None,
     host_authority=None,
     mcp_grant="",
+    mcp_service=None,
 ):
     verified = (isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)) or (
         isinstance(host_authority, HostAuthority) and bool(host_authority.subject)
@@ -544,7 +571,14 @@ def bind_run(
             raise ServiceError(
                 "Session already bound", status=409, code="integration_connect_session_busy"
             )
-        _BINDINGS[session] = (service, channels_service, trusted, host_authority, grant)
+        _BINDINGS[session] = (
+            service,
+            channels_service,
+            trusted,
+            host_authority,
+            grant,
+            mcp_service,
+        )
     try:
         yield True
     finally:

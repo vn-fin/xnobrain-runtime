@@ -26,6 +26,7 @@ from ..defaults import (
     BIG_BROTHER_NATIVE_TOOLSETS,
     BIG_BROTHER_SKILL_CATEGORY,
     BIG_BROTHER_SKILL_ID,
+    BRAIN_INTEGRATIONS_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     DEFAULT_PROFILE_MODEL,
     LEGACY_BIG_BROTHER_TOOLSET,
@@ -52,6 +53,12 @@ from .workspace_preview import WorkspacePreview, WorkspacePreviewError
 from .workspace_upload import WorkspaceUploadError
 
 AGENT_ACTIVITY_KANBAN_TTL_SECONDS = 10.0
+_BRAIN_INTEGRATIONS_SKILL_ROOT = (
+    Path(__file__).resolve().parent.parent
+    / "assets"
+    / "skills"
+    / BRAIN_INTEGRATIONS_SKILL_ID
+)
 
 
 class AgentsServiceMixin:
@@ -195,6 +202,14 @@ class AgentsServiceMixin:
                 BIG_BROTHER_SKILL_ID,
                 {"enabled": True},
             )
+        try:
+            self._sync_big_brother_skill_bundle(
+                profile,
+                _BRAIN_INTEGRATIONS_SKILL_ROOT,
+                BRAIN_INTEGRATIONS_SKILL_ID,
+            )
+        except OSError:
+            logging.getLogger(__name__).warning("Brain integrations skill sync failed")
         self.agents.update_profile_registry(
             BIG_BROTHER_AGENT_ID,
             display_name=BIG_BROTHER_DISPLAY_NAME,
@@ -224,6 +239,46 @@ class AgentsServiceMixin:
             )
             archive.parent.mkdir(parents=True, exist_ok=True)
             os.replace(legacy, archive)
+
+    @staticmethod
+    def _packaged_skill_bundle(root: Path) -> dict[str, bytes]:
+        if not root.is_dir():
+            return {}
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file() and not path.is_symlink()
+        }
+
+    def _sync_big_brother_skill_bundle(
+        self, profile: Path, root: Path, skill_id: str
+    ) -> bool:
+        """Keep one packaged multi-file skill identical to its installed copy."""
+        packaged = self._packaged_skill_bundle(root)
+        if not packaged:
+            return False
+        skill_dir = profile / "skills" / BIG_BROTHER_SKILL_CATEGORY / skill_id
+        current = profile
+        for part in ("skills", BIG_BROTHER_SKILL_CATEGORY, skill_id):
+            current = current / part
+            if current.is_symlink():
+                raise OSError("bundled skill path is a symlink")
+        changed = False
+        for relative, payload in packaged.items():
+            try:
+                installed = (skill_dir / relative).read_bytes()
+            except OSError:
+                changed = True
+                break
+            if installed != payload:
+                changed = True
+                break
+        if changed:
+            for relative, payload in packaged.items():
+                self.repository.atomic_write(skill_dir / relative, payload)
+        if skill_id in self.agents._disabled_skills(self.agents._read_config(profile)):
+            self.agents._set_skill_enabled(profile, skill_id, True)
+        return changed
 
     def _ensure_big_brother_toolsets(self, profile: Path) -> None:
         """Repair required capabilities without removing user-added toolsets."""
@@ -576,7 +631,7 @@ class AgentsServiceMixin:
 
     @staticmethod
     def _reject_control_skill(skill_id: str) -> None:
-        if str(skill_id).strip() == BIG_BROTHER_SKILL_ID:
+        if str(skill_id).strip() in {BIG_BROTHER_SKILL_ID, BRAIN_INTEGRATIONS_SKILL_ID}:
             raise ServiceError(
                 "Big Brother control skill is restricted to Big Brother",
                 status=403,

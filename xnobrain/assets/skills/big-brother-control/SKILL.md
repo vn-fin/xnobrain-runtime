@@ -113,21 +113,12 @@ Use the complete XNOBrain CLI when required, including:
 - `agent cron`, `kanban`, `project`, and `backup` for operations.
 - `agent mcp`, `plugins`, `hooks`, and `tools` for integrations.
 
-To add or sign in to an MCP server or plugin MCP, call
-`xnobrain_integration_connect` so the chat shows a connect card. Try
-`kind="catalog_mcp"` with the lowercase app name as `catalog_id` first; the
-XNOBrain catalog is separate from the Hermes plugin index, so a miss in
-`hermes plugins search` means nothing. On `catalog_unknown`, retry with a
-returned candidate, and use `kind="custom_mcp"` only when none fits; it accepts
-an optional `server_name` (lowercase letters, digits, `-`, `_`; up to 64
-characters). To list or disconnect an agent's MCP servers, use
-`kind="manage_mcp"`, only when the user asks to list or disconnect; do not show
-it alongside an add or connect request. The card performs the change, never the
-tool. For Zalo Personal or Zalo Bot, call the same tool with `kind="channel"`
-and `platform="zalo"` or `platform="zalo_bot"`; the server derives the QR/token
-step and display name. Never ask the user to paste API keys, tokens, QR
-callback values or other credentials in chat, and never use the CLI, `.env`,
-config edits or `agent mcp add` for an MCP or channel connection.
+To add, connect, install, or check any MCP server, plugin, app, channel, or
+toolset, follow the `brain-integrations` skill and start from its live status
+tool, never from a remembered list. Two hard rules: show a card or product page,
+never the CLI, config edits, `agent mcp add`, `hermes plugins install`, or
+`.env`; and never ask for API keys, tokens, QR callback values, or other
+credentials in chat.
 
 For channel sends, media or reaction calls, and channel settings changes, follow
 the `social-channels` skill; it defines the required in-chat confirmation and

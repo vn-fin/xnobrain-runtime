@@ -220,6 +220,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             skills,
             {
                 "big-brother-control": True,
+                "brain-integrations": True,
                 "disabled-default": False,
                 "enabled-default": True,
             },

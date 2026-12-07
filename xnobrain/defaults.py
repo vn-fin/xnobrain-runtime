@@ -6,6 +6,7 @@ BIG_BROTHER_AGENT_ID = "big-brother"
 BIG_BROTHER_DISPLAY_NAME = "Big Brother"
 BIG_BROTHER_DESCRIPTION = "Platform coordinator for agents, skills, usage, and Kanban work."
 BIG_BROTHER_SKILL_ID = "big-brother-control"
+BRAIN_INTEGRATIONS_SKILL_ID = "brain-integrations"
 BIG_BROTHER_SKILL_CATEGORY = "big-brother"
 CUSTOM_SKILL_CATEGORY = "custom"
 BIG_BROTHER_NATIVE_TOOLSETS = (

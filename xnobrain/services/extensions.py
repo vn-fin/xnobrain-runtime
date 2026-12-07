@@ -58,7 +58,13 @@ class ExtensionsService:
         self.store = ExtensionOperationStore(repository.data_dir)
         self.worker = ExtensionOperationWorker(self)
 
-    def _personal_identity(self, trusted: Any, agent_id: str | None = None) -> str:
+    def _personal_identity(
+        self,
+        trusted: Any,
+        agent_id: str | None = None,
+        *,
+        enforce_feature: bool = True,
+    ) -> str:
         """Return the durable owner key for a verified workspace request.
 
         Organization plugin management is accepted only for the agent named by
@@ -66,7 +72,8 @@ class ExtensionsService:
         such as marketplaces passes ``agent_id=None`` because Control already
         requires an organization administrator for those paths.
         """
-        self._require_feature()
+        if enforce_feature:
+            self._require_feature()
         subject = str(getattr(trusted, "subject", "") or "")
         tenant_id = str(getattr(trusted, "tenant_id", "") or "")
         if not subject or not tenant_id:
@@ -100,9 +107,17 @@ class ExtensionsService:
         return f"{tenant_id}\0{subject}"
 
     def _profile(
-        self, agent_id: str, trusted: Any, *, recover_publication: bool = True
+        self,
+        agent_id: str,
+        trusted: Any,
+        *,
+        recover_publication: bool = True,
+        write_owner: bool = True,
+        enforce_feature: bool = True,
     ) -> tuple[Path, str]:
-        owner_key = self._personal_identity(trusted, agent_id)
+        owner_key = self._personal_identity(
+            trusted, agent_id, enforce_feature=enforce_feature
+        )
         try:
             profile = Path(self.agents.profile_path(agent_id))
         except Exception as error:
@@ -153,7 +168,9 @@ class ExtensionsService:
         elif organization_request:
             # The organization owns the agent profile, not the administrator who
             # first manages it, so the marker never records the request subject
-            # as the durable owner.
+            # as the durable owner. Read-only callers never claim the profile.
+            if not write_owner:
+                return profile, owner_key
             self.repository.atomic_json(
                 marker,
                 {
@@ -181,6 +198,24 @@ class ExtensionsService:
         self._require_feature()
         profile, _owner = self._profile(agent_id, trusted, recover_publication=False)
         return profile
+
+    def authorize_read(self, agent_id: str, trusted: Any) -> bool:
+        """Authorize read-only profile access without repairing or writing it.
+
+        Uses the same ownership rule as every plugin and toolset read: verified
+        identity, active workspace, and profile-owner or organization-grant
+        match. The extension feature switch does not decide profile ownership,
+        so a channel-only run keeps its channel state while extension sections
+        report ``disabled``.
+        """
+        self._profile(
+            agent_id,
+            trusted,
+            recover_publication=False,
+            write_owner=False,
+            enforce_feature=False,
+        )
+        return True
 
     @staticmethod
     def _require_feature() -> None:
@@ -607,9 +642,19 @@ class ExtensionsService:
         return {"deleted": True}
 
     def list_plugins(
-        self, agent_id: str, trusted: Any, *, recover_publication: bool = True
+        self,
+        agent_id: str,
+        trusted: Any,
+        *,
+        recover_publication: bool = True,
+        read_only: bool = False,
     ) -> dict[str, Any]:
-        profile, _owner = self._profile(agent_id, trusted, recover_publication=recover_publication)
+        profile, _owner = self._profile(
+            agent_id,
+            trusted,
+            recover_publication=False if read_only else recover_publication,
+            write_owner=not read_only,
+        )
         state = self._state(profile)
         try:
             plugins = extension_engine.plugin_inventory(profile)
@@ -1455,8 +1500,15 @@ class ExtensionsService:
             return None
         return config
 
-    def list_toolsets(self, agent_id: str, trusted: Any) -> dict[str, Any]:
-        profile, _owner = self._profile(agent_id, trusted)
+    def list_toolsets(
+        self, agent_id: str, trusted: Any, *, read_only: bool = False
+    ) -> dict[str, Any]:
+        profile, _owner = self._profile(
+            agent_id,
+            trusted,
+            recover_publication=not read_only,
+            write_owner=not read_only,
+        )
         try:
             toolsets = extension_engine.toolset_inventory(profile)
         except (ImportError, AttributeError, RuntimeError) as error:

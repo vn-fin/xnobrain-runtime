@@ -663,6 +663,30 @@ just before `run.completed` because the durable-run relay stops appending
 events after a terminal status; that ordering is what lets suggestions reach
 the UI.
 
+## Read-only integration status
+
+The same signed runs expose `xnobrain_integration_status` (toolset
+`xnobrain_integration_status`), installed together with the connect tool. It
+takes an optional `agent_id` resolved and authorized by the connect tool's own
+target helper, an optional `sections` subset (`channels`, `mcp`, `plugins`,
+`toolsets`, `catalog`, `actions`), and an optional short `catalog_query`. It
+returns compact JSON under `status`: the personal or organization authority and
+target agent, per-registry channel state plus the social-tools owner switch,
+managed catalog MCP servers and raw `mcp_servers` entries flagged `unmanaged`
+with `chat_status`, installed plugins with approval and declared MCP state,
+toolsets, Control catalog availability and up to five query matches, and the
+connect kinds that currently apply plus today's Tools-tab and Plugins-page
+paths. URL query strings are stripped; headers, environment values, tokens, and
+OAuth data are never returned. It authorizes the target once, before any
+section, with a read-only profile check that applies the same owner-or-grant
+rule as extension reads and never claims the owner marker; a missing extensions
+service fails the whole call with `integration_status_authority_unavailable`.
+It calls `list_plugins` with
+`recover_publication=False` and a read-only profile resolution that never
+claims the owner marker. A disabled feature reports `disabled` and each section
+reports its own `error` without hiding the others. The bundled
+`brain-integrations` skill is installed at startup for Big Brother only.
+
 ## XNO-hosted platform MCP
 
 Catalog entries whose recipe declares `auth.kind = platform` and
