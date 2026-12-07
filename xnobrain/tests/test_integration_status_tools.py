@@ -219,8 +219,18 @@ class IntegrationStatusToolTests(unittest.TestCase):
         self.assertEqual(payload["catalog"]["count"], 3)
         self.assertEqual(
             set(payload["actions"]["connect_kinds"]),
-            {"catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp", "channel"},
+            {
+                "catalog_mcp",
+                "plugin_mcp",
+                "custom_mcp",
+                "manage_mcp",
+                "channel",
+                "toolset",
+                "library_plugin",
+            },
         )
+        self.assertIn("kind='toolset'", payload["actions"]["toolset_changes"])
+        self.assertIn("kind='library_plugin'", payload["actions"]["library_plugin_changes"])
 
     def test_authorization_failure_skips_every_section(self):
         self.service.fail["authorize"] = ServiceError(
@@ -358,6 +368,7 @@ class IntegrationStatusToolTests(unittest.TestCase):
         for section in ("channels", "mcp", "catalog"):
             self.assertEqual(payload[section], {"status": "disabled"})
         self.assertEqual(payload["actions"]["connect_kinds"], [])
+        self.assertEqual(payload["actions"]["toolset_changes"], "agent Tools tab")
         self.assertEqual(self.channels.calls, [])
 
     def test_section_error_does_not_hide_other_sections(self):
@@ -601,6 +612,18 @@ class BrainIntegrationsSkillTests(unittest.IsolatedAsyncioTestCase):
             .get("disabled", [])
         )
         self.assertNotIn("brain-integrations", disabled)
+
+    def test_skill_forbids_cli_changes_and_hermes_index_install_fallback(self):
+        skill = (PACKAGED / "SKILL.md").read_text(encoding="utf-8")
+        plugins = (PACKAGED / "references" / "plugins.md").read_text(encoding="utf-8")
+        self.assertIn("Never change integrations through the CLI", skill)
+        self.assertIn("`agent tools` enable or disable", skill)
+        self.assertIn("`-p PROFILE`", skill)
+        self.assertIn("`library_plugin_unknown`", skill)
+        self.assertIn("not in the XNOBrain Library", skill)
+        self.assertIn("Hermes plugin index", plugins)
+        self.assertIn("`library_plugin_unknown`", plugins)
+        self.assertIn("not available through XNOBrain yet", plugins)
 
 
 if __name__ == "__main__":

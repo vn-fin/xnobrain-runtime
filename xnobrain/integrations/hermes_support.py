@@ -53,6 +53,36 @@ MAX_TEXT_CHARS = 200_000
 MAX_FILE_BYTES = 5 * 1024 * 1024
 TODO_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
 CONNECT_KINDS = {"catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp"}
+TOOLSET_CONNECT_KIND = "toolset"
+LIBRARY_PLUGIN_CONNECT_KIND = "library_plugin"
+TOOLSET_CONNECT_FIELDS = {
+    "id",
+    "kind",
+    "agent_id",
+    "display_name",
+    "toolset",
+    "enabled",
+    "current_enabled",
+    "revision",
+    "reason",
+}
+LIBRARY_PLUGIN_CONNECT_FIELDS = {
+    "id",
+    "kind",
+    "agent_id",
+    "display_name",
+    "plugin_id",
+    "source",
+    "installed",
+    "enabled",
+    "approval_required",
+    "approved",
+    "scan_status",
+    "reason",
+}
+TOOLSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+LIBRARY_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SCAN_STATUS_RE = re.compile(r"^[A-Z][A-Z_]{0,39}$")
 CONNECT_AUTH_KINDS = {"oauth", "api_key", "none"}
 CHANNEL_CONNECT_KIND = "channel"
 CHANNEL_CONNECT_PLATFORMS = set(platform_ids())
@@ -233,6 +263,85 @@ def _integration_connect_event(result: Any) -> dict[str, Any] | None:
             if not organization_id:
                 return None
             request["organization_id"] = organization_id
+        return {"event": "integration.connect_requested", "request": request}
+
+    if kind == TOOLSET_CONNECT_KIND:
+        if set(raw) - TOOLSET_CONNECT_FIELDS:
+            return None
+        toolset = text("toolset", 128)
+        enabled = raw.get("enabled")
+        current_enabled = raw.get("current_enabled")
+        if (
+            not toolset
+            or not TOOLSET_ID_RE.fullmatch(toolset)
+            or not isinstance(enabled, bool)
+            or not isinstance(current_enabled, bool)
+        ):
+            return None
+        request = {
+            "id": request_id,
+            "kind": kind,
+            "agent_id": agent_id,
+            "display_name": display_name,
+            "toolset": toolset,
+            "enabled": enabled,
+            "current_enabled": current_enabled,
+        }
+        revision = raw.get("revision")
+        if revision is not None:
+            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+                return None
+            request["revision"] = revision
+        reason = text("reason")
+        if reason is not None:
+            request["reason"] = reason
+        return {"event": "integration.connect_requested", "request": request}
+
+    if kind == LIBRARY_PLUGIN_CONNECT_KIND:
+        if set(raw) - LIBRARY_PLUGIN_CONNECT_FIELDS:
+            return None
+        plugin_id = text("plugin_id", 128)
+        installed = raw.get("installed")
+        enabled = raw.get("enabled")
+        approval_required = raw.get("approval_required")
+        approved = raw.get("approved")
+        if (
+            not plugin_id
+            or not LIBRARY_PLUGIN_ID_RE.fullmatch(plugin_id)
+            or not isinstance(installed, bool)
+            or not isinstance(enabled, bool)
+            or not isinstance(approval_required, bool)
+            or not isinstance(approved, bool)
+        ):
+            return None
+        request = {
+            "id": request_id,
+            "kind": kind,
+            "agent_id": agent_id,
+            "display_name": display_name,
+            "plugin_id": plugin_id,
+            "installed": installed,
+            "enabled": enabled,
+            "approval_required": approval_required,
+            "approved": approved,
+        }
+        source = raw.get("source")
+        if source is not None:
+            source = text("source", 512)
+            if source != f"bundled:{plugin_id}":
+                return None
+            request["source"] = source
+        elif not installed:
+            return None
+        scan_status = raw.get("scan_status")
+        if scan_status is not None:
+            scan_status = text("scan_status", 40)
+            if not scan_status or not SCAN_STATUS_RE.fullmatch(scan_status):
+                return None
+            request["scan_status"] = scan_status
+        reason = text("reason")
+        if reason is not None:
+            request["reason"] = reason
         return {"event": "integration.connect_requested", "request": request}
 
     if kind not in CONNECT_KINDS:

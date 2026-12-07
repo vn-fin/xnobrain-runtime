@@ -111,13 +111,17 @@ Use the complete XNOBrain CLI when required, including:
 - `agent auth` and `secrets` for credential setup without printing secrets.
 - `agent profile`, `skills`, `sessions`, and `insights` for profile state.
 - `agent cron`, `kanban`, `project`, and `backup` for operations.
-- `agent mcp`, `plugins`, `hooks`, and `tools` for integrations.
+- `agent mcp list`, `plugins list|show|search`, `hooks list`, and `tools list`
+  only to read integration state; never change integrations through the CLI.
 
 To add, connect, install, or check any MCP server, plugin, app, channel, or
 toolset, follow the `brain-integrations` skill and start from its live status
 tool, never from a remembered list. Two hard rules: show a card or product page,
-never the CLI, config edits, `agent mcp add`, `hermes plugins install`, or
-`.env`; and never ask for API keys, tokens, QR callback values, or other
+never the CLI, config edits or `.env`; this includes every `agent plugins` or
+`hermes plugins` install, enable, disable, update or remove, every `agent mcp`
+add, install or remove, and every `agent tools` enable or disable, also with
+`-p PROFILE` for another agent. When no card fits, tell the user what is
+missing and stop. Never ask for API keys, tokens, QR callback values, or other
 credentials in chat.
 
 For channel sends, media or reaction calls, and channel settings changes, follow

@@ -562,23 +562,42 @@ headers during sync. Stdio entries remain unchanged.
 ## Connect card from Big Brother chat
 
 Big Brother signed runs expose the read-only `xnobrain_integration_connect` tool
-(toolset `xnobrain_integration_connect`). It accepts `kind`
-(`catalog_mcp`, `plugin_mcp`, `custom_mcp`, or `channel`), an optional target
-`agent_id` (default `big-brother`), the matching `catalog_id` or `plugin_id` +
-`server_name`, an optional public HTTPS `url` for `custom_mcp`, and an optional
-`reason`. For `channel`, it also accepts `platform` (`zalo` or `zalo_bot`) and
-no MCP fields. It has no field for headers, keys, tokens, environment, QR
-callback values, or other secrets, and it never installs, enables a channel,
-reads or saves channel credentials, or changes settings. It validates the target
-agent, the catalog entry or installed plugin MCP server, the custom URL, or the
-owned Personal channel target, then returns the connect request plus an
-instruction to finish credentials in the card. For `catalog_mcp`, Runtime
+(toolset `xnobrain_integration_connect`). It accepts `kind` (`catalog_mcp`,
+`plugin_mcp`, `custom_mcp`, `manage_mcp`, `channel`, `toolset`, or
+`library_plugin`), an optional target `agent_id` (default `big-brother`), the
+matching `catalog_id` or `plugin_id` + `server_name`, an optional public HTTPS
+`url` for `custom_mcp`, a `toolset` id plus `enabled` for `toolset`, and an
+optional `reason`. For `channel`, it also accepts `platform` (`zalo` or
+`zalo_bot`) and no MCP fields. It has no field for headers, keys, tokens,
+environment, QR callback values, or other secrets, and it never installs,
+enables a channel, reads or saves channel credentials, or changes settings. It
+validates the target agent, the catalog entry or installed plugin MCP server,
+the custom URL, the mutable/available toolset, the catalog-or-installed Library
+plugin, or the owned Personal channel target, then returns the connect request
+plus an instruction to finish credentials in the card. For `catalog_mcp`, Runtime
 fetches the plugin catalog from Control's internal
 `/xnobrain/api/control/internal/v1/plugins/catalog` endpoint using the run's
 scoped MCP grant and checks Runtime's own `ExtensionsService.capabilities()` for
 engine MCP isolation support. If Control's catalog cannot be reached or the
 grant is missing, the tool fails closed with `catalog_unavailable` without
 leaking the grant.
+
+Toolset and Library plugin cards follow the same read-only rule. `kind='toolset'`
+validates `toolset` through `ExtensionsService.list_toolsets(read_only=True)` and
+fails with `toolset_unknown`, `toolset_not_mutable`, or `toolset_unavailable`
+before returning the current and desired state plus the toolset revision. The
+agent's social channel tools are not a toolset; naming them returns
+`social_tools_use_channel` and must be handled through `kind='channel'`.
+`kind='library_plugin'` resolves the identifier against installed plugins and
+Control's executable (`kind: native`, installable) catalog entries, returning
+`library_plugin_unknown` or `library_plugin_unavailable` otherwise. The returned
+request carries `plugin_id`, `source` (`bundled:<id>` when not yet installed),
+and the current installed, approval, and scan state. When present, `source` must
+equal `bundled:` + `plugin_id`; the card rebuilds it from the plugin id rather
+than trusting the event text. Neither kind installs,
+scans, approves, enables, or toggles anything; the card performs every step and
+the user confirms it. Neither kind carries credentials in its arguments or
+events.
 
 The first web channel connect does not require an existing `owner.json` or an
 already-enabled channel. A verified signed Personal principal is checked
@@ -636,6 +655,48 @@ A channel request uses a reduced, secret-free shape:
 }
 ```
 
+A toolset request carries no auth kind and no MCP fields:
+
+```json
+{
+  "event": "integration.connect_requested",
+  "request": {
+    "id": "7a2d...",
+    "kind": "toolset",
+    "agent_id": "big-brother",
+    "display_name": "Web",
+    "toolset": "web",
+    "enabled": true,
+    "current_enabled": false,
+    "revision": 3,
+    "reason": "You asked to enable web."
+  }
+}
+```
+
+A Library plugin request carries install, approval, and scan state, never a
+credential:
+
+```json
+{
+  "event": "integration.connect_requested",
+  "request": {
+    "id": "8b3e...",
+    "kind": "library_plugin",
+    "agent_id": "big-brother",
+    "display_name": "Figma",
+    "plugin_id": "figma",
+    "source": "bundled:figma",
+    "installed": false,
+    "enabled": false,
+    "approval_required": false,
+    "approved": false,
+    "scan_status": "NOT_SCANNED",
+    "reason": "You asked to install Figma."
+  }
+}
+```
+
 The same JSON is in the stored tool message so history replay rebuilds the
 card without new persistence. Malformed or failed results emit nothing. Gateway
 turns cannot render a React card: the Runtime drains this event and returns a
@@ -675,8 +736,9 @@ target agent, per-registry channel state plus the social-tools owner switch,
 managed catalog MCP servers and raw `mcp_servers` entries flagged `unmanaged`
 with `chat_status`, installed plugins with approval and declared MCP state,
 toolsets, Control catalog availability and up to five query matches, and the
-connect kinds that currently apply plus today's Tools-tab and Plugins-page
-paths. URL query strings are stripped; headers, environment values, tokens, and
+connect kinds that currently apply plus the card to use for toolset and Library
+plugin changes (the Tools-tab and Plugins-page paths remain only as a fallback
+when those kinds are unavailable). URL query strings are stripped; headers, environment values, tokens, and
 OAuth data are never returned. It authorizes the target once, before any
 section, with a read-only profile check that applies the same owner-or-grant
 rule as extension reads and never claims the owner marker; a missing extensions

@@ -29,8 +29,8 @@ needs another step in the card. Do not ask for credentials in chat.
 ## A plugin will not enable
 
 Read `status.plugins`: the plugin likely needs scan and approval, or the
-artifact changed after approval. Send the user back to the Plugins page
-workflow: install, scan, review, approve, enable.
+artifact changed after approval. Offer the `kind="library_plugin"` card so the
+user can run install, scan, review, approve, enable; each step needs their click.
 
 ## A raw MCP server conflicts with a managed one
 

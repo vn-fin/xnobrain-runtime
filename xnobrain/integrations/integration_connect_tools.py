@@ -26,14 +26,36 @@ _SCHEMAS = {}
 
 TOOL_NAME = "xnobrain_integration_connect"
 TOOLSET = "xnobrain_integration_connect"
-CONNECT_KINDS = {"catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp"}
+CONNECT_KINDS = {
+    "catalog_mcp",
+    "plugin_mcp",
+    "custom_mcp",
+    "manage_mcp",
+    "toolset",
+    "library_plugin",
+}
 CHANNEL_KIND = "channel"
+TOOLSET_KIND = "toolset"
+LIBRARY_PLUGIN_KIND = "library_plugin"
 CHANNEL_PLATFORMS = set(platform_ids())
 AUTH_KINDS = {"oauth", "api_key", "none"}
 SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Channel messaging tools live behind the agent's social-tools owner switch,
+# never behind a toolset toggle.
+SOCIAL_TOOLSETS = {
+    "social_tools",
+    "social_channels",
+    "xnobrain_channels",
+    "channels",
+}
 MAX_CATALOG_CANDIDATES = 5
 _CONNECT_PLATFORM_EXAMPLES = " or ".join(
     f"platform='{entry.id}' for {entry.label}" for entry in PLATFORMS.values()
+)
+CLI_INTEGRATION_RULE = (
+    "Never install, enable or connect plugins, MCP servers or toolsets with "
+    "`agent plugins`, `agent mcp` or `agent tools` commands, for any agent."
 )
 CONNECT_GUIDANCE = (
     "When the user asks to add, connect or sign in to an MCP server, integration, "
@@ -53,9 +75,15 @@ CONNECT_GUIDANCE = (
     "user asks for that; never add it to an add or connect request. It shows a connect "
     "card where the user enters credentials or signs in. Do not use "
     "`agent mcp add`, the terminal or config edits for this, and never ask for API "
-    "keys, tokens or QR callback values in chat. When you are unsure what the "
+    "keys, tokens or QR callback values in chat. To change one of the agent's "
+    "toolsets, use kind='toolset' with the toolset id and enabled=true or false; "
+    "social channel tools are not a toolset and always use kind='channel'. To "
+    "install or enable an executable Library plugin, use kind='library_plugin' with "
+    "the catalog plugin_id. Both show a card, and only the user confirms the change. "
+    "When you are unsure what the "
     "agent already has, call xnobrain_integration_status first and follow the "
-    "brain-integrations skill."
+    "brain-integrations skill. "
+    + CLI_INTEGRATION_RULE
 )
 INSTRUCTION = (
     "A connect card is shown in the web chat. Ask the user to finish there. "
@@ -69,9 +97,14 @@ ORGANIZATION_CONNECT_GUIDANCE = (
     'workspace manages. When the administrator says "plugin", "app" or a service '
     "name, use kind='catalog_mcp'; use kind='plugin_mcp' only for an MCP server "
     "declared by a plugin already installed on this agent. The card configures this "
-    "agent. Never ask for tokens, API keys or QR callback values in chat. When you "
+    "agent. Never ask for tokens, API keys or QR callback values in chat. To change "
+    "a toolset, use kind='toolset' with the toolset id and enabled=true or false; "
+    "social channel tools are not a toolset and always use kind='channel'. To "
+    "install or enable an executable Library plugin, use kind='library_plugin' with "
+    "the catalog plugin_id. Both show a card, and only the user confirms. When you "
     "are unsure what the agent already has, call xnobrain_integration_status first "
-    "and follow the brain-integrations skill."
+    "and follow the brain-integrations skill. "
+    + CLI_INTEGRATION_RULE
 )
 
 
@@ -80,13 +113,23 @@ class IntegrationConnectArguments(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp", "channel"]
+    kind: Literal[
+        "catalog_mcp",
+        "plugin_mcp",
+        "custom_mcp",
+        "manage_mcp",
+        "channel",
+        "toolset",
+        "library_plugin",
+    ]
     agent_id: str | None = None
     platform: ChannelPlatformId | None = None
     catalog_id: str | None = None
     plugin_id: str | None = None
     server_name: str | None = None
     url: str | None = None
+    toolset: str | None = Field(default=None, max_length=128)
+    enabled: bool | None = None
     reason: str | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
@@ -101,12 +144,40 @@ class IntegrationConnectArguments(BaseModel):
                     self.plugin_id,
                     self.server_name,
                     self.url,
+                    self.toolset,
+                    self.enabled,
                 )
             ):
                 raise ValueError("channel connect accepts no MCP fields")
             return self
         if self.platform is not None:
             raise ValueError("platform is only valid for channel connect")
+        if self.kind == TOOLSET_KIND:
+            if not str(self.toolset or "").strip() or self.enabled is None:
+                raise ValueError("toolset connect requires a toolset and enabled")
+            if any(
+                value is not None
+                for value in (self.catalog_id, self.plugin_id, self.server_name, self.url)
+            ):
+                raise ValueError("toolset connect accepts no MCP fields")
+            return self
+        if self.kind == LIBRARY_PLUGIN_KIND:
+            if not str(self.plugin_id or "").strip():
+                raise ValueError("library plugin connect requires a plugin_id")
+            if any(
+                value is not None
+                for value in (
+                    self.catalog_id,
+                    self.server_name,
+                    self.url,
+                    self.toolset,
+                    self.enabled,
+                )
+            ):
+                raise ValueError("library plugin connect accepts no MCP fields")
+            return self
+        if self.toolset is not None or self.enabled is not None:
+            raise ValueError("toolset and enabled are only valid for kind='toolset'")
         return self
 
 
@@ -218,6 +289,20 @@ def _connect_request(
         payload = _channel_request(request, target)
         if organization_id:
             payload["organization_id"] = organization_id
+    elif request.kind == TOOLSET_KIND:
+        try:
+            payload = _toolset_request(service, request, target, trusted)
+        except ServiceError as error:
+            if error.code in {"not_found", "agent_not_found"}:
+                raise _ConnectError("agent_not_found") from error
+            raise
+    elif request.kind == LIBRARY_PLUGIN_KIND:
+        try:
+            payload = _library_plugin_request(service, request, target, trusted, mcp_grant)
+        except ServiceError as error:
+            if error.code in {"not_found", "agent_not_found"}:
+                raise _ConnectError("agent_not_found") from error
+            raise
     else:
         try:
             service.connect_target(target, trusted)
@@ -413,6 +498,138 @@ def _manage_request(target: str) -> dict:
     }
 
 
+def _toolset_request(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    trusted,
+) -> dict:
+    """Build a toolset card request; the card performs the change."""
+    toolset = str(request.toolset or "").strip()
+    if _is_social_toolset(toolset):
+        raise _ConnectError("social_tools_use_channel")
+    if service is None:
+        raise _ConnectError("toolset_unavailable")
+    inventory = service.list_toolsets(target, trusted, read_only=True)
+    rows = inventory.get("toolsets") if isinstance(inventory, dict) else None
+    item = next(
+        (
+            row
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and str(row.get("id") or "") == toolset
+        ),
+        None,
+    )
+    if item is None:
+        raise _ConnectError("toolset_unknown")
+    if not bool(item.get("mutable")):
+        raise _ConnectError("toolset_not_mutable")
+    enabled = bool(request.enabled)
+    if enabled and not bool(item.get("available")):
+        raise _ConnectError("toolset_unavailable")
+    payload = {
+        "id": uuid.uuid4().hex,
+        "kind": TOOLSET_KIND,
+        "agent_id": target,
+        "display_name": str(item.get("name") or toolset)[:200],
+        "toolset": toolset[:128],
+        "enabled": enabled,
+        "current_enabled": bool(item.get("enabled")),
+    }
+    revision = item.get("revision")
+    if isinstance(revision, int) and not isinstance(revision, bool) and revision >= 1:
+        payload["revision"] = revision
+    return payload
+
+
+def _library_plugin_request(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    trusted,
+    mcp_grant: str = "",
+) -> dict:
+    """Build a Library plugin card request from the Plugins page's source."""
+    plugin_id = str(request.plugin_id or "").strip()
+    if not PLUGIN_ID_RE.fullmatch(plugin_id):
+        raise _ConnectError("library_plugin_unknown")
+    if service is None:
+        raise _ConnectError("library_plugin_unavailable")
+    inventory = service.list_plugins(
+        target,
+        trusted,
+        recover_publication=False,
+        read_only=True,
+    )
+    plugins = inventory.get("plugins") if isinstance(inventory, dict) else None
+    plugin = next(
+        (
+            row
+            for row in (plugins if isinstance(plugins, list) else [])
+            if isinstance(row, dict) and str(row.get("id") or "") == plugin_id
+        ),
+        None,
+    )
+    if plugin is not None:
+        approval = plugin.get("approval") if isinstance(plugin.get("approval"), dict) else {}
+        scan = plugin.get("scan") if isinstance(plugin.get("scan"), dict) else {}
+        return {
+            "id": uuid.uuid4().hex,
+            "kind": LIBRARY_PLUGIN_KIND,
+            "agent_id": target,
+            "display_name": str(plugin.get("name") or plugin_id)[:200],
+            "plugin_id": plugin_id,
+            "installed": True,
+            "enabled": bool(plugin.get("enabled")),
+            "approval_required": bool(approval.get("required")),
+            "approved": bool(approval.get("approved")),
+            "scan_status": str(scan.get("status") or "NOT_SCANNED")[:40],
+        }
+
+    entry = _catalog_library_plugin(plugin_id, mcp_grant)
+    if entry is None:
+        raise _ConnectError("library_plugin_unknown")
+    return {
+        "id": uuid.uuid4().hex,
+        "kind": LIBRARY_PLUGIN_KIND,
+        "agent_id": target,
+        "display_name": str(entry.get("name") or plugin_id)[:200],
+        "plugin_id": plugin_id,
+        "source": f"bundled:{plugin_id}"[:512],
+        "installed": False,
+        "enabled": False,
+        "approval_required": False,
+        "approved": False,
+        "scan_status": "NOT_SCANNED",
+    }
+
+
+def _catalog_library_plugin(plugin_id: str, mcp_grant: str) -> dict | None:
+    """Find an installable executable plugin in Control's plugin catalog."""
+    try:
+        catalog = control_mcp.fetch_catalog(mcp_grant)
+    except ValueError:
+        raise _ConnectError("library_plugin_unavailable") from None
+    entries = catalog.get("entries") if isinstance(catalog, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("id") != plugin_id:
+            continue
+        if entry.get("kind") != "native":
+            return None
+        if entry.get("installability") != "installable":
+            return None
+        capability = entry.get("capability")
+        if isinstance(capability, dict) and capability.get("installable") is False:
+            return None
+        return entry
+    return None
+
+
+def _is_social_toolset(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "_", str(name or "").casefold()).strip("_")
+    return normalized in SOCIAL_TOOLSETS
+
+
 def _custom_server_name(raw_name: str | None, host: str) -> str:
     name = str(raw_name or "").strip()
     if name:
@@ -510,11 +727,18 @@ def _function_schema() -> dict:
             "MCP server declared by a plugin already installed on the agent. To list "
             "or disconnect an agent's MCP servers, use "
             "kind='manage_mcp', only when the user asks for that and never alongside an "
-            "add or connect request. The XNOBrain catalog is not the "
+            "add or connect request. For one of the agent's toolsets, pass "
+            "kind='toolset' with the toolset id and enabled=true or false; channel "
+            "messaging tools are not a toolset and always use kind='channel'. To "
+            "install or enable an executable Library plugin, pass kind='library_plugin' "
+            "with the catalog plugin_id. The XNOBrain catalog is not the "
             "Hermes plugin index. It shows a connect card in the web chat "
-            "where the user enters credentials or signs in themselves, so never use "
+            "where the user enters credentials, signs in, or confirms the change "
+            "themselves, so never use "
             "`agent mcp add`, the terminal, config "
-            "edits, or ask for keys or tokens in chat. Read-only: it never installs, "
+            "edits, or ask for keys or tokens in chat. "
+            + CLI_INTEGRATION_RULE
+            + " Read-only: it never installs, "
             "never changes settings, and never accepts credentials."
         ),
         "parameters": IntegrationConnectArguments.model_json_schema(),

@@ -27,7 +27,15 @@ _SCHEMAS = {}
 TOOL_NAME = "xnobrain_integration_status"
 TOOLSET = "xnobrain_integration_status"
 SECTIONS = ("channels", "mcp", "plugins", "toolsets", "catalog", "actions")
-CONNECT_KINDS = ("catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp", "channel")
+CONNECT_KINDS = (
+    "catalog_mcp",
+    "plugin_mcp",
+    "custom_mcp",
+    "manage_mcp",
+    "channel",
+    "toolset",
+    "library_plugin",
+)
 MAX_CATALOG_MATCHES = 5
 MAX_QUERY_CHARS = 80
 _ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,80}$")
@@ -409,16 +417,35 @@ def _catalog_section(service, mcp_grant: str, catalog_query: str | None) -> dict
 
 
 def _actions_section() -> dict:
+    extensions = feature_flags.enabled(feature_flags.FEATURE_AGENT_EXTENSIONS)
     kinds = []
-    if feature_flags.enabled(feature_flags.FEATURE_AGENT_EXTENSIONS):
-        kinds.extend(["catalog_mcp", "plugin_mcp", "custom_mcp", "manage_mcp"])
+    if extensions:
+        kinds.extend(
+            [
+                "catalog_mcp",
+                "plugin_mcp",
+                "custom_mcp",
+                "manage_mcp",
+                "toolset",
+                "library_plugin",
+            ]
+        )
     if feature_flags.enabled(feature_flags.FEATURE_AGENT_CHANNELS):
         kinds.append("channel")
     return {
         "connect_kinds": [kind for kind in CONNECT_KINDS if kind in kinds],
-        "toolset_changes": "agent Tools tab",
-        "library_plugin_changes": "Plugins page: install -> scan -> review -> approve -> enable",
-        "social_tools": "owner switch, not a toolset",
+        # When a card kind is available the Brain must use it; the page paths
+        # remain only as a fallback for workspaces without that kind.
+        "toolset_changes": (
+            "kind='toolset' card; the user confirms the change" if extensions else "agent Tools tab"
+        ),
+        "library_plugin_changes": (
+            "kind='library_plugin' card: install -> scan -> review -> approve -> enable; "
+            "the user confirms each step"
+            if extensions
+            else "Plugins page: install -> scan -> review -> approve -> enable"
+        ),
+        "social_tools": "owner switch, not a toolset; use kind='channel' settings",
     }
 
 

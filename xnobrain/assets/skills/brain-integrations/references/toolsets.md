@@ -9,13 +9,29 @@
   cannot change it here.
 - `available: false` means it cannot be enabled right now.
 
-## Changing a toolset today
+## Changing a toolset
 
-Toolset changes happen on the agent Tools tab, not through chat tools. Tell the
-user to open that tab and change the toolset there.
-`status.actions.toolset_changes` carries the same instruction as data.
+Call `xnobrain_integration_connect` with:
 
-After the user changes it, call `xnobrain_integration_status` again and report
-the new `enabled` state. Do not claim the change from the user's click alone.
+- `kind="toolset"`
+- `toolset` set to the id from `status.toolsets`
+- `enabled` set to `true` or `false`
+
+Runtime validates the toolset with a read-only inventory and returns the
+current and desired state plus the revision. It never changes the toolset. The
+chat card shows current → desired and the user confirms the change there.
+
+Errors:
+
+- `toolset_unknown`: the id is not one of this agent's toolsets.
+- `toolset_not_mutable`: the runtime or a plugin owns it.
+- `toolset_unavailable`: it cannot be enabled right now.
+- `social_tools_use_channel`: messaging channel tools are the agent's
+  social-tools owner switch; use `kind="channel"` settings instead.
+
+If the card reports a revision conflict, read the status again and ask the user
+to confirm the new state. After the user confirms, call
+`xnobrain_integration_status` again and report the new `enabled` state. Do not
+claim the change from the request alone.
 
 Never edit toolset configuration with the terminal or config files.
