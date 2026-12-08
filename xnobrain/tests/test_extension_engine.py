@@ -165,6 +165,48 @@ class ExtensionEngineTests(unittest.TestCase):
             self.assertEqual(engine.mcp_status(profile), [])
             engine.mcp_disconnect(profile, "xnobrain-context7")
 
+    def test_imported_catalog_record_without_declaration_reports_disabled(self):
+        from xnobrain.integrations import managed_mcp
+
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            save_state(
+                profile,
+                {
+                    "plugins": {},
+                    "hooks": {},
+                    "mcp": {
+                        "context7": {
+                            "server_name": "xnobrain-context7",
+                            "enabled": False,
+                            "auth_configured": False,
+                            "endpoint_mode": "static",
+                            "recipe_revision": 1,
+                            "revision": 1,
+                        }
+                    },
+                    "profile_generation": "a" * 32,
+                    "revision": 1,
+                },
+            )
+            with patch.object(managed_mcp, "profile_mcp_status", return_value={}):
+                rows = engine.mcp_status(profile)
+            self.assertEqual(
+                rows,
+                [
+                    {
+                        "catalog_id": "context7",
+                        "server_name": "xnobrain-context7",
+                        "enabled": False,
+                        "configured": False,
+                        "auth_configured": False,
+                        "revision": 1,
+                        "connected": False,
+                        "status": "disabled",
+                    }
+                ],
+            )
+
     def test_control_proxy_probe_uses_managed_task_status(self):
         from xnobrain.integrations import managed_mcp
 

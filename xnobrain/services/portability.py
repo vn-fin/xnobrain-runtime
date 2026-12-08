@@ -1601,6 +1601,31 @@ class PortabilityService:
             metadata["title"] = metadata["display_name"]
         metadata["updated_at"] = datetime.now(timezone.utc).isoformat()
         self.repository.atomic_json(metadata_path, metadata)
+        self._reset_channel_owner(profile, target_id)
+
+    @staticmethod
+    def _reset_channel_owner(profile: Path, target_id: str) -> None:
+        """Drop a channel binding that still names another profile.
+
+        ``owner.json`` records the verified user, tenant and agent that own the
+        profile's channels. An archive carries the publisher's binding, which
+        would block the imported profile (or another tenant) from ever using
+        channels. The normal connect flow re-binds it, so only a binding that
+        already names this exact profile survives.
+        """
+        owner = profile / ".xnobrain" / "channels" / "owner.json"
+        if owner.is_symlink():
+            owner.unlink()
+            return
+        if not owner.is_file():
+            return
+        try:
+            binding = json.loads(owner.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            binding = None
+        if isinstance(binding, dict) and str(binding.get("agent_id") or "") == target_id:
+            return
+        owner.unlink(missing_ok=True)
 
     def _sanitized_config(self, path: Path) -> bytes:
         try:

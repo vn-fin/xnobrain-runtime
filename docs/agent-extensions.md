@@ -152,7 +152,12 @@ workers run the Hermes CLI as a separate per-profile subprocess. That
 subprocess runs native discovery over `mcp_servers` only, including stdio and OAuth entries.
 Catalog tools are absent there, not leaked. Catalog API keys are
 stored by Control and never copied to Runtime profile files; shareable exports
-and imports therefore contain no catalog key.
+and imports therefore contain no catalog key. An import keeps each managed
+catalog install's recipe record but not its endpoint, headers or Control
+connection, because an archive must not choose where the agent connects. The
+install returns disabled with `auth_configured: false`; enabling it from the
+Library or the Brain connect card re-resolves the endpoint from Control's
+catalog recipe like a fresh install.
 
 Eighteen OAuth recipes are installable alongside seven non-OAuth remote recipes.
 Cobrain remains unsupported, four desktop integrations are unsupported, and the

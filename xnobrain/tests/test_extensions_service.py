@@ -90,6 +90,52 @@ class ExtensionServiceTests(unittest.TestCase):
         self.assertFalse((self.profile / "config.yaml").exists())
         self.assertFalse((self.profile / "mcp.json").exists())
 
+    def test_catalog_install_reenables_an_imported_record_from_the_trusted_recipe(self):
+        state = extension_policy.load_state(self.profile)
+        state["mcp"]["context7"] = {
+            "server_name": "xnobrain-context7",
+            "enabled": False,
+            "auth_configured": False,
+            "endpoint_mode": "static",
+            "recipe_revision": 1,
+            "revision": 1,
+        }
+        extension_policy.save_state(self.profile, state)
+        trusted = TrustedRequestContext(
+            subject="person-1",
+            tenant_id="tenant-1",
+            catalog_recipe={
+                "id": "context7",
+                "recipe_revision": 1,
+                "installability": "installable",
+                "mcp": {
+                    "transport": "http",
+                    "endpoint_mode": "static",
+                    "url": "https://mcp.context7.com/mcp",
+                    "auth": {"kind": "none"},
+                },
+            },
+        )
+        with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
+            result = self.service.install_catalog(
+                "research",
+                {"catalog_id": "context7", "recipe_revision": 1, "fields": {}},
+                trusted,
+            )
+
+        self.assertTrue(result["configured"])
+        self.assertTrue(result["enabled"])
+        import yaml
+
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            config[extension_policy.MANAGED_MCP_KEY],
+            {"xnobrain-context7": {"url": "https://mcp.context7.com/mcp"}},
+        )
+        record = extension_policy.load_state(self.profile)["mcp"]["context7"]
+        self.assertTrue(record["enabled"])
+        self.assertEqual(record["revision"], 2)
+
     def test_hook_creation_is_pending_and_does_not_register_shell_hook(self):
         contract = {"valid_events": ["pre_tool_call"], "unsupported": []}
         with patch.object(extension_engine, "hook_events", return_value=contract):

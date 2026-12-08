@@ -1044,16 +1044,20 @@ def mcp_status(profile: Path) -> list[dict[str, Any]]:
         name = record.get("server_name")
         server = servers.get(name)
         status = live.get(name, {})
+        configured = isinstance(server, dict)
         rows.append(
             {
                 "catalog_id": catalog_id,
                 "server_name": name,
-                "enabled": isinstance(server, dict),
-                "configured": isinstance(server, dict),
+                "enabled": configured,
+                "configured": configured,
                 "auth_configured": bool(record.get("auth_configured")),
                 "revision": record.get("revision", 1),
                 "connected": status.get("connected", False),
-                "status": status.get("status", "configured"),
+                # A record with no declaration was stopped or arrived from an
+                # import; it is installed but needs a fresh Control recipe
+                # before it can connect again.
+                "status": status.get("status", "configured" if configured else "disabled"),
             }
         )
     return rows
