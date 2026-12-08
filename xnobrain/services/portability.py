@@ -936,7 +936,9 @@ class PortabilityService:
         *,
         shareable: bool = False,
         organization: bool = False,
+        legacy_full_profile: bool = False,
     ) -> dict[str, Any]:
+        workflow = shareable and not organization and not legacy_full_profile
         requested_team_ids = list(
             dict.fromkeys(
                 str(item).strip() for item in body.get("team_ids", []) if str(item).strip()
@@ -976,7 +978,7 @@ class PortabilityService:
         entries: list[tuple[str, Path]] = []
         required_environment: set[str] = set()
         secrets = self._known_secret_values()
-        if shareable and not organization:
+        if legacy_full_profile and shareable and not organization:
             secrets = set()
         excluded_paths: list[str] = []
         snapshot_conversations = 0
@@ -1002,16 +1004,31 @@ class PortabilityService:
             secrets.update(self._credential_values(profile))
             if shareable and not config_path.is_file():
                 raise StoreError("agent config is required", code="invalid_agent_profile")
-            required_files = (
-                SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
-            )
-            if shareable and not all((profile / required).is_file() for required in required_files):
-                raise StoreError(
-                    "required agent guidance or history is missing", code="invalid_agent_profile"
+            if workflow:
+                if not any((profile / name).is_file() for name in WORKFLOW_INSTRUCTION_PATHS):
+                    raise StoreError(
+                        "required agent workflow instructions are missing",
+                        code="invalid_agent_profile",
+                    )
+            else:
+                required_files = (
+                    SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
                 )
+                if shareable and not all((profile / required).is_file() for required in required_files):
+                    raise StoreError(
+                        "required agent guidance or history is missing",
+                        code="invalid_agent_profile",
+                    )
             managed_subtrees = self._managed_subtrees(profile)
             for item in profile.rglob("*"):
                 relative = item.relative_to(profile)
+                if (
+                    workflow
+                    and item.is_symlink()
+                    and relative.parts
+                    and relative.parts[0] in WORKFLOW_ALLOWED_ROOTS
+                ):
+                    raise StoreError("agent contains a symlink", code="invalid_bundle")
                 if (
                     not self._portable(
                         relative,
@@ -1021,6 +1038,7 @@ class PortabilityService:
                     )
                     or (shareable and self._shareable_excluded(relative))
                     or (organization and self._organization_excluded(relative))
+                    or (workflow and self._workflow_excluded(relative))
                 ):
                     if shareable and item.is_file():
                         excluded_paths.append(f"profiles/{agent_id}/{relative.as_posix()}")
@@ -1048,7 +1066,8 @@ class PortabilityService:
                 raise StoreError("too many profile files", code="invalid_bundle")
             self._validate_file_count(len(entries) + 2)
             if (
-                shareable
+                legacy_full_profile
+                and shareable
                 and not organization
                 and not any(name == f"profiles/{agent_id}/state.db" for name, _ in entries)
             ):
@@ -1084,18 +1103,25 @@ class PortabilityService:
             "export_id": export_id,
             "agents": agents,
             "teams": teams,
-            "included": ["profile_directory"],
+            "included": ["workflow_assets"] if workflow else ["profile_directory"],
             "required_capabilities": [],
             "required_environment": [] if shareable else sorted(required_environment),
             "credentials_included": False,
         }
         if shareable:
             manifest["snapshot_kind"] = (
-                "organization-agent-v1" if organization else "community-full-profile-v1"
+                ORGANIZATION_SNAPSHOT_KIND
+                if organization
+                else (
+                    LEGACY_COMMUNITY_SNAPSHOT_KIND
+                    if legacy_full_profile
+                    else WORKFLOW_SNAPSHOT_KIND
+                )
             )
         target.parent.mkdir(parents=True, exist_ok=True)
         expanded_written = 0
         checksums: dict[str, dict[str, Any]] = {}
+        redact_secrets = set() if (legacy_full_profile and shareable and not organization) else secrets
         with ZipFile(target, "w", ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
             if not shareable:
                 manifest_payload = (json.dumps(manifest, indent=2) + "\n").encode()
@@ -1132,7 +1158,7 @@ class PortabilityService:
                             model.pop("api_key", None)
                         payload = yaml.safe_dump(config, sort_keys=False).encode()
                     checksums[name] = self._write_zip_payload(
-                        archive, name, payload, set() if shareable and not organization else secrets
+                        archive, name, payload, redact_secrets
                     )
                 elif shareable and source.name == "agent.json" and source.parent == profile:
                     try:
@@ -1149,7 +1175,7 @@ class PortabilityService:
                         if key in {"name", "profile_name", "display_name", "title", "description"}
                     }
                     checksums[name] = self._write_zip_payload(
-                        archive, name, json.dumps(metadata).encode(), set()
+                        archive, name, json.dumps(metadata).encode(), redact_secrets
                     )
                 elif name.endswith("/state.db") and name.count("/") == 2:
                     with tempfile.TemporaryDirectory(dir=self.transfer_root) as staging:
@@ -1162,9 +1188,7 @@ class PortabilityService:
                             self._reject_database_secrets(snapshot, secrets)
                         checksums[name] = self._write_zip_file(archive, name, snapshot, set())
                 else:
-                    checksums[name] = self._write_zip_file(
-                        archive, name, source, set() if shareable and not organization else secrets
-                    )
+                    checksums[name] = self._write_zip_file(archive, name, source, redact_secrets)
                 if shareable:
                     expanded_written += checksums[name]["size"]
                     if len(checksums) > MAX_SHAREABLE_FILES - 2 or expanded_written > MAX_EXPANDED:
@@ -1176,7 +1200,11 @@ class PortabilityService:
             if shareable:
                 manifest["file_inventory"] = dict(sorted(checksums.items()))
                 manifest["excluded_paths"] = sorted(set(excluded_paths))
-                manifest["category_counts"] = self._shareable_category_counts(checksums)
+                manifest["category_counts"] = (
+                    self._workflow_category_counts(checksums)
+                    if workflow
+                    else self._shareable_category_counts(checksums)
+                )
                 manifest_payload = (json.dumps(manifest, indent=2) + "\n").encode()
                 if len(manifest_payload) > 4 * 1024 * 1024:
                     raise StoreError("snapshot manifest is too large", code="invalid_bundle")
@@ -1204,34 +1232,72 @@ class PortabilityService:
             filename = f"xnobrain-team-{team_name}-{export_id[:8]}.zip"
         inventory: dict[str, Any] | None = None
         if shareable:
-            inventory = {
-                "included_categories": [
-                    "agent_profile",
-                    "conversation_history",
-                    "memory",
-                    "workspace_files",
-                ],
-                "excluded_categories": [
-                    "credentials",
-                    "provider_authority",
-                    "publisher_identity",
-                    "local_execution_state",
-                ],
-                "file_count": len(checksums) + 1,
-                "compressed_size_bytes": size,
-                "expanded_size_bytes": sum(item["size"] for item in checksums.values())
-                + len(json.dumps(checksums, indent=2).encode())
-                + 1,
-                "conversation_count": snapshot_conversations,
-                "category_counts": manifest["category_counts"],
-                "excluded_paths": manifest["excluded_paths"],
-            }
+            if workflow:
+                included_files = sorted(
+                    name.split("/", 2)[-1]
+                    for name in manifest["file_inventory"]
+                )
+                inventory = {
+                    "format_version": WORKFLOW_SNAPSHOT_KIND,
+                    "included_categories": [
+                        "configuration",
+                        "instructions",
+                        "skills",
+                        "workspace_assets",
+                    ],
+                    "excluded_categories": [
+                        "conversations",
+                        "sessions",
+                        "memory",
+                        "credentials",
+                        "provider_bindings",
+                        "private_state",
+                    ],
+                    "file_count": len(included_files),
+                    "included_files": included_files,
+                    "compressed_size_bytes": size,
+                    "expanded_size_bytes": sum(item["size"] for item in checksums.values())
+                    + len(json.dumps(checksums, indent=2).encode())
+                    + 1,
+                    "conversation_count": 0,
+                    "category_counts": manifest["category_counts"],
+                    "excluded_paths": manifest["excluded_paths"],
+                }
+            else:
+                inventory = {
+                    "format_version": manifest["snapshot_kind"],
+                    "included_categories": [
+                        "agent_profile",
+                        "conversation_history",
+                        "memory",
+                        "workspace_files",
+                    ],
+                    "excluded_categories": [
+                        "credentials",
+                        "provider_authority",
+                        "publisher_identity",
+                        "local_execution_state",
+                    ],
+                    "file_count": len(checksums) + 1,
+                    "compressed_size_bytes": size,
+                    "expanded_size_bytes": sum(item["size"] for item in checksums.values())
+                    + len(json.dumps(checksums, indent=2).encode())
+                    + 1,
+                    "conversation_count": snapshot_conversations,
+                    "category_counts": manifest["category_counts"],
+                    "excluded_paths": manifest["excluded_paths"],
+                }
         return {
             "bundle_export_id": export_id,
             "filename": filename,
             "size": size,
             "sha256": self._hash_file(target),
             "created_at": created_at,
+            **(
+                {"format_version": manifest["snapshot_kind"]}
+                if shareable
+                else {}
+            ),
             **({"inventory": inventory} if inventory is not None else {}),
         }
 
@@ -1389,6 +1455,52 @@ class PortabilityService:
         if any(relative == subtree or subtree in relative.parents for subtree in managed_subtrees):
             return False
         return True
+
+    @staticmethod
+    def _workflow_excluded(relative: Path) -> bool:
+        """Positive workflow-only allowlist excluding all private state, transcripts,
+        memory stores, credentials, and provider bindings, including nested files."""
+        if not relative.parts:
+            return True
+        root = relative.parts[0]
+        if root not in WORKFLOW_ALLOWED_ROOTS:
+            return True
+        if root in {"config.yaml", "agent.json", "HERMES.md", "SOUL.md", "AGENTS.md"} and (
+            len(relative.parts) != 1
+        ):
+            return True
+        lowered = tuple(part.casefold() for part in relative.parts)
+        filename = lowered[-1]
+        if any(
+            part in WORKFLOW_EXCLUDED_PARTS
+            or part in SECRET_FILES
+            or part.startswith(".env.")
+            for part in lowered
+        ):
+            return True
+        if filename in WORKFLOW_EXCLUDED_FILENAMES or filename.endswith(WORKFLOW_EXCLUDED_SUFFIXES):
+            return True
+        return False
+
+    @staticmethod
+    def _workflow_category_counts(checksums: Mapping[str, Any]) -> dict[str, int]:
+        counts = {
+            "configuration": 0,
+            "instructions": 0,
+            "skills": 0,
+            "workspace": 0,
+        }
+        for name in checksums:
+            relative = name.split("/", 2)[-1]
+            if relative in {"config.yaml", "agent.json"}:
+                counts["configuration"] += 1
+            elif relative in WORKFLOW_INSTRUCTION_PATHS:
+                counts["instructions"] += 1
+            elif relative.startswith("skills/"):
+                counts["skills"] += 1
+            else:
+                counts["workspace"] += 1
+        return counts
 
     @staticmethod
     def _organization_excluded(relative: Path) -> bool:
