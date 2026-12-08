@@ -999,6 +999,8 @@ def install_tools(agent: Any, profile: Path) -> list[str]:
     toolsets of catalog and profile-defined servers are added to the agent
     after construction, like other XNOBrain run tools.
     """
+    # Registry refresh would replace the tools installed for this chat run.
+    agent._skip_mcp_refresh = True
     profile = Path(profile)
     generation = str(load_state(profile).get("profile_generation") or "")
     if not _GENERATION.fullmatch(generation):

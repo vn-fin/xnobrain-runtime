@@ -40,12 +40,18 @@ Newly installed skills are placed in the `custom` category and start disabled.
 
 ## Agents and Profiles
 
-Use `agent profile list`, `show`, `create`, `describe`, `rename`, `export`,
+Use `agent profile list`, `show`, `describe`, `rename`, `export`,
 and `import` for profile administration. Check the subcommand's `--help`
 before mutation. Big Brother is the default XNOBrain profile, exposed through
 the aliases `big-brother`, `default`, and `Big Brother`; do not delete it.
 
-### Create agents where Runtime discovers them
+### Create an agent from chat
+
+Use `agent_maker_inspect`, `agent_maker_prepare`, and `agent_maker_build`
+for every request to create a new agent from chat. This flow records the
+authenticated creator. Blueprint acceptance and activation are automatic.
+When a tool is unavailable or the flow is blocked, explain the blocked step.
+Do not substitute `agent profile create`, file copying, or aliases.
 
 A request to create an XNOBrain agent includes making it discoverable through
 Runtime and the web UI. Select the destination from the effective Runtime
@@ -57,20 +63,10 @@ available in that configuration.
   Named profiles belong under that root using the ID returned by creation.
   Do not hardcode a deployment path or derive the destination from the terminal
   working directory, `~/.hermes`, or the selected agent's `HERMES_HOME`.
-- Resolve the destination **before** running the create command. For example,
-  when Runtime's profiles root is `/srv/xnobrain-data/profiles`, agent
-  `math` belongs at `/srv/xnobrain-data/profiles/math`. The CLI may print
-  `/srv/xnobrain-data/root/profiles/math`; accept that location only when
-  its resolved physical path is the same destination. Never assume the extra
-  `root/profiles` directory is scanned by Runtime.
-- Prefer an available, authorized Runtime creation/scaffold operation that
-  selects this destination itself. Before using native `agent profile create`
-  or `import`, verify that the CLI's `$HERMES_ROOT_PROFILE/profiles` resolves to
-  the same directory as Runtime's profiles root. Setting an environment variable
-  alone is not proof that the installed CLI honors it. If the roots differ,
-  use the authorized Runtime operation when available; otherwise report the
-  configuration mismatch before creating anything. Do not move existing
-  profiles or rewrite shared links as an incidental creation step.
+- The authorized Runtime creation flow selects this destination. Before an
+  explicit CLI import, verify that `$HERMES_ROOT_PROFILE/profiles` resolves to
+  the same directory as Runtime's profiles root. Report mismatches without
+  moving existing profiles or rewriting shared links.
 - Use the installed profile manager/template to create a complete profile.
   Runtime discovers real profile directories with `agent.json` or `workspace/`;
   do not fabricate metadata or create per-profile symlinks to make an incomplete
@@ -91,13 +87,9 @@ the supported creation flow. Do not tell the user to run `<agent> setup` or ente
 separate provider API keys merely because the native CLI prints those generic
 next steps. Do not copy Big Brother's credential files into the new profile.
 
-For user-requested Agent Maker creation, use `agent_maker_inspect`,
-`agent_maker_prepare`, and `agent_maker_build`. Blueprint acceptance and activation
-are automatic; create the requested agent directly without certification,
-test sessions, or manual approval clicks.
 For an Agent Maker blueprint, preserve its approved revision, server-reserved
-target and scaffold/activation workflow. A lifecycle authorization failure must
-not be bypassed with CLI creation, file copying, or aliases.
+target and scaffold/activation workflow. Create the requested agent without
+certification, test sessions, or manual approval clicks.
 
 ## Full XNOBrain Administration
 
