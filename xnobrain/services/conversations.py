@@ -100,6 +100,12 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         # conversation owner.
         return context
 
+    def _require_conversation(self, agent_id: str, conversation_id: str) -> dict[str, Any]:
+        loader = getattr(self.agents, "get_conversation_summary", None)
+        if callable(loader):
+            return loader(agent_id, conversation_id)
+        return self.agents.get_conversation(agent_id, conversation_id)
+
     def _stored_context(
         self,
         agent_id: str,
@@ -111,7 +117,7 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         stored = self.repository.get_conversation_context(profile, conversation_id)
         if stored is None:
             # Never leave a Personal sidecar for a forged/missing Hermes session.
-            self.agents.get_conversation(agent_id, conversation_id)
+            self._require_conversation(agent_id, conversation_id)
             if not backfill:
                 raise ServiceError(
                     "conversation ownership context is unavailable",
@@ -300,14 +306,100 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             ownership_context=bound,
         )
 
-    def get_conversation(self, agent_id: str, conversation_id: str) -> dict[str, Any]:
-        payload = self.agents.get_conversation(agent_id, conversation_id)
+    def get_conversation(
+        self,
+        agent_id: str,
+        conversation_id: str,
+        *,
+        include_messages: bool = True,
+    ) -> dict[str, Any]:
+        payload = (
+            self.agents.get_conversation(agent_id, conversation_id)
+            if include_messages
+            else self._require_conversation(agent_id, conversation_id)
+        )
         result = self._conversation_dto(agent_id, payload["conversation"])
-        result["messages"] = payload["messages"]
+        if include_messages:
+            result["messages"] = payload["messages"]
+        else:
+            result.pop("messages", None)
         preference_store = store(self, agent_id, conversation_id)
         with preference_store.locked():
             result.update(preference_store.read())
         return result
+
+    def list_conversation_messages(
+        self,
+        agent_id: str,
+        conversation_id: str,
+        *,
+        limit: Any = None,
+        cursor: Any = None,
+    ) -> dict[str, Any]:
+        if limit is None and cursor is None:
+            return {"messages": self.agents.get_conversation(agent_id, conversation_id)["messages"]}
+
+        parsed_limit = 20
+        if limit is not None:
+            if isinstance(limit, bool):
+                raise ServiceError(
+                    "limit must be between 1 and 100",
+                    status=422,
+                    code="invalid_pagination_limit",
+                )
+            if isinstance(limit, int):
+                parsed_limit = limit
+            elif isinstance(limit, str):
+                text = limit.strip()
+                if not text or (text[0] in {"+", "-"} and not text[1:].isdigit()) or (
+                    text[0] not in {"+", "-"} and not text.isdigit()
+                ):
+                    raise ServiceError(
+                        "limit must be between 1 and 100",
+                        status=422,
+                        code="invalid_pagination_limit",
+                    )
+                parsed_limit = int(text)
+            else:
+                raise ServiceError(
+                    "limit must be between 1 and 100",
+                    status=422,
+                    code="invalid_pagination_limit",
+                )
+            if not 1 <= parsed_limit <= 100:
+                raise ServiceError(
+                    "limit must be between 1 and 100",
+                    status=422,
+                    code="invalid_pagination_limit",
+                )
+
+        clean_cursor: str | None
+        if cursor is None:
+            clean_cursor = None
+        elif isinstance(cursor, str):
+            if cursor == "":
+                if limit is None:
+                    raise ServiceError(
+                        "invalid messages cursor",
+                        status=422,
+                        code="invalid_messages_cursor",
+                    )
+                clean_cursor = None
+            else:
+                clean_cursor = cursor
+        else:
+            raise ServiceError(
+                "invalid messages cursor",
+                status=422,
+                code="invalid_messages_cursor",
+            )
+
+        return self.agents.list_conversation_messages(
+            agent_id,
+            conversation_id,
+            limit=parsed_limit,
+            cursor=clean_cursor,
+        )
 
     async def conversation_usage(
         self,

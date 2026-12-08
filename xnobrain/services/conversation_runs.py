@@ -130,7 +130,11 @@ class ConversationRunService:
             runtime_updates.require_dispatch()
         if dispatch_guard is not None:
             dispatch_guard()
-        self.agents.get_conversation(agent_id, conversation_id)
+        loader = getattr(self.agents, "get_conversation_summary", None)
+        if callable(loader):
+            loader(agent_id, conversation_id)
+        else:
+            self.agents.get_conversation(agent_id, conversation_id)
         context = dict(ownership_context or {})
         signed = bool(getattr(trusted_context, "subject", ""))
         host = None if signed else host_authority

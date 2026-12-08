@@ -2419,6 +2419,34 @@ portable archives. Team get/update/delete and live-profile resolution reject
 uncommitted journal targets; these checks are not a substitute for filesystem
 permissions or exclusive workspace ownership.
 
+### Conversation message history pagination
+
+`GET /xnobrain/api/runtime/v1/sessions/{conversation_id}/messages?agent={agent_id}&limit=20&cursor=...`
+(and the hidden legacy `/conversations/{conversation_id}/messages` alias) supports
+opt-in backward cursor pagination over visible conversation messages:
+
+- When both `limit` and `cursor` are omitted, Runtime preserves the legacy unpaged
+  response contract (`data.messages` with the full chronological transcript and no
+  `next_cursor`).
+- When `limit` (integer `1`–`100`, defaulting to `20` when only `cursor` is supplied)
+  or `cursor` is provided, Runtime returns `data.messages` in chronological order
+  together with an opaque nullable `data.next_cursor`.
+- Page sizes count visible `user` messages and visible final `assistant` replies
+  (each counts as one). Intermediate tool-calling `assistant` rows and `tool` result
+  rows stay grouped with their visible reply and do not consume separate page slots.
+- Storage is scanned backwards in bounded batches using an exclusive stable ordering
+  key (`timestamp`/`created_at`/`id` with a unique `id`/`rowid` tie-breaker).
+  Runtime verifies whether any strictly older visible message exists before returning
+  a non-null `next_cursor`, returning `null` when the oldest visible message has been
+  reached (including empty transcripts and exact-size final pages such as 20 messages).
+- Cursors are scoped to the authorized `agent` and `conversation_id` and never widen
+  authorization. Existing session ownership and isolation checks run first; malformed,
+  wrong-scope, or mismatched cursors are rejected with `422` (`invalid_messages_cursor`)
+  without exposing transcript data.
+- `GET /xnobrain/api/runtime/v1/sessions/{conversation_id}/detail?agent={agent_id}&include_messages=false`
+  omits `data.messages` and skips reading the `messages` table so metadata-only reads
+  do not bypass message pagination.
+
 ### Conversation run outcome history
 
 `GET /xnobrain/api/runtime/v1/sessions/{conversation_id}/runs?agent={agent_id}&limit=20&cursor=...`
