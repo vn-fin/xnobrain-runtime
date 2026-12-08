@@ -217,6 +217,17 @@ WORKFLOW_EXCLUDED_FILENAMES = frozenset(
         "profile.json",
         "permissions.json",
         "approvals.json",
+        "credentials.json",
+        "token.json",
+        "provider_bindings.json",
+        "connections.json",
+        "channels.json",
+        "id_rsa",
+        "id_ed25519",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".credentials",
         ".community-profile-owner.json",
         ".community-clone-receipt.json",
         ".portability-owner.json",
@@ -229,10 +240,34 @@ WORKFLOW_EXCLUDED_SUFFIXES = (
     ".db",
     ".db-wal",
     ".db-shm",
+    ".env",
+    ".secret",
+    ".secrets",
     ".pem",
     ".key",
     ".p12",
     ".pfx",
+    ".jks",
+    ".keystore",
+)
+WORKFLOW_FORBIDDEN_CONFIG_KEYS = frozenset(
+    {
+        "providers",
+        "fallback_providers",
+        "mcp_servers",
+        "xnobrain_managed_mcp_servers",
+        "platforms",
+        "gateway",
+        "channels",
+        "connections",
+        "provider_bindings",
+        "tool_permissions",
+        "permissions",
+        "approved_tools",
+    }
+)
+WORKFLOW_FORBIDDEN_MODEL_KEYS = frozenset(
+    {"base_url", "assignment_id", "api_key", "provider", "selection_provider", "connection_id", "provider_id"}
 )
 
 
@@ -419,9 +454,16 @@ class PortabilityService:
                 raise StoreError("snapshot contains publisher configuration", code="invalid_bundle")
             if "providers" in config or "fallback_providers" in config or "mcp_servers" in config:
                 raise StoreError("snapshot contains provider authority", code="invalid_bundle")
+            if is_workflow and (WORKFLOW_FORBIDDEN_CONFIG_KEYS & set(config.keys())):
+                raise StoreError("snapshot contains provider authority", code="invalid_bundle")
             model = config.get("model")
             if isinstance(model, Mapping) and any(
-                key in model for key in ("base_url", "assignment_id", "api_key")
+                key in model
+                for key in (
+                    WORKFLOW_FORBIDDEN_MODEL_KEYS
+                    if is_workflow
+                    else ("base_url", "assignment_id", "api_key")
+                )
             ):
                 raise StoreError("snapshot contains router authority", code="invalid_bundle")
         if refresh_target:
@@ -989,8 +1031,13 @@ class PortabilityService:
                 if agent_id == BIG_BROTHER_AGENT_ID
                 else self.repository.profile_path(agent_id)
             )
-            if not profile.is_dir():
+            if not profile.is_dir() or (shareable and profile.is_symlink()):
                 raise StoreError(f"agent not found: {agent_id}", status=404, code="not_found")
+            if workflow and any(
+                (profile / name).is_symlink()
+                for name in ("config.yaml", "agent.json", "HERMES.md", "SOUL.md", "AGENTS.md")
+            ):
+                raise StoreError("agent contains a symlink", code="invalid_bundle")
             agents.append(self._metadata(profile, agent_id))
             if shareable:
                 agents[-1] = {
@@ -1040,7 +1087,7 @@ class PortabilityService:
                     or (organization and self._organization_excluded(relative))
                     or (workflow and self._workflow_excluded(relative))
                 ):
-                    if shareable and item.is_file():
+                    if shareable and not workflow and item.is_file():
                         excluded_paths.append(f"profiles/{agent_id}/{relative.as_posix()}")
                     continue
                 if item.is_symlink():
@@ -1058,11 +1105,13 @@ class PortabilityService:
                 if relative.name in {"state.db-wal", "state.db-shm"} and relative.parent == Path(
                     "."
                 ):
-                    if shareable:
+                    if shareable and not workflow:
                         excluded_paths.append(f"profiles/{agent_id}/{relative.as_posix()}")
                     continue
                 entries.append((f"profiles/{agent_id}/{relative.as_posix()}", item))
-            if shareable and (len(entries) + len(excluded_paths) > MAX_SHAREABLE_FILES - 2):
+            if shareable and (
+                len(entries) + (0 if workflow else len(excluded_paths)) > MAX_SHAREABLE_FILES - 2
+            ):
                 raise StoreError("too many profile files", code="invalid_bundle")
             self._validate_file_count(len(entries) + 2)
             if (
@@ -1142,11 +1191,15 @@ class PortabilityService:
                         if not isinstance(config, dict):
                             raise StoreError("agent config is invalid", code="invalid_bundle")
                         config.pop("mcp_servers", None)
+                        config.pop("xnobrain_managed_mcp_servers", None)
                         config.pop("providers", None)
                         config.pop("fallback_providers", None)
                         config.pop("tool_permissions", None)
                         config.pop("permissions", None)
                         config.pop("approved_tools", None)
+                        if workflow:
+                            for forbidden_key in WORKFLOW_FORBIDDEN_CONFIG_KEYS:
+                                config.pop(forbidden_key, None)
                         if isinstance(config.get("cron"), dict):
                             config["cron"]["enabled"] = False
                         if isinstance(config.get("mcp"), dict):
@@ -1156,6 +1209,9 @@ class PortabilityService:
                             model.pop("assignment_id", None)
                             model.pop("base_url", None)
                             model.pop("api_key", None)
+                            if workflow:
+                                for forbidden_model_key in WORKFLOW_FORBIDDEN_MODEL_KEYS:
+                                    model.pop(forbidden_model_key, None)
                         payload = yaml.safe_dump(config, sort_keys=False).encode()
                     checksums[name] = self._write_zip_payload(
                         archive, name, payload, redact_secrets
