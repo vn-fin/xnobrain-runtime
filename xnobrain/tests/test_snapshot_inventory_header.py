@@ -14,9 +14,34 @@ from starlette.requests import Request
 
 from xnobrain.handlers.portability import PortabilityHandlers, _snapshot_inventory_header
 from xnobrain.repositories.base import StoreError
+from xnobrain.services.portability import PortabilityService
 
 
 class SnapshotInventoryHeaderTests(unittest.IsolatedAsyncioTestCase):
+    def test_showcase_lists_skills_and_example_prompts(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            skill = base / "skills" / "research" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: Forecast\ndescription: Predicts trends\n---\nbody")
+            meta = base / "agent.json"
+            meta.write_text(json.dumps({"example_prompts": ["Forecast Q3", "", 5]}))
+            showcase = PortabilityService._shareable_showcase(
+                [("profiles/a/skills/research/SKILL.md", skill), ("profiles/a/agent.json", meta)]
+            )
+        self.assertEqual(showcase["skills"], [{"name": "Forecast", "description": "Predicts trends"}])
+        self.assertEqual(showcase["example_prompts"], ["Forecast Q3"])
+
+    def test_showcase_is_empty_without_data_and_bounded(self):
+        self.assertEqual(
+            PortabilityService._shareable_showcase([]), {"skills": [], "example_prompts": []}
+        )
+        with tempfile.TemporaryDirectory() as root:
+            meta = Path(root) / "agent.json"
+            meta.write_text(json.dumps({"example_prompts": ["資料" * 100] * 9}))
+            showcase = PortabilityService._shareable_showcase([("profiles/a/agent.json", meta)])
+        self.assertLessEqual(len(json.dumps(showcase, separators=(",", ":"))), 3000)
+
     def test_small_inventory_keeps_all_paths(self):
         inventory = {"file_count": 3, "excluded_paths": ["profiles/test/.env"]}
         summary = json.loads(_snapshot_inventory_header(inventory))

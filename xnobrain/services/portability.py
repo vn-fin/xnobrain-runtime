@@ -1047,7 +1047,15 @@ class PortabilityService:
                     metadata = {
                         key: value
                         for key, value in metadata.items()
-                        if key in {"name", "profile_name", "display_name", "title", "description"}
+                        if key
+                        in {
+                            "name",
+                            "profile_name",
+                            "display_name",
+                            "title",
+                            "description",
+                            "example_prompts",
+                        }
                     }
                     checksums[name] = self._write_zip_payload(
                         archive, name, json.dumps(metadata).encode(), set()
@@ -1126,6 +1134,7 @@ class PortabilityService:
                 "conversation_count": snapshot_conversations,
                 "category_counts": manifest["category_counts"],
                 "excluded_paths": manifest["excluded_paths"],
+                "showcase": self._shareable_showcase(entries),
             }
         return {
             "bundle_export_id": export_id,
@@ -1348,6 +1357,38 @@ class PortabilityService:
                 )
             )
         )
+
+    @staticmethod
+    def _shareable_showcase(entries: list[tuple[str, Path]]) -> dict[str, list[Any]]:
+        """Publisher-facing skill names and example prompts for the public listing.
+
+        Skill names/descriptions come from each SKILL.md frontmatter; example prompts
+        from the optional `example_prompts` list in agent.json. Bounded so the
+        ASCII-escaped inventory header stays within its 8000-byte budget.
+        """
+        skills: list[dict[str, str]] = []
+        prompts: list[str] = []
+        for name, source in entries:
+            relative = name.split("/", 2)[-1]
+            try:
+                if relative.startswith("skills/") and source.name == "SKILL.md":
+                    parts = source.read_text(encoding="utf-8").split("---", 2)
+                    meta = yaml.safe_load(parts[1]) if len(parts) == 3 else None
+                    meta = meta if isinstance(meta, dict) else {}
+                    skill = str(meta.get("name") or source.parent.name).strip()[:48]
+                    if skill:
+                        skills.append({"name": skill, "description": str(meta.get("description") or "").strip()[:100]})
+                elif relative == "agent.json":
+                    raw = json.loads(source.read_text(encoding="utf-8")).get("example_prompts")
+                    if isinstance(raw, list):
+                        prompts = [p.strip()[:160] for p in raw if isinstance(p, str) and p.strip()][:4]
+            except (OSError, ValueError, AttributeError, yaml.YAMLError):
+                continue
+        skills = sorted(skills, key=lambda s: s["name"].lower())[:12]
+        showcase = {"skills": skills, "example_prompts": prompts}
+        while len(json.dumps(showcase, separators=(",", ":"))) > 3000 and (skills or prompts):
+            (skills if len(skills) > len(prompts) else prompts).pop()
+        return showcase
 
     @staticmethod
     def _shareable_category_counts(checksums: Mapping[str, Any]) -> dict[str, int]:
