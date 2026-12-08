@@ -2704,6 +2704,20 @@ Authenticated runner commands may include `funding.workspace=true` with
 commands still require their existing `org/...` model names. Organization
 workspace data and credentials must be separate from member Runtime storage.
 
+### Workflow Submission Test Runs
+
+Ephemeral personal verification runs for `SubmitTaskModal` expose real per-step
+progress without polluting `/teams/{team_id}/runs` history and return signed
+`test_proof` only on completed runs. Paths are relative to `/xnobrain/api/runtime/v1`.
+
+| Method and path | Response |
+| --- | --- |
+| `POST /teams/{team_id}/test-runs` | `202` initial `TeamTestRunSnapshot` (`test_run_id`, `status`, `phase`, `revision`, `steps`, `result: null`) |
+| `GET /teams/{team_id}/test-runs/{test_run_id}` | Current `TeamTestRunSnapshot` (`404 test_run_not_found` for unknown or mismatched `team_id`) |
+| `GET /teams/{team_id}/test-runs/{test_run_id}/events?after={revision}` | SSE stream emitting `connected`, `test_run` snapshots on every step/phase/terminal transition, and `done` |
+| `POST /teams/{team_id}/test-runs/{test_run_id}/cancel` | Cancels an in-flight test run and returns its terminal snapshot (`result: null`) |
+| `POST /teams/{team_id}/test-run` | Backward-compatible synchronous verification run returning `TeamTestRunResponse` on success |
+
 ### Personal Team Rooms
 
 With `FT_ENABLE_TEAM_ROOM_CONVERSATIONS` enabled, each saved Personal Team has

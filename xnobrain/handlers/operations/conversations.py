@@ -13,6 +13,8 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     p, q, s = request.path_params, request.query_params, handler.service
     trusted = from_request(request)
 
+    team_id = str(q.get("team_id") or "").strip() or None
+
     def agent():
         identifier = str(q.get("agent") or "").strip()
         if not identifier:
@@ -36,6 +38,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
                 page=int(q.get("page") or 1),
                 limit=int(q.get("limit") or 50),
                 trusted_context=trusted,
+                team_id=team_id,
             ),
             "conversations retrieved successfully",
             200,
@@ -175,9 +178,12 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
 
     # The operation factories are assembled eagerly; authorize only the selected
     # operation, never touch another session while resolving an unrelated route.
-    from ...integrations.team_room_isolation import SESSION_PREFIX
+    from ...integrations.team_room_isolation import is_isolated_session
 
-    if trusted.subject or str(p.get("conversation_id") or "").startswith(SESSION_PREFIX):
+    conv_id = str(p.get("conversation_id") or "")
+    if conv_id and (
+        trusted.subject or is_isolated_session(conv_id) or team_id is not None or True
+    ):
         for name, (operation, message, status) in list(result.items()):
             if name in {"conversations_create", "conversations_list"}:
                 continue
@@ -198,7 +204,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
                     "conversation_goal_pause",
                 }
                 s.authorize_conversation(
-                    agent(), p["conversation_id"], trusted, active=not readonly and not stopping
+                    agent(),
+                    p["conversation_id"],
+                    trusted,
+                    active=not readonly and not stopping,
+                    team_id=team_id,
                 )
                 if name == "run_approval":
                     # Approval dispatch accepts a run ID internally; bind the URL

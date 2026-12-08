@@ -184,6 +184,14 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.team_room_workspace_transfer(request)
+    elif route.special == "room_attachment_transfer":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.team_room_attachment_transfer(request)
+    elif route.special == "conversation_attachment_transfer":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.conversation_attachment_transfer(request)
     elif route.special == "community_skill_export":
 
         async def endpoint(request: Request):
@@ -250,6 +258,10 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.team_run_event_stream(request)
+    elif route.special == "team_test_run_stream":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.team_test_run_event_stream(request)
     elif route.special == "conversation_run_stream":
 
         async def endpoint(request: Request) -> Response:
@@ -294,6 +306,8 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "workspace_preview",
             "workspace_workbook",
             "room_workspace_transfer",
+            "room_attachment_transfer",
+            "conversation_attachment_transfer",
             "community_snapshot",
             "bundle_export",
             "bundle_upload",
@@ -304,6 +318,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "agent_activity_stream",
             "kanban_stream",
             "team_run_stream",
+            "team_test_run_stream",
             "team_room_stream",
             "conversation_run_stream",
             "agent_chat_completions",

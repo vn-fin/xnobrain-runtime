@@ -52,6 +52,12 @@ class ConversationCreate(BaseModel):
     title: str = Field(default="New Session", max_length=200)
     creation_intent: str | None = Field(default=None, min_length=1, max_length=256)
     ownership_context: ConversationOwnershipContext | None = None
+    team_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+    )
 
 
 class ConversationRename(BaseModel):
@@ -81,6 +87,7 @@ class ChatRequest(BaseModel):
     attachments: list[DiagramAttachment] | None = Field(default=None, min_length=1, max_length=8)
 
     image_paths: list[str] | None = Field(default=None, min_length=1, max_length=4)
+    conversation_attachment_ids: list[str] | None = Field(default=None, min_length=1, max_length=10)
     model: str | None = None
     skills: list[str] | None = None
     toolsets: list[str] | None = None
@@ -110,6 +117,7 @@ class ChatRequest(BaseModel):
             and self.attachment is None
             and not self.attachments
             and not self.image_paths
+            and not self.conversation_attachment_ids
         ):
             raise ValueError("input or attachment is required")
         return self

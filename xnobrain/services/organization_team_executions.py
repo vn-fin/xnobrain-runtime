@@ -153,12 +153,14 @@ class _ExecutionRun(TeamRunService):
 
     async def _room_chat(self, record, turn, agent_id, request, on_started):
         task = turn["input"].get("task") or ""
+        turn_attachments = list(turn.get("attachments") or [])
         context = room_prompt(
             task,
             turn["messages"],
             turn["pinned_message_ids"],
             turn.get("reply_to_message_id"),
             turn.get("artifact_ref"),
+            attachments=turn_attachments,
         )
         stage_prompt = request.get("message")
         if stage_prompt:
@@ -192,7 +194,7 @@ class _ExecutionRun(TeamRunService):
         may_use_files = (artifact_stage or shared_workspace) and "file" in (
             request.get("toolsets") or []
         )
-        if not may_use_files:
+        if not may_use_files and not turn_attachments:
             if source and (stage == "direct" or (stage == "synthesis" and is_revision(task))):
                 raise room_source_unavailable()
             return await self._local_room_agent(agent_id, request, on_started, authorize, token)
@@ -207,7 +209,31 @@ class _ExecutionRun(TeamRunService):
             outputs.mkdir(parents=True)
             message = request["message"]
             file_tools = None
-            if shared_workspace:
+            attachment_scope = {}
+            if turn_attachments:
+                attachments_dir = workspace / scope / "attachments"
+                attachments_dir.mkdir(parents=True, exist_ok=True)
+                allowed_paths = []
+                for item in turn_attachments:
+                    raw = await self.agents.client.download_attachment(item["id"])
+                    expected_sha = str(item.get("sha256") or "").strip().lower()
+                    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
+                        raise ServiceError(
+                            "Conversation attachment checksum mismatch",
+                            status=422,
+                            code="file_checksum_mismatch",
+                        )
+                    att_dir = attachments_dir / item["id"]
+                    att_dir.mkdir(parents=True, exist_ok=True)
+                    dest = att_dir / Path(item["name"]).name
+                    dest.write_bytes(raw)
+                    allowed_paths.append(f"{item['id']}/{dest.name}")
+                attachment_scope = {
+                    "attachments_root": f"{scope}/attachments",
+                    "attachments_workspace": workspace,
+                    "allowed_attachment_paths": allowed_paths,
+                }
+            if shared_workspace and may_use_files:
                 client = self.agents.client
                 label = f"step:{binding['step_id']}" if stage == "step" else stage
 
@@ -225,7 +251,7 @@ class _ExecutionRun(TeamRunService):
                     native=True,
                 )
                 message += WORKSPACE_TOOL_INSTRUCTIONS
-            if source:
+            if source and may_use_files:
                 item = await authorize()
                 try:
                     imported = await artifact_io(
@@ -242,23 +268,31 @@ class _ExecutionRun(TeamRunService):
                         raise error from None
                     raise room_source_unavailable() from None
                 message += f"\n\nApproved room input (read-only): {imported['path']}"
-            if artifact_stage and (source or not shared_workspace):
+            if artifact_stage and may_use_files and (source or not shared_workspace):
                 message += (
                     "\n\nIf the current request requires a new or revised file, write one UTF-8 "
                     f"deliverable under {scope}/outputs/. A written deliverable is published after "
                     "the stage completes. Keep the source file intact."
                 )
+            file_kwargs = (
+                {
+                    "file_root": scope,
+                    "file_workspace": workspace,
+                    "file_operation": file_tools,
+                }
+                if may_use_files
+                else {}
+            )
             result = await self._local_room_agent(
                 agent_id,
                 {**request, "message": message},
                 on_started,
                 authorize,
                 token,
-                file_root=scope,
-                file_workspace=workspace,
-                file_operation=file_tools,
+                **file_kwargs,
+                **attachment_scope,
             )
-            if not artifact_stage:
+            if not artifact_stage or not may_use_files:
                 return result
             reply = {
                 "agent_id": agent_id,
@@ -481,6 +515,14 @@ class OrganizationTeamExecutions:
         if request.method == "POST":
             async with self.lock:
                 return execution_snapshot(await self._start(key, repo, body))
+        if "session_id" in params:
+            session_id = repo._id(params["session_id"], "session id")
+            reader = TeamRunService(
+                repo,
+                self.platform.agents,
+                self._execution_platform(repo, params["organization_id"]),
+            )
+            return await reader.get_run_session(team_id, run_id, session_id)
         engine = self.executions.get(key)
         if engine is None:
             engine = TeamRunService(

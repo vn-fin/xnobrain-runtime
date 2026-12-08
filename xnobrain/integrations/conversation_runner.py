@@ -138,11 +138,31 @@ class ConversationRunnerMixin:
 
     async def chat(self, raw_name: Any, body: Mapping[str, Any]) -> dict[str, Any]:
         from .run_admission import require_admitted
+        from .team_room_isolation import TEAM_EXEC_SESSION_PREFIX
 
         require_admitted()
         from .accounting_context import accounting_binding, accounting_enabled, inference_accounting
 
-        prepared = self._prepare_chat_command(raw_name, body, require_conversation=False)
+        effective_body = dict(body)
+        if not effective_body.get("conversation_id") and (
+            effective_body.get("_team_execution") is True
+            or str(effective_body.get("parent_run_id") or "").startswith("tr_")
+        ):
+            isolated_id = TEAM_EXEC_SESSION_PREFIX + uuid.uuid4().hex
+            self.create_conversation(
+                raw_name,
+                {
+                    "id": isolated_id,
+                    "title": f"Team execution {effective_body.get('parent_run_id') or isolated_id}",
+                },
+            )
+            effective_body["conversation_id"] = isolated_id
+
+        prepared = self._prepare_chat_command(
+            raw_name,
+            effective_body,
+            require_conversation=bool(effective_body.get("conversation_id")),
+        )
         if prepared.get("image_paths"):
             raise AgentAPIError(
                 "Use a conversation run to send image attachments",
@@ -156,7 +176,7 @@ class ConversationRunnerMixin:
                 binding,
                 conversation_id=str(prepared.get("conversation_id") or ""),
                 run_id="run_" + uuid.uuid4().hex,
-                parent_run_id=str(body.get("parent_run_id") or ""),
+                parent_run_id=str(effective_body.get("parent_run_id") or ""),
             )
             if binding
             else nullcontext()
@@ -205,7 +225,7 @@ class ConversationRunnerMixin:
                 status=502,
             )
         after = self._latest_session_ids(profile_dir)
-        session_id = self._detect_changed_session(before, after)
+        session_id = prepared.get("conversation_id") or self._detect_changed_session(before, after)
         session = self._session(profile_dir, session_id) if session_id else None
         return {
             "object": "xnobrain.agent_chat",
@@ -376,6 +396,9 @@ class ConversationRunnerMixin:
             "_room_toolsets": self._normalize_skill_list(toolsets) if toolsets else [],
             "_room_file_root": body.get("_room_file_root"),
             "_room_file_workspace": body.get("_room_file_workspace"),
+            "_room_attachments_root": body.get("_room_attachments_root"),
+            "_room_attachments_workspace": body.get("_room_attachments_workspace"),
+            "_room_allowed_attachments": body.get("_room_allowed_attachments"),
             "_room_workspace_guard": body.get("_room_workspace_guard"),
             "_room_workspace_operation": body.get("_room_workspace_operation"),
             "_room_authorize": body.get("_room_authorize"),
@@ -1109,6 +1132,9 @@ class ConversationRunnerMixin:
                         prepared.get("_room_file_root"),
                         remote=room_workspace_call if workspace_operation is not None else None,
                         guard=prepared.get("_room_workspace_guard"),
+                        attachments_root=prepared.get("_room_attachments_root"),
+                        attachments_workspace=prepared.get("_room_attachments_workspace"),
+                        allowed_attachment_paths=prepared.get("_room_allowed_attachments"),
                     )
                     native_run = agent.run_conversation
 

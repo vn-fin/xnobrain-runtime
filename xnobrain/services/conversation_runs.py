@@ -35,6 +35,8 @@ from ..feature_flags import (
 from ..feature_flags import (
     enabled as feature_enabled,
 )
+from ..repositories import StoreError
+from ..repositories.team_room_workspace import TeamRoomWorkspace
 from .base import ServiceError
 from .conversation_authority import HostAuthority
 from .conversation_failure import conversation_failure
@@ -195,6 +197,7 @@ class ConversationRunService:
                         "attachment",
                         "attachments",
                         "image_paths",
+                        "conversation_attachment_ids",
                     }
                 }
                 | {"input": raw_input}
@@ -222,6 +225,89 @@ class ConversationRunService:
         except DiagramAttachmentError as exc:
             raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
         runner_message = merge_attachments(selection.input, attachments)
+        if not room_isolated and (
+            selection.conversation_attachment_ids
+            or (
+                self.repository.data_dir
+                / "conversation-attachments"
+                / self.repository._id(conversation_id, "conversation id")
+                / "manifest.json"
+            ).is_file()
+        ):
+            clean_conv = self.repository._id(conversation_id, "conversation id")
+            manifest_path = (
+                self.repository.data_dir
+                / "conversation-attachments"
+                / clean_conv
+                / "manifest.json"
+            )
+            with self.repository._lock:
+                try:
+                    raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (FileNotFoundError, OSError, ValueError):
+                    raw_manifest = {}
+                stored_attachments = (
+                    raw_manifest.get("attachments")
+                    if isinstance(raw_manifest, dict)
+                    and isinstance(raw_manifest.get("attachments"), dict)
+                    else {}
+                )
+                changed = False
+                for att_id in selection.conversation_attachment_ids or []:
+                    meta = stored_attachments.get(att_id)
+                    if not isinstance(meta, dict):
+                        raise ServiceError(
+                            "Attachment is unavailable in this conversation",
+                            status=403,
+                            code="conversation_attachment_unavailable",
+                        )
+                    if not meta.get("sent"):
+                        meta["sent"] = True
+                        changed = True
+                if changed:
+                    self.repository.atomic_json(
+                        manifest_path,
+                        {"conversation_id": conversation_id, "attachments": stored_attachments},
+                    )
+                conv_attachments = sorted(
+                    (
+                        dict(meta)
+                        for meta in stored_attachments.values()
+                        if isinstance(meta, dict) and meta.get("sent")
+                    ),
+                    key=lambda row: (row.get("created_at") or "", row.get("id") or ""),
+                )
+            if conv_attachments:
+                requested_ids = set(selection.conversation_attachment_ids or [])
+                att_store = TeamRoomWorkspace(
+                    self.repository.data_dir.resolve(),
+                    f"conversation-attachments/{clean_conv}",
+                )
+                blocks = []
+                for meta in conv_attachments:
+                    label = (
+                        "Conversation attachment"
+                        if meta["id"] in requested_ids
+                        else "Prior conversation attachment"
+                    )
+                    header = f"[{label}: {meta['name']} (id={meta['id']})]"
+                    try:
+                        reader, size = att_store.open_file(f"{meta['id']}/{meta['name']}")
+                        with reader:
+                            snippet = reader.read(64 * 1024).decode("utf-8")
+                            if size > 64 * 1024:
+                                snippet += "\n…[truncated]"
+                        blocks.append(f"{header}\n{snippet}")
+                    except (OSError, UnicodeDecodeError, StoreError):
+                        blocks.append(
+                            f"{header}\n(Binary file, {meta.get('size_bytes', 0)} bytes, "
+                            f"media_type={meta.get('media_type', 'application/octet-stream')})"
+                        )
+                runner_message = (
+                    runner_message.rstrip()
+                    + "\n\nConversation-scoped attachments (read-only, bound to this conversation):\n"
+                    + "\n\n".join(blocks)
+                )
 
         capabilities = selection.capabilities
         if capabilities is None:

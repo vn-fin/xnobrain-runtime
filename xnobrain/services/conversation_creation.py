@@ -41,6 +41,7 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
         raise ServiceError(
             "verified identity required", status=401, code="trusted_context_required"
         )
+    requested_team = str(body.get("team_id") or "").strip() or None
     material = {
         "subject": actor,
         "profile_identity": [profile_identity.st_dev, profile_identity.st_ino],
@@ -50,6 +51,7 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
         "intent": body["creation_intent"],
         "context": context,
         "title": body.get("title") or "New Session",
+        **({"team_id": requested_team} if requested_team else {}),
     }
     fingerprint = hashlib.sha256(
         json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
@@ -108,6 +110,7 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
                     "actor_user_id": actor,
                     "actor_tenant_id": tenant,
                     "legacy_backfill": False,
+                    **({"team_id": requested_team} if requested_team else {}),
                 },
             )
         try:
@@ -126,4 +129,6 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
             )
         receipt["state"] = "complete"
         repository.save(receipt)
-        return service._conversation_dto(agent, payload["conversation"], ownership_context=context)
+        return service._conversation_dto(
+            agent, payload["conversation"], ownership_context=context, team_id=requested_team
+        )
