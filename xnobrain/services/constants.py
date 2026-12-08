@@ -79,10 +79,6 @@ SUBSCRIPTION_PROVIDER_DEFINITIONS = {
         "display_name": "ClinePass",
         "description": "Use an existing ClinePass subscription.",
     },
-    "antigravity": {
-        "display_name": "Google Antigravity",
-        "description": "Use an existing Google Antigravity account.",
-    },
 }
 PROVIDER_DEFINITIONS = {
     **SUBSCRIPTION_PROVIDER_DEFINITIONS,
@@ -111,7 +107,6 @@ SUPPORTED_PROVIDERS = (
     "kiro",
     "amazon-q",
     "clinepass",
-    "antigravity",
     "openai",
     "anthropic",
     "gemini",
