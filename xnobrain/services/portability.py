@@ -165,6 +165,75 @@ REDACTED = b"[REDACTED]"
 
 SHAREABLE_REQUIRED = frozenset({"config.yaml", "state.db", "HERMES.md", "workspace/AGENTS.md"})
 SHAREABLE_ROOT_AUTHORITY = frozenset({"profile.json", "permissions.json", "approvals.json"})
+WORKFLOW_SNAPSHOT_KIND = "community-workflow-v1"
+LEGACY_COMMUNITY_SNAPSHOT_KIND = "community-full-profile-v1"
+ORGANIZATION_SNAPSHOT_KIND = "organization-agent-v1"
+WORKFLOW_ALLOWED_ROOTS = frozenset(
+    {"config.yaml", "agent.json", "HERMES.md", "SOUL.md", "AGENTS.md", "skills", "workspace"}
+)
+WORKFLOW_INSTRUCTION_PATHS = frozenset({"HERMES.md", "SOUL.md", "AGENTS.md", "workspace/AGENTS.md"})
+WORKFLOW_EXCLUDED_PARTS = frozenset(
+    {
+        "memories",
+        "memory",
+        "sessions",
+        "conversations",
+        "conversation-runs",
+        "transcripts",
+        "history",
+        "cron",
+        "logs",
+        "cache",
+        "caches",
+        ".cache",
+        "transfers",
+        "imports",
+        "exports",
+        "backups",
+        "snapshots",
+        "profiles",
+        "agent-apps",
+        "ui-assistance",
+        "runtime-updates",
+        ".xnobrain",
+        ".git",
+        "__pycache__",
+        "node_modules",
+        ".ssh",
+        ".aws",
+        "credentials",
+        ".kube",
+        ".gnupg",
+        ".config",
+    }
+)
+WORKFLOW_EXCLUDED_FILENAMES = frozenset(
+    {
+        "state.db",
+        "state.db-wal",
+        "state.db-shm",
+        "memory.md",
+        "user.md",
+        "profile.json",
+        "permissions.json",
+        "approvals.json",
+        ".community-profile-owner.json",
+        ".community-clone-receipt.json",
+        ".portability-owner.json",
+        ".organization-content-baseline.json",
+    }
+)
+WORKFLOW_EXCLUDED_SUFFIXES = (
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+)
 
 
 class PortabilityService:
@@ -209,7 +278,13 @@ class PortabilityService:
         }
 
     def export_shareable(
-        self, agent_id: str, target: Path, *, owner: Any, organization: bool = False
+        self,
+        agent_id: str,
+        target: Path,
+        *,
+        owner: Any,
+        organization: bool = False,
+        legacy_full_profile: bool = False,
     ) -> dict[str, Any]:
         """Export only a profile with a durable matching verified owner."""
         self.repository._id(agent_id, "agent id")
@@ -230,7 +305,11 @@ class PortabilityService:
             raise StoreError("snapshot owner is unavailable", status=403, code="permission_denied")
         try:
             return self._export_to_path(
-                {"agent_ids": [agent_id]}, target, shareable=True, organization=organization
+                {"agent_ids": [agent_id]},
+                target,
+                shareable=True,
+                organization=organization,
+                legacy_full_profile=legacy_full_profile,
             )
         except Exception:
             target.unlink(missing_ok=True)
@@ -267,15 +346,21 @@ class PortabilityService:
         with archive:
             manifest = json.loads(archive.read("manifest.json"))
             agents = manifest.get("agents")
+            snapshot_kind = manifest.get("snapshot_kind")
+            allowed_kinds = (
+                {ORGANIZATION_SNAPSHOT_KIND}
+                if organization
+                else {WORKFLOW_SNAPSHOT_KIND, LEGACY_COMMUNITY_SNAPSHOT_KIND}
+            )
             if (
-                manifest.get("snapshot_kind")
-                != ("organization-agent-v1" if organization else "community-full-profile-v1")
+                snapshot_kind not in allowed_kinds
                 or not isinstance(agents, list)
                 or len(agents) != 1
                 or not isinstance(agents[0], Mapping)
                 or manifest.get("teams")
             ):
                 raise StoreError("not a shareable profile snapshot", code="invalid_bundle")
+            is_workflow = snapshot_kind == WORKFLOW_SNAPSHOT_KIND
             if not isinstance(manifest.get("file_inventory"), dict) or not isinstance(
                 manifest.get("excluded_paths"), list
             ):
@@ -287,12 +372,26 @@ class PortabilityService:
                     not name.startswith(prefix)
                     or self._shareable_excluded(Path(name[len(prefix) :]))
                     or (organization and self._organization_excluded(Path(name[len(prefix) :])))
+                    or (is_workflow and self._workflow_excluded(Path(name[len(prefix) :])))
                 ):
                     raise StoreError("snapshot contains local authority", code="invalid_bundle")
             expected = {name: files[name] for name in files if name.startswith(prefix)}
-            required = SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
-            if not required <= {name[len(prefix) :] for name in expected}:
-                raise StoreError("snapshot is missing required profile data", code="invalid_bundle")
+            relative_names = {name[len(prefix) :] for name in expected}
+            if is_workflow:
+                if "config.yaml" not in relative_names or not (
+                    WORKFLOW_INSTRUCTION_PATHS & relative_names
+                ):
+                    raise StoreError(
+                        "snapshot is missing required workflow data", code="invalid_bundle"
+                    )
+            else:
+                required = (
+                    SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
+                )
+                if not required <= relative_names:
+                    raise StoreError(
+                        "snapshot is missing required profile data", code="invalid_bundle"
+                    )
             checksums = json.loads(archive.read("checksums.json"))
             if manifest["file_inventory"] != {name: checksums[name] for name in expected}:
                 raise StoreError(
