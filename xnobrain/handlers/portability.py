@@ -17,7 +17,13 @@ from ..feature_flags import enabled as feature_enabled
 from ..repositories.base import StoreError
 from ..services import EXPECTED_ERRORS
 from ..services.community_receipts import snapshot_receipt
-from ..services.portability import CHUNK_SIZE, MAX_COMPRESSED, UPLOAD_CHUNK_SIZE
+from ..services.portability import (
+    CHUNK_SIZE,
+    MAX_COMPRESSED,
+    ORGANIZATION_SNAPSHOT_KIND,
+    UPLOAD_CHUNK_SIZE,
+    WORKFLOW_SNAPSHOT_KIND,
+)
 from ..trusted_context import (
     SNAPSHOT_OPERATION_HEADER,
     SNAPSHOT_SHA_HEADER,
@@ -40,26 +46,46 @@ def _snapshot_chunks(path: Path):
 def _snapshot_inventory_header(inventory: dict[str, Any]) -> str:
     """Bound the transport summary; the ZIP manifest keeps every excluded path."""
     paths = inventory.get("excluded_paths", [])
-    summary = {
+    included = inventory.get("included_files")
+    summary: dict[str, Any] = {
         **inventory,
         "excluded_paths": list(paths),
         "excluded_path_count": len(paths),
         "excluded_paths_truncated": False,
     }
+    if isinstance(included, list):
+        summary["included_files"] = list(included)
+        summary["included_file_count"] = len(included)
+        summary["included_files_truncated"] = False
     encoded = json.dumps(summary, separators=(",", ":"))
     # aiohttp accepts 8190 bytes per response field; Control accepts 8192.
     # JSON's default ASCII escaping also bounds localized filenames correctly.
     if len(encoded) <= 8000:
         return encoded
-    summary["excluded_paths"] = list(paths[:32])
-    summary["excluded_paths_truncated"] = True
-    while True:
-        encoded = json.dumps(summary, separators=(",", ":"))
-        if len(encoded) <= 8000:
-            return encoded
-        if not summary["excluded_paths"]:
-            raise StoreError("Snapshot inventory summary is too large", code="invalid_bundle")
-        summary["excluded_paths"].pop()
+    if summary["excluded_paths"]:
+        summary["excluded_paths"] = list(paths[:32])
+        summary["excluded_paths_truncated"] = True
+        while True:
+            encoded = json.dumps(summary, separators=(",", ":"))
+            if len(encoded) <= 8000:
+                return encoded
+            if not summary["excluded_paths"]:
+                break
+            summary["excluded_paths"].pop()
+    if isinstance(included, list) and summary.get("included_files"):
+        summary["included_files"] = list(included[:64])
+        summary["included_files_truncated"] = True
+        while True:
+            encoded = json.dumps(summary, separators=(",", ":"))
+            if len(encoded) <= 8000:
+                return encoded
+            if not summary["included_files"]:
+                break
+            summary["included_files"].pop()
+    encoded = json.dumps(summary, separators=(",", ":"))
+    if len(encoded) <= 8000:
+        return encoded
+    raise StoreError("Snapshot inventory summary is too large", code="invalid_bundle")
 
 
 class PortabilityHandlers:
@@ -150,6 +176,14 @@ class PortabilityHandlers:
                             "X-Snapshot-SHA256": metadata["sha256"],
                             "Content-Length": str(metadata["size"]),
                             "X-Snapshot-Size": str(metadata["size"]),
+                            "X-Snapshot-Format-Version": str(
+                                metadata.get("format_version")
+                                or (
+                                    ORGANIZATION_SNAPSHOT_KIND
+                                    if organization
+                                    else WORKFLOW_SNAPSHOT_KIND
+                                )
+                            ),
                             "X-Snapshot-Inventory": _snapshot_inventory_header(
                                 metadata["inventory"]
                             ),
