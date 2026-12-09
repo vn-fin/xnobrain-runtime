@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -877,6 +878,7 @@ class ChannelBotsService:
                 ],
             },
             trusted,
+            title=f"Thử hỏi bot {uuid.uuid4().hex[:8]}",
         )
         choices = result.get("choices") or [{}]
         message = choices[0].get("message") or {}

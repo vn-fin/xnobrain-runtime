@@ -91,8 +91,10 @@ class _AgentAPI:
         self.calls: list[dict] = []
         self.reply = "Tra loi thu"
 
-    async def completion(self, agent_id, body, trusted):
-        self.calls.append({"agent_id": agent_id, "body": dict(body), "trusted": trusted})
+    async def completion(self, agent_id, body, trusted, title="API request"):
+        self.calls.append(
+            {"agent_id": agent_id, "body": dict(body), "trusted": trusted, "title": title}
+        )
         return {"choices": [{"message": {"role": "assistant", "content": self.reply}}]}
 
 
@@ -505,6 +507,7 @@ def test_chat_runs_agent_without_sending(service, platform, monkeypatch):
         "messages": [{"role": "user", "content": "Xin chao"}],
     }
     assert call["trusted"].subject == "user-1"
+    assert call["title"].startswith("Thử hỏi bot ")
 
     _create(service, name="Bot Khong Prompt", prompt="")
     with pytest.raises(ServiceError) as raised:
