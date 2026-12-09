@@ -386,6 +386,7 @@ class ConversationRunnerMixin:
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
+            "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
@@ -968,7 +969,9 @@ class ConversationRunnerMixin:
 
         profile_dir = Path(prepared["profile_dir"])
         name = str(prepared["name"])
-        connect_principal = prepared.get("_agent_maker_principal")
+        connect_principal = prepared.get("_channel_connect_principal") or prepared.get(
+            "_agent_maker_principal"
+        )
         connect_host = prepared.get("_channel_host_authority")
         organization_connect = bool(
             not room_isolated

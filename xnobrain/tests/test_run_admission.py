@@ -310,6 +310,148 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.agents.received)
         self.client.receipt.assert_awaited_with(self.client.claim.return_value, "cancelled")
 
+    def _organization_context(self, conversation_id="session-one"):
+        return {
+            "schema_version": 1,
+            "id": "org-1",
+            "owner_kind": "organization",
+            "organization_id": "org-1",
+            "payer_kind": "organization",
+            "sponsor_grant_id": None,
+            "state": "active",
+            "conversation_id": conversation_id,
+            "agent_id": "agent-one",
+            "actor_user_id": "organization:org-1",
+            "actor_tenant_id": "organization-org-1",
+            "executor_workspace_id": None,
+            "created_at": "2026-01-01T00:00:00Z",
+            "legacy_backfill": False,
+            "channel_platform": "zalo",
+        }
+
+    async def _start_organization_run(self, *, channel_manage_agent_id, body=None):
+        context = self._organization_context()
+        self.repository.create_conversation_context(
+            self.repository.live_profile_path("agent-one"),
+            context,
+        )
+        trusted = TrustedRequestContext(
+            subject="admin",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id=channel_manage_agent_id,
+        )
+        record = await self.service.start_run(
+            "agent-one",
+            "session-one",
+            body or {"input": "connect zalo"},
+            ownership_context=context,
+            trusted_context=trusted,
+        )
+        self.client.register.return_value = {**self.offer, "state": "offered", "nonce": "nonce"}
+        return record, trusted
+
+    async def test_organization_channel_manager_reaches_the_dispatch_payload(self):
+        record, trusted = await self._start_organization_run(
+            channel_manage_agent_id="agent-one",
+            body={"input": "connect zalo", "_channel_connect_principal": "forged"},
+        )
+        await self.capacity._tick(self.capacity.store.pending()[0])
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.agents.received["_channel_connect_principal"], trusted)
+        self.assertNotIn("_agent_maker_principal", self.agents.received)
+        self.assertNotIn("_channel_connect_principal", record)
+        persisted = self.repository.get_conversation_run("agent-one", "session-one", record["id"])
+        self.assertNotIn("_channel_connect_principal", persisted)
+
+    async def test_organization_run_without_or_mismatched_channel_grant_gets_no_principal(self):
+        record = {"agent_id": "agent-one", "ownership_context": {"owner_kind": "organization"}}
+        for trusted in (
+            TrustedRequestContext(
+                subject="admin",
+                tenant_id="organization-org-1",
+                organization_id="org-1",
+            ),
+            TrustedRequestContext(
+                subject="admin",
+                tenant_id="organization-org-1",
+                organization_id="org-1",
+                channel_manage_agent_id="other-agent",
+            ),
+        ):
+            with self.subTest(trusted=trusted):
+                self.assertEqual(self.capacity._dispatch_principals(record, trusted), {})
+
+    async def test_personal_run_never_receives_the_channel_connect_principal(self):
+        from xnobrain.services.conversations import ConversationsServiceMixin
+
+        context = {
+            **ConversationsServiceMixin._personal_context(),
+            "conversation_id": "session-one",
+            "agent_id": "agent-one",
+            "actor_user_id": "owner",
+            "actor_tenant_id": "tenant",
+        }
+        self.repository.create_conversation_context(
+            self.repository.live_profile_path("agent-one"),
+            context,
+        )
+        trusted = TrustedRequestContext(
+            subject="owner",
+            tenant_id="tenant",
+            channel_manage_agent_id="agent-one",
+        )
+        await self.service.start_run(
+            "agent-one",
+            "session-one",
+            {"input": "hello"},
+            ownership_context=context,
+            trusted_context=trusted,
+        )
+        self.client.register.return_value = {**self.offer, "state": "offered", "nonce": "nonce"}
+        await self.capacity._tick(self.capacity.store.pending()[0])
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.agents.received["_agent_maker_principal"], trusted)
+        self.assertNotIn("_channel_connect_principal", self.agents.received)
+
+    async def test_personal_run_principals_never_include_channel_connect(self):
+        trusted = TrustedRequestContext(subject="owner", tenant_id="tenant")
+        principals = self.capacity._dispatch_principals(
+            {"agent_id": "agent-one", "ownership_context": {"owner_kind": "personal"}},
+            trusted,
+        )
+        self.assertEqual(
+            principals,
+            {"_custom_page_principal": trusted, "_agent_maker_principal": trusted},
+        )
+
+    async def test_channel_connect_principal_is_not_persisted_to_the_queue_payload(self):
+        persisted = {}
+        self.capacity.store.enqueue = lambda _record, payload: persisted.update(payload)
+        self.capacity.store.update = lambda *_args: None
+        self.capacity.files = SimpleNamespace(put_conversation_run=lambda _record: None)
+        self.capacity.runs = SimpleNamespace(_append=lambda record, _event: record)
+        record = {
+            "id": "channel-connect-run",
+            "agent_id": "agent-one",
+            "conversation_id": "session-one",
+            "capacity": {},
+        }
+        with patch("xnobrain.integrations.run_admission.requires_immediate", return_value=False):
+            self.capacity.enqueue(
+                record,
+                {"_channel_connect_principal": "forged"},
+                TrustedRequestContext(
+                    subject="admin",
+                    tenant_id="organization-org-1",
+                    organization_id="org-1",
+                    channel_manage_agent_id="agent-one",
+                ),
+            )
+
+        self.assertNotIn("_channel_connect_principal", persisted)
+        self.assertNotIn("forged", repr(persisted))
+
 
 class CPUCapacityQueueTests(CapacityQueueTests):
     pressure_reason = "pool_cpu_pressure"
