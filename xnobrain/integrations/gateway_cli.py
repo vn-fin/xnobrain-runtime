@@ -15,7 +15,9 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 from ..runtime_limits import session_timeout_seconds
@@ -26,10 +28,18 @@ from .accounting_context import (
     inference_accounting,
 )
 from .channel_platforms import group_platform_ids, platform_ids
+from .llm_router_support import LLM_ROUTER_DEFAULT_MODEL, LLMRouterAPIError
 
 _LOGGER = logging.getLogger(__name__)
 _DELEGATED_PLATFORMS = set(platform_ids())
 _TYPING_INTERVAL_SECONDS = 4.0
+_AUTO_MODEL_TIMEOUT_SECONDS = 30.0
+# One pending Auto decision per turn/thread. The gateway builds its AIAgent
+# after resolving the turn model, so the init hook consumes this before any
+# other agent construction can see it. ContextVars keep concurrent turns apart.
+_GATEWAY_AUTO_FALLBACKS: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar(
+    "gateway_auto_fallbacks", default=None
+)
 # The HTTP call must outlive the run's own bounded session timeout. Once the
 # Runtime may have accepted a turn, the gateway never starts a native second
 # turn; a retry with the same provider message ID replays the accepted run.
@@ -292,6 +302,158 @@ def _apply_headers(agent, binding, conversation_id, run_id):
             client._custom_headers = {**(client._custom_headers or {}), **headers}
 
 
+def _gateway_model_router():
+    """Return the Runtime Router client used for Auto resolution."""
+    from .llm_router import LLMRouterClient
+
+    return LLMRouterClient()
+
+
+def _run_gateway_router(awaitable):
+    """Await one Router call from Hermes' synchronous resolution paths."""
+
+    async def bounded():
+        return await asyncio.wait_for(awaitable, timeout=_AUTO_MODEL_TIMEOUT_SECONDS)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(bounded())
+
+    # A gateway background task can resolve its model on the event loop. Run
+    # the Router call in a worker so this synchronous method can still return
+    # a concrete model instead of leaving the virtual Auto route in place.
+    values: list = []
+    errors: list[BaseException] = []
+
+    def resolve():
+        try:
+            values.append(asyncio.run(bounded()))
+        except BaseException as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=resolve, name="xnobrain-auto-model", daemon=True)
+    worker.start()
+    worker.join()
+    if errors:
+        raise errors[0]
+    return values[0] if values else None
+
+
+def _record_gateway_auto_fallbacks(model, decision):
+    """Remember the Auto decision's alternates for the next agent construction."""
+    selected = str(model or "").strip()
+    candidates = [
+        str(candidate).strip()
+        for candidate in (decision.get("candidates") if isinstance(decision, Mapping) else []) or []
+        if str(candidate).strip()
+    ]
+    _GATEWAY_AUTO_FALLBACKS.set(
+        (selected, tuple(candidate for candidate in candidates if candidate != selected))
+    )
+
+
+def _take_gateway_auto_fallbacks(model):
+    """Consume this turn's Auto alternates, but only for the selected model."""
+    recorded = _GATEWAY_AUTO_FALLBACKS.get()
+    _GATEWAY_AUTO_FALLBACKS.set(None)
+    if recorded is None or recorded[0] != str(model or "").strip():
+        return ()
+    return recorded[1]
+
+
+def _concrete_gateway_model(model):
+    """Resolve Auto exactly as chat and cron do, before an inference request."""
+    name = str(model or "").strip()
+    if name != LLM_ROUTER_DEFAULT_MODEL:
+        # An explicit Brain/channel model must never inherit an Auto chain.
+        _GATEWAY_AUTO_FALLBACKS.set(None)
+        return model
+    decision = _run_gateway_router(
+        _gateway_model_router().resolve_blend_route(LLM_ROUTER_DEFAULT_MODEL, "")
+    )
+    selected = str(decision.get("model") or "").strip() if isinstance(decision, Mapping) else ""
+    if not selected:
+        raise LLMRouterAPIError(
+            "no model is available for auto",
+            code="provider_connection_required",
+            status=409,
+        )
+    _record_gateway_auto_fallbacks(selected, decision)
+    return selected
+
+
+def _platform_extra_model(config, platform):
+    """Return ``platforms.<platform>.extra.model`` from the gateway config."""
+    platforms = getattr(config, "platforms", None)
+    if not platforms:
+        return ""
+    platform_config = platforms.get(platform)
+    if platform_config is None:
+        platform_config = platforms.get(str(getattr(platform, "value", platform)))
+    if isinstance(platform_config, Mapping):
+        extra = platform_config.get("extra")
+    else:
+        extra = getattr(platform_config, "extra", None)
+    if not isinstance(extra, Mapping):
+        return ""
+    return str(extra.get("model") or "").strip()
+
+
+def _channel_model_override(config, platform):
+    """Use a saved per-platform model as the channel's default override."""
+    model = _platform_extra_model(config, platform)
+    if not model:
+        return None
+    from gateway.config import ChannelOverride
+
+    return ChannelOverride(model=model)
+
+
+def install_gateway_model_resolution():
+    """Resolve Auto and saved platform models before Hermes calls a provider."""
+    try:
+        from gateway import run as gateway_run
+    except Exception:
+        _LOGGER.warning("gateway model resolution unavailable: gateway import failed")
+        return
+    runner = getattr(gateway_run, "GatewayRunner", None)
+    if runner is None or getattr(runner, "_xnobrain_model_resolution", False):
+        return
+
+    original_override = getattr(gateway_run, "_get_channel_override", None)
+    if callable(original_override):
+
+        def channel_override(config, platform, chat_id, *, thread_id=None, parent_id=None):
+            override = original_override(
+                config, platform, chat_id, thread_id=thread_id, parent_id=parent_id
+            )
+            if override is not None:
+                return override
+            return _channel_model_override(config, platform)
+
+        gateway_run._get_channel_override = channel_override
+
+    original_runtime = getattr(runner, "_resolve_session_agent_runtime", None)
+    if callable(original_runtime):
+
+        def resolve_session_agent_runtime(runner_instance, *args, **kwargs):
+            model, runtime_kwargs = original_runtime(runner_instance, *args, **kwargs)
+            return _concrete_gateway_model(model), runtime_kwargs
+
+        runner._resolve_session_agent_runtime = resolve_session_agent_runtime
+
+    original_channel = getattr(runner, "_resolve_model_for_channel", None)
+    if callable(original_channel):
+
+        def resolve_model_for_channel(runner_instance, *args, **kwargs):
+            return _concrete_gateway_model(original_channel(runner_instance, *args, **kwargs))
+
+        runner._resolve_model_for_channel = resolve_model_for_channel
+
+    runner._xnobrain_model_resolution = True
+
+
 def install_gateway_turns():
     """Attach profile identity and accounting to every native agent turn."""
     from run_agent import AIAgent
@@ -313,6 +475,19 @@ def install_gateway_turns():
                 provider="custom:xnobrain",
             )
         original_init(agent, *args, **kwargs)
+        fallback_models = _take_gateway_auto_fallbacks(
+            kwargs.get("model") or getattr(agent, "model", "")
+        )
+        if fallback_models:
+            # Auto resolved to one candidate; keep the others as Hermes native
+            # fallbacks, exactly as chat and cron do for a runtime-owned blend.
+            from .conversation_runner import ConversationRunnerMixin
+
+            if binding is None:
+                ConversationRunnerMixin._install_provider_runtime_request_guard(agent)
+            ConversationRunnerMixin._install_model_fallbacks(
+                agent, {"model_fallbacks": list(fallback_models)}
+            )
         if binding is None:
             return
 
@@ -1117,6 +1292,7 @@ def main():
 
         install_gateway_pairing_locking()
         install_gateway_turns()
+        install_gateway_model_resolution()
         install_runtime_channel_delegation()
         enforce(manager)
 
