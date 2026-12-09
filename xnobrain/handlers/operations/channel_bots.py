@@ -8,6 +8,7 @@ Operation = tuple[Callable[[], Any], str, int]
 def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Operation]:
     service = handler.service.channel_bots
     path = getattr(request, "path_params", {}) or {}
+    query = getattr(request, "query_params", {}) or {}
     bot_id = path.get("bot_id", "")
     return {
         "channel_bots_list": (
@@ -50,14 +51,14 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "channel bot tested successfully",
             200,
         ),
-        "channel_bots_group": (
-            lambda: service.bind_group(bot_id, body),
-            "channel bot group bound successfully",
+        "channel_bots_activity": (
+            lambda: service.activity(bot_id, query.get("cursor", "")),
+            "channel bot activity retrieved successfully",
             200,
         ),
-        "channel_bots_leave": (
-            lambda: service.leave_group(bot_id),
-            "channel bot left the group",
+        "channel_bots_chat": (
+            lambda: service.chat(bot_id, body),
+            "channel bot test turn completed successfully",
             200,
         ),
     }

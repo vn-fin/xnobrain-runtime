@@ -11,9 +11,9 @@ from fastapi import Depends, Request
 from fastapi.responses import JSONResponse
 
 from ..models.channel_bots import (
+    ChannelBotChat,
     ChannelBotCreate,
     ChannelBotCredentialPut,
-    ChannelBotGroupRequest,
     ChannelBotPatch,
 )
 from .definition import route
@@ -174,16 +174,16 @@ ROUTES = (
     ),
     route(
         "POST",
-        "/channel-bots/{bot_id}/group",
-        "channel_bots_group",
-        ChannelBotGroupRequest,
+        "/channel-bots/{bot_id}/chat",
+        "channel_bots_chat",
+        ChannelBotChat,
         tags=("Channel Bots",),
         dependencies=(_ORG_ADMIN,),
     ),
     route(
-        "POST",
-        "/channel-bots/{bot_id}/leave",
-        "channel_bots_leave",
+        "GET",
+        "/channel-bots/{bot_id}/activity",
+        "channel_bots_activity",
         tags=("Channel Bots",),
         dependencies=(_ORG_ADMIN,),
     ),

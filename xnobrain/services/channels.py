@@ -85,26 +85,12 @@ _MAX_TURN_TEXT = 20000
 _RUN_KEY_PART = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 
 
-def _iso_timestamp(value: Any) -> str | None:
-    """Render one persisted epoch timestamp as an ISO instant."""
-    try:
-        timestamp = float(value)
-    except (TypeError, ValueError):
-        return None
-    if timestamp <= 0:
-        return None
-    return (
-        datetime.fromtimestamp(timestamp, tz=timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
-
 def _turn_idempotency_key(platform: str, message_id: str) -> str:
     """Return a run key, hashing provider IDs such as email Message-IDs."""
     if not _RUN_KEY_PART.fullmatch(message_id):
         message_id = "sha256-" + hashlib.sha256(message_id.encode("utf-8")).hexdigest()
     return f"{platform}:{message_id}"
+
 
 # Open-policy DM guests share the per-platform daily limit under a key that no
 # real chat id can match.
@@ -345,115 +331,6 @@ class ChannelsService:
                         code="channel_credential_store_unavailable",
                     ) from None
         self._restart_gateway()
-
-    def bind_bot_group(
-        self,
-        agent_id: str,
-        platform: str,
-        group_id: str,
-        group_name: str = "",
-    ) -> dict[str, Any]:
-        """Approve exactly one chat id for a channel bot."""
-        self._require_feature()
-        entry = get_platform(platform)
-        if entry is None or not entry.groups or not matches_id_pattern(platform, group_id):
-            raise ServiceError(
-                "channel group ID is invalid", status=422, code="invalid_group_id"
-            )
-        profile = self._profile(agent_id)
-        with _GROUP_LOCK:
-            state, record = self._group_state(profile, platform)
-            record["group_access"] = "approval"
-            groups = record["groups"]
-            for existing_id in list(groups):
-                candidate = groups[existing_id]
-                if (
-                    isinstance(candidate, dict)
-                    and candidate.get("status") == "approved"
-                    and existing_id != group_id
-                ):
-                    del groups[existing_id]
-            timestamp = time.time()
-            existing = groups.get(group_id)
-            group = dict(existing) if isinstance(existing, dict) else {}
-            group.update(
-                {
-                    "status": "approved",
-                    "name": self._group_name(group_name) or str(group.get("name") or ""),
-                    "last_sender_name": str(group.get("last_sender_name") or ""),
-                    "first_seen": float(group.get("first_seen") or timestamp),
-                    "last_seen": timestamp,
-                    "approved_at": timestamp,
-                }
-            )
-            groups[group_id] = group
-            self.repository.write_groups(profile, state)
-        config = self.repository.config(profile)
-        bot = self._ensure_platform_config(config, platform)
-        extra = bot.get("extra")
-        if not isinstance(extra, dict):
-            extra = {}
-            bot["extra"] = extra
-        # Channel bots serve only their bound group; direct messages stay off.
-        extra["dm_policy"] = "disabled"
-        self.repository.write_config(profile, config)
-        return {
-            "id": group_id,
-            "name": str(group.get("name") or ""),
-            "member_count": None,
-            "seen_at": timestamp,
-        }
-
-    def unbind_bot_group(self, agent_id: str, platform: str) -> None:
-        """Remove every approved group binding for one channel bot."""
-        self._require_feature()
-        profile = self._profile(agent_id)
-        with _GROUP_LOCK:
-            state, record = self._group_state(profile, platform)
-            groups = record["groups"]
-            for group_id in [
-                item
-                for item, entry in groups.items()
-                if isinstance(entry, dict) and entry.get("status") == "approved"
-            ]:
-                del groups[group_id]
-            self.repository.write_groups(profile, state)
-
-    def bot_group_access(self, agent_id: str, platform: str) -> str:
-        """Return ``open`` or ``approval`` for one bot profile/platform."""
-        profile = self._profile(agent_id)
-        _, record = self._group_state(profile, platform)
-        access = str(record.get("group_access") or "approval")
-        return access if access in {"approval", "open"} else "approval"
-
-    def bot_group_state(
-        self, agent_id: str, platform: str
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        """Return the bot's approved group and its pending group observations."""
-        profile = self._profile(agent_id)
-        _, record = self._group_state(profile, platform)
-        approved: dict[str, Any] | None = None
-        pending: list[dict[str, Any]] = []
-        for group_id, entry in record["groups"].items():
-            if not isinstance(entry, dict) or not matches_id_pattern(platform, group_id):
-                continue
-            status = str(entry.get("status") or "")
-            if status == "approved" and approved is None:
-                approved = {
-                    "id": str(group_id),
-                    "name": self._group_name(entry.get("name")),
-                    "member_count": None,
-                }
-            elif status == "pending":
-                pending.append(
-                    {
-                        "id": str(group_id),
-                        "name": self._group_name(entry.get("name")),
-                        "seen_at": _iso_timestamp(entry.get("last_seen")),
-                    }
-                )
-        pending.sort(key=lambda item: item.get("seen_at") or "", reverse=True)
-        return approved, pending
 
     @staticmethod
     def _profile_owner_marker(profile: Path) -> dict[str, Any]:

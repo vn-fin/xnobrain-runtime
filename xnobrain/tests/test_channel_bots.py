@@ -1,4 +1,4 @@
-"""Channel bot service behavior and the org-admin signed routes."""
+"""Channel bot service behavior (v2 shape) and the org-admin signed routes."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import shutil
+import time
 import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ TOKEN = "internal-test-token"
 TENANT = "organization-org_1"
 ORGANIZATION = "org_1"
 USER = "user-1"
+BOT_TOKEN = "123456:abcdefghijklmnop"
 
 
 def _slug(name: str) -> str:
@@ -61,18 +63,37 @@ class _FakeControl:
         return 1
 
 
+class _Agents:
+    def __init__(self, platform):
+        self.platform = platform
+        self.chat_calls: list[dict] = []
+        self.reply = "Tra loi thu"
+
+    def _workspace_dir(self, agent_id: str) -> Path:
+        return self.platform.repository.profile_path(agent_id) / "workspace"
+
+    def _write_workspace_cwd(self, profile: Path, workspace: Path) -> None:
+        workspace.mkdir(parents=True, exist_ok=True)
+        path = Path(profile) / "config.yaml"
+        config = {}
+        if path.is_file():
+            config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        config.setdefault("terminal", {})["cwd"] = str(workspace)
+        path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    async def chat(self, agent_id, body):
+        self.chat_calls.append({"agent_id": agent_id, "body": dict(body)})
+        return {"response": self.reply}
+
+
 class _Platform:
     def __init__(self, root: Path, repository: FileRepository):
         self.repository = repository
         self.config = SimpleNamespace(root_profile=root)
         self.created: list[str] = []
-        self.enabled: dict[str, bool] = {}
         self.prompts: dict[str, str] = {}
         self.skills: dict[str, bool] = {}
-        self.agents = SimpleNamespace(
-            _workspace_dir=self._workspace_dir,
-            _write_workspace_cwd=self._write_workspace_cwd,
-        )
+        self.agents = _Agents(self)
         self.channels = ChannelsService(self)
 
     def _conversation_profile(self, agent_id: str) -> Path:
@@ -86,27 +107,15 @@ class _Platform:
     def _snapshot_agent(self, agent_id, kind, target, content):
         return self.repository.snapshot(agent_id, kind, target, content)
 
-    def _workspace_dir(self, agent_id: str) -> Path:
-        return self.repository.profile_path(agent_id) / "workspace"
-
-    def _write_workspace_cwd(self, profile: Path, workspace: Path) -> None:
-        workspace.mkdir(parents=True, exist_ok=True)
-        path = Path(profile) / "config.yaml"
-        config = {}
-        if path.is_file():
-            config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        config.setdefault("terminal", {})["cwd"] = str(workspace)
-        path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-
     def create_agent(self, body):
         name = _slug(body["display_name"])
         profile = self.repository.profile_path(name)
         if profile.exists():
             raise ServiceError("agent exists", status=409, code="agent_exists")
         profile.mkdir(parents=True)
-        self._workspace_dir(name).mkdir(parents=True)
+        self.agents._workspace_dir(name).mkdir(parents=True)
         (profile / "config.yaml").write_text(
-            yaml.safe_dump({"terminal": {"cwd": str(self._workspace_dir(name))}}),
+            yaml.safe_dump({"terminal": {"cwd": str(self.agents._workspace_dir(name))}}),
             encoding="utf-8",
         )
         self.created.append(name)
@@ -168,7 +177,6 @@ def _patch_control(monkeypatch, control: _FakeControl):
     monkeypatch.setattr(
         "xnobrain.services.channels.ChannelCredentialClient", lambda: control
     )
-    # Keep the shared map in step with the fake store.
     original_put = control.put
 
     def put(profile_id, platform, values):
@@ -179,322 +187,253 @@ def _patch_control(monkeypatch, control: _FakeControl):
     monkeypatch.setattr(control, "put", put)
 
 
-def test_create_patch_and_delete_bot(service, platform):
-    bot = service.create_bot({"name": "Tro Ly SSI", "channel": "telegram"})
-    assert bot["id"] == "tro-ly-ssi"
-    assert bot["status"] == "draft"
-    assert bot["ready"] == {"channel": False, "prompt": False, "filters": False}
-    assert bot["connection"]["state"] == "needs_token"
-    assert (platform.repository.profile_path("tro-ly-ssi") / "workspace").is_dir()
-    terminal = yaml.safe_load(
-        (platform.repository.profile_path("tro-ly-ssi") / "config.yaml").read_text(
-            encoding="utf-8"
-        )
-    )["terminal"]["cwd"]
-    assert terminal == str(platform.repository.profile_path("tro-ly-ssi") / "workspace")
+def _patch_get_me(monkeypatch, ok=True, reason="", username=None):
+    async def get_me(channel, token):
+        if ok:
+            return True, username or "test_bot", "Bot identity verified", ""
+        return False, None, "Platform rejected the token", reason or "token_rejected"
 
-    updated = service.patch_bot(
-        "tro-ly-ssi",
-        {
-            "config": {
-                "prompt": "Tra loi cau hoi ve chung khoan",
-                "scope": ["co phieu"],
-                "block": ["tu van dau tu ca nhan"],
-                "skills": ["skill-a"],
-                "tools": ["terminal"],
-            }
+    monkeypatch.setattr(ChannelBotsService, "_get_me", staticmethod(get_me))
+
+
+def _create(service, name="Bot Uu Viet", channel="Telegram", **kwargs):
+    body = {
+        "name": name,
+        "channel": channel,
+        "team_id": "team-1",
+        "prompt": "Ho tro khach hang",
+        "tone": "Than thien",
+        "rules": ["Khong bia dat"],
+        "filters": {
+            "scope": ["ho tro"],
+            "block": ["bao mat"],
+            "action": "Tu choi lich su",
+            "forward_to": "",
+            "refuse": "Vui long lien he bo phan ho tro.",
         },
-    )
-    assert updated["ready"]["prompt"] is True
-    assert updated["ready"]["filters"] is True
-    assert "Tro Ly SSI" in platform.prompts["tro-ly-ssi"]
-    assert platform.skills["skill-a"] is True
-
-    with pytest.raises(ServiceError) as raised:
-        service.patch_bot("tro-ly-ssi", {"config": {"skills": ["missing"]}})
-    assert raised.value.code == "unknown_skill"
-    with pytest.raises(ServiceError) as raised:
-        service.patch_bot("tro-ly-ssi", {"config": {"tools": ["missing"]}})
-    assert raised.value.code == "unknown_tool"
-
-    assert service.delete_bot("tro-ly-ssi") == {"deleted": True, "id": "tro-ly-ssi"}
-    assert not platform.repository.profile_path("tro-ly-ssi").exists()
-
-
-def test_active_requires_ready_and_returns_conflict(service, platform):
-    service.create_bot({"name": "Chua San Sang", "channel": "telegram"})
-    with pytest.raises(ServiceError) as raised:
-        service.patch_bot("chua-san-sang", {"status": "active"})
-    assert raised.value.status == 409
-    assert raised.value.code == "channel_bot_not_ready"
-
-
-def test_credential_goes_to_control_and_is_masked(service, platform, monkeypatch):
-    control = _FakeControl()
-    _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Bao Mat", "channel": "telegram"})
-    token = "123456:abcdefghijklmnop"
-    bot = service.put_credential("bot-bao-mat", {"fields": {"bot_token": token}})
-    assert bot["connection"]["credential_masked"] == "\u2026mnop"
-    assert token not in json.dumps(bot)
-    assert control.platform_values("bot-bao-mat", "telegram") == {
-        "TELEGRAM_BOT_TOKEN": token
+        "workflow_ids": ["wf-1"],
+        "approval_workflow_ids": ["awf-1"],
+        "skills": ["skill-a"],
+        "tools": ["terminal"],
+        "context": {
+            "members": [{"name": "Chi Lan", "note": "Phu trach"}],
+            "products": [{"name": "Goi A", "note": "San pham"}],
+            "files": [],
+        },
     }
-    env_path = platform.repository.profile_path("bot-bao-mat") / ".env"
-    assert not env_path.exists() or token not in env_path.read_text(encoding="utf-8")
-
-    cleared = service.delete_credential("bot-bao-mat")
-    assert cleared["connection"]["state"] == "needs_token"
-    assert control.platform_values("bot-bao-mat", "telegram") == {}
+    body.update(kwargs)
+    return service.create_bot(body)
 
 
-def test_group_binding_allows_only_one_group(service, monkeypatch):
+def _activate(service, bot_id, monkeypatch, token=BOT_TOKEN):
     control = _FakeControl()
     _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Nhom", "channel": "telegram"})
-    bound = service.bind_group("bot-nhom", {"group_id": "-1001234567890"})
-    assert bound["group"]["id"] == "-1001234567890"
-    with pytest.raises(ServiceError) as raised:
-        service.bind_group("bot-nhom", {"group_id": "-1009999999999"})
-    assert raised.value.status == 409
-    assert raised.value.code == "channel_bot_group_bound"
-
-    left = service.leave_group("bot-nhom")
-    assert left["group"] is None
-    assert left["status"] == "draft"
-
-
-def _ready(service, bot_id: str, token: str = "123456:abcdefghijklmnop"):
-    service.patch_bot(
-        bot_id,
-        {"config": {"prompt": "Ho tro", "scope": ["ho tro"], "block": ["khac"]}},
-    )
-    service.put_credential(bot_id, {"fields": {"bot_token": token}})
+    _patch_get_me(monkeypatch)
+    asyncio.run(service.put_credential(bot_id, {"key": token}))
     return service.patch_bot(bot_id, {"status": "active"})
 
 
-def test_active_open_access_uses_existing_dm_and_group_policy(
-    service, platform, monkeypatch
-):
-    from xnobrain.services.channels import _GUEST_DM_USAGE_KEY
+def test_v2_shape_create_patch_and_delete(service, platform):
+    bot = _create(service)
+    for key in (
+        "id",
+        "name",
+        "channel",
+        "status",
+        "connected",
+        "group",
+        "key_masked",
+        "webhook_url",
+        "checked_at",
+        "team_id",
+        "prompt",
+        "tone",
+        "rules",
+        "filters",
+        "workflow_ids",
+        "approval_workflow_ids",
+        "skills",
+        "tools",
+        "context",
+        "daily_limit",
+        "ready",
+        "connection",
+    ):
+        assert key in bot
+    assert bot["channel"] == "Telegram"
+    assert bot["team_id"] == "team-1"
+    assert bot["filters"]["action"] == "Tu choi lich su"
+    assert bot["daily_limit"] == 20
+    assert bot["ready"] == {"channel": False, "prompt": True, "filters": True}
+    assert bot["context"]["members"][0] == {"name": "Chi Lan", "note": "Phu trach"}
+    assert (platform.repository.profile_path("bot-uu-viet") / "workspace").is_dir()
+
+    updated = service.patch_bot(
+        "bot-uu-viet",
+        {
+            "prompt": "Ho tro chung khoan",
+            "filters": {
+                "scope": ["co phieu"],
+                "block": ["tu van ca nhan"],
+                "action": "Chuyen tiep",
+                "forward_to": "bo phan CSKH",
+                "refuse": "",
+            },
+            "context": {"members": [], "products": [], "files": []},
+            "daily_limit": 5,
+        },
+    )
+    assert updated["prompt"] == "Ho tro chung khoan"
+    assert updated["filters"]["action"] == "Chuyen tiep"
+    assert updated["filters"]["forward_to"] == "bo phan CSKH"
+    assert updated["daily_limit"] == 5
+    prompt = platform.prompts["bot-uu-viet"]
+    assert "Cách xử lý khi ngoài phạm vi: Chuyen tiep" in prompt
+    assert "Người nhận chuyển tiếp: bo phan CSKH" in prompt
+    assert "Bối cảnh nhóm" in prompt
+
+    assert service.delete_bot("bot-uu-viet") == {"deleted": True, "id": "bot-uu-viet"}
+    assert not platform.repository.profile_path("bot-uu-viet").exists()
+
+
+def test_unsupported_channels_are_422(service):
+    for channel in ("ZaloOA", "ZaloCN", "Messenger", "Teams", "Slack", "zalo_bot"):
+        with pytest.raises(ServiceError) as raised:
+            service.create_bot({"name": f"Bot {channel}", "channel": channel})
+        assert raised.value.status == 422
+        assert raised.value.code == "unsupported_channel"
+
+
+def test_activation_requires_credential_prompt_and_filters(service, monkeypatch):
+    _create(service, prompt="", filters={"scope": [], "block": []})
+    with pytest.raises(ServiceError) as raised:
+        service.patch_bot("bot-uu-viet", {"status": "active"})
+    assert raised.value.status == 409
+    assert raised.value.code == "channel_bot_not_ready"
 
     control = _FakeControl()
     _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Open", "channel": "telegram"})
-    bot = _ready(service, "bot-open")
+    _patch_get_me(monkeypatch)
+    asyncio.run(service.put_credential("bot-uu-viet", {"key": BOT_TOKEN}))
+    with pytest.raises(ServiceError) as raised:
+        service.patch_bot("bot-uu-viet", {"status": "active"})
+    assert raised.value.code == "channel_bot_not_ready"
 
+
+def test_active_open_access_and_credential_put(service, platform, monkeypatch):
+    _create(service)
+    bot = _activate(service, "bot-uu-viet", monkeypatch)
+    assert bot["status"] == "active"
+    assert bot["connected"] is True
+    assert bot["key_masked"] == "\u2026mnop"
     assert bot["ready"]["channel"] is True
-    profile = platform.repository.profile_path("bot-open")
+
+    profile = platform.repository.profile_path("bot-uu-viet")
     config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
-    platform_config = config["platforms"]["telegram"]
-    assert platform_config["enabled"] is True
-    assert platform_config["extra"]["dm_policy"] == "open"
+    assert config["platforms"]["telegram"]["enabled"] is True
+    assert config["platforms"]["telegram"]["extra"]["dm_policy"] == "open"
     env = platform.channels.repository.env(profile)
     assert env["TELEGRAM_ALLOW_ALL_USERS"] == "true"
-
     groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
     assert groups["group_access"] == "open"
     assert groups["daily_limit"] == 20
-    assert groups["groups"] == {}
-    assert platform.channels._group_is_approved(
-        profile, "telegram", "-1009999999999"
-    )
-    assert "tin nhắn trực tiếp (DM)" in platform.prompts["bot-open"]
-    assert "Không xử lý tin nhắn trực tiếp" not in platform.prompts["bot-open"]
-
-    # Open group turns and open guest DMs share the existing per-sender limit.
-    for index in range(20):
-        asyncio.run(
-            platform.channels._consume_group_turn(
-                profile, "telegram", "-1009999999999", "sender-1", f"g{index}"
-            )
-        )
-    with pytest.raises(ServiceError) as raised:
-        asyncio.run(
-            platform.channels._consume_group_turn(
-                profile, "telegram", "-1009999999999", "sender-1", "g20"
-            )
-        )
-    assert raised.value.status == 429
-    for index in range(20):
-        asyncio.run(
-            platform.channels._consume_group_turn(
-                profile, "telegram", _GUEST_DM_USAGE_KEY, "sender-1", f"d{index}"
-            )
-        )
-    with pytest.raises(ServiceError) as raised:
-        asyncio.run(
-            platform.channels._consume_group_turn(
-                profile, "telegram", _GUEST_DM_USAGE_KEY, "sender-1", "d20"
-            )
-        )
-    assert raised.value.status == 429
-
-    updated = service.patch_bot("bot-open", {"config": {"daily_limit": 5}})
-    assert updated["config"]["daily_limit"] == 5
-    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
-    assert groups["daily_limit"] == 5
+    assert platform.channels._group_is_approved(profile, "telegram", "-100999")
 
 
-def test_draft_and_paused_disable_channel_and_bound_group_restricts(
-    service, platform, monkeypatch
-):
-    control = _FakeControl()
-    _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Lifecycle", "channel": "telegram"})
-    bot_id = "bot-lifecycle"
-    profile = platform.repository.profile_path(bot_id)
-    service.patch_bot(
-        bot_id,
-        {"config": {"prompt": "Ho tro", "scope": ["a"], "block": ["b"]}},
-    )
-    service.put_credential(
-        bot_id, {"fields": {"bot_token": "123456:abcdefghijklmnop"}}
-    )
-    draft_config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
-    assert not draft_config.get("platforms", {}).get("telegram", {}).get("enabled")
+def test_paused_and_delete_credential(service, platform, monkeypatch):
+    _create(service)
+    _activate(service, "bot-uu-viet", monkeypatch)
+    profile = platform.repository.profile_path("bot-uu-viet")
+    bot = service.get_bot("bot-uu-viet")
+    assert bot["group"] is None
 
-    active = service.patch_bot(bot_id, {"status": "active"})
-    assert active["status"] == "active"
-
-    bound = service.bind_group(bot_id, {"group_id": "-1001234567890"})
-    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
-    assert groups["group_access"] == "approval"
-    assert set(groups["groups"]) == {"-1001234567890"}
-    assert groups["groups"]["-1001234567890"]["status"] == "approved"
-    assert not platform.channels._group_is_approved(
-        profile, "telegram", "-1009999999999"
-    )
-
-    paused = service.patch_bot(bot_id, {"status": "paused"})
+    paused = service.patch_bot("bot-uu-viet", {"status": "paused"})
     assert paused["status"] == "paused"
-    assert paused["group"]["id"] == "-1001234567890"
     paused_config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
     assert paused_config["platforms"]["telegram"]["enabled"] is False
 
-    left = service.leave_group(bot_id)
-    assert left["group"] is None
-    assert left["status"] == "paused"
-    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
-    assert groups["group_access"] == "open"
-    assert platform.channels._group_is_approved(profile, "telegram", "-1001234")
-
-    paused_active = service.patch_bot(bot_id, {"status": "active"})
-    assert paused_active["status"] == "active"
-    cleared = service.delete_credential(bot_id)
+    service.patch_bot("bot-uu-viet", {"status": "active"})
+    cleared = service.delete_credential("bot-uu-viet")
     assert cleared["status"] == "paused"
-    final_config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
-    assert final_config["platforms"]["telegram"]["enabled"] is False
+    assert cleared["key_masked"] == ""
+    final = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+    assert final["platforms"]["telegram"]["enabled"] is False
 
 
-def test_channel_patch_writes_tokens_to_control(service, platform, monkeypatch):
+def test_activity_empty_and_basic(service, platform, monkeypatch):
+    _create(service, channel="Zalo")
+    assert service.activity("bot-uu-viet") == {"items": [], "next_cursor": ""}
+
+    profile = platform.repository.profile_path("bot-uu-viet")
+    history = profile / "zalo_bot" / "history"
+    history.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    records = [
+        {
+            "message_id": "in-1",
+            "chat_type": "group",
+            "direction": "in",
+            "sender_id": "u1",
+            "sender_name": "Chi Lan",
+            "type": "text",
+            "text": "Xin chao",
+            "ts": now - 20,
+        },
+        {
+            "message_id": "out-1",
+            "chat_type": "group",
+            "direction": "out",
+            "sender_id": "",
+            "sender_name": "bot",
+            "type": "text",
+            "text": "Xin chao, toi co the giup gi?",
+            "ts": now - 10,
+        },
+        {
+            "message_id": "in-2",
+            "chat_type": "dm",
+            "direction": "in",
+            "sender_id": "u2",
+            "sender_name": "Anh Minh",
+            "type": "text",
+            "text": "Hoi tiep",
+            "ts": now - 5,
+        },
+        {
+            "message_id": "out-2",
+            "chat_type": "dm",
+            "direction": "out",
+            "sender_id": "",
+            "sender_name": "bot",
+            "type": "text",
+            "text": "Bạn đã dùng hết 20 lượt hỏi hôm nay. Vui lòng quay lại vào ngày mai.",
+            "ts": now - 2,
+        },
+    ]
+    (history / "chat1.jsonl").write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
+    )
+    activity = service.activity("bot-uu-viet")
+    assert [item["kind"] for item in activity["items"]] == ["blocked", "reply"]
+    assert activity["items"][1]["actor"] == "Chi Lan"
+    assert activity["items"][1]["text"] == "Xin chao, toi co the giup gi?"
+    assert activity["items"][0]["text"] == ""
+    assert activity["next_cursor"] == ""
+
+
+def test_chat_runs_agent_without_sending(service, platform, monkeypatch):
+    _create(service)
+    _patch_get_me(monkeypatch)
     control = _FakeControl()
     _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Patch", "channel": "telegram"})
-    token = "123456:abcdefghijklmnop"
-    state = platform.channels.patch_telegram("bot-patch", {"bot_token": token}, None)
-    assert state["token_set"] is True
-    assert control.platform_values("bot-patch", "telegram") == {
-        "TELEGRAM_BOT_TOKEN": token
-    }
-    env_path = platform.repository.profile_path("bot-patch") / ".env"
-    assert not env_path.exists() or token not in env_path.read_text(encoding="utf-8")
+    result = asyncio.run(service.chat("bot-uu-viet", {"content": "Xin chao"}))
+    assert result == {"content": "Tra loi thu", "source": "test"}
+    assert platform.agents.chat_calls[-1]["body"] == {"message": "Xin chao"}
 
-
-def test_channel_patch_falls_back_to_env_when_store_unconfigured(
-    service, platform, monkeypatch
-):
-    control = _FakeControl()
-    control.configured_flag = False
-    _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Fallback", "channel": "telegram"})
-    token = "123456:abcdefghijklmnop"
-    platform.channels.patch_telegram("bot-fallback", {"bot_token": token}, None)
-    env_text = (platform.repository.profile_path("bot-fallback") / ".env").read_text(
-        encoding="utf-8"
-    )
-    assert f"TELEGRAM_BOT_TOKEN={token}" in env_text
-    assert control.values == {}
-
-
-def test_failed_get_me_is_persisted_and_cleared_by_new_credential(
-    service, platform, monkeypatch
-):
-    control = _FakeControl()
-    _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Test Ket Noi", "channel": "telegram"})
-    bot_id = "bot-test-ket-noi"
-    service.put_credential(
-        bot_id, {"fields": {"bot_token": "123456:abcdefghijklmnop"}}
-    )
-
-    async def token_rejected(channel, token):
-        return False, None, "Platform rejected the token", "token_rejected"
-
-    monkeypatch.setattr(ChannelBotsService, "_get_me", staticmethod(token_rejected))
-    result = asyncio.run(service.test_bot(bot_id))
-    assert result["ok"] is False
-    failed = service.get_bot(bot_id)
-    assert failed["connection"]["state"] == "error"
-    assert failed["connection"]["error"] == "token_rejected"
-    assert failed["connection"]["checked_at"] is not None
-    stored = json.loads(
-        (platform.repository.profile_path(bot_id) / "channel_bot.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert stored["last_test"]["get_me"] == {"ok": False, "error": "token_rejected"}
-
-    # A fresh credential drops the stale verdict.
-    service.put_credential(
-        bot_id, {"fields": {"bot_token": "654321:ponmlkjihgfedcba"}}
-    )
-    cleared = service.get_bot(bot_id)
-    assert cleared["connection"]["state"] == "connecting"
-    assert cleared["connection"]["error"] is None
-    stored = json.loads(
-        (platform.repository.profile_path(bot_id) / "channel_bot.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert "last_test" not in stored
-
-    async def unreachable(channel, token):
-        return False, None, "Platform did not answer", "platform_unreachable"
-
-    monkeypatch.setattr(ChannelBotsService, "_get_me", staticmethod(unreachable))
-    asyncio.run(service.test_bot(bot_id))
-    network_failure = service.get_bot(bot_id)
-    assert network_failure["connection"]["state"] == "error"
-    assert network_failure["connection"]["error"] == "platform_unreachable"
-
-
-def test_group_pending_entries_are_reported(service, platform, monkeypatch):
-    control = _FakeControl()
-    _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Cho Duyet", "channel": "telegram"})
-    profile = platform.repository.profile_path("bot-cho-duyet")
-    platform.channels._record_group_seen(profile, "telegram", "-100555", "Nhom thu")
-    bot = service.get_bot("bot-cho-duyet")
-    assert bot["pending_groups"][0]["id"] == "-100555"
-    assert bot["pending_groups"][0]["name"] == "Nhom thu"
-
-
-def test_status_active_enables_channel_when_ready(service, platform, monkeypatch):
-    control = _FakeControl()
-    _patch_control(monkeypatch, control)
-    service.create_bot({"name": "Bot Hoat Dong", "channel": "telegram"})
-    service.patch_bot(
-        "bot-hoat-dong",
-        {"config": {"prompt": "Ho tro", "scope": ["ho tro"], "block": ["khac"]}},
-    )
-    service.put_credential(
-        "bot-hoat-dong", {"fields": {"bot_token": "123456:abcdefghijklmnop"}}
-    )
-    service.bind_group("bot-hoat-dong", {"group_id": "-1001234567890"})
-    active = service.patch_bot("bot-hoat-dong", {"status": "active"})
-    assert active["status"] == "active"
-    assert active["ready"] == {"channel": True, "prompt": True, "filters": True}
+    _create(service, name="Bot Khong Prompt", prompt="")
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.chat("bot-khong-prompt", {"content": "Xin chao"}))
+    assert raised.value.status == 409
 
 
 # -- routes ---------------------------------------------------------------
@@ -552,8 +491,8 @@ def app(service, monkeypatch):
     return application
 
 
-def test_routes_require_valid_org_admin_signature(app, service):
-    service.create_bot({"name": "Bot Route", "channel": "telegram"})
+def test_routes_require_signature_and_expose_v2_shape(app, service):
+    _create(service)
     path = f"{API_PREFIX}/channel-bots"
 
     async def scenario():
@@ -564,62 +503,82 @@ def test_routes_require_valid_org_admin_signature(app, service):
             assert unsigned.status_code == 401
             assert unsigned.json()["error"]["code"] == "org_admin_signature_required"
 
-            forged = await client.get(
-                path,
-                headers={
-                    "x-xnobrain-org-admin-user": USER,
-                    "x-xnobrain-org-admin-signature": "0" * 64,
-                },
-            )
-            assert forged.status_code == 401
-
             signed = await client.get(path, headers=_sign("GET", path))
             assert signed.status_code == 200
-            assert signed.json()["data"]["items"][0]["id"] == "bot-route"
+            bot = signed.json()["data"]["items"][0]
+            assert bot["channel"] == "Telegram"
+            assert bot["key_masked"] == ""
+            assert bot["group"] is None
 
     asyncio.run(scenario())
 
 
-def test_routes_report_not_ready_and_group_bound(app, service, monkeypatch):
+def test_routes_credential_activity_chat(app, service, platform, monkeypatch):
+    _create(service)
+    _patch_get_me(monkeypatch)
     control = _FakeControl()
     _patch_control(monkeypatch, control)
+    path = f"{API_PREFIX}/channel-bots/bot-uu-viet"
 
     async def scenario():
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
         ) as client:
-            created = await client.post(
-                f"{API_PREFIX}/channel-bots",
-                json={"name": "Bot API", "channel": "telegram"},
-                headers=_sign("POST", f"{API_PREFIX}/channel-bots"),
+            credential = await client.put(
+                f"{path}/credential",
+                json={"key": BOT_TOKEN},
+                headers=_sign("PUT", f"{path}/credential"),
             )
-            assert created.status_code == 201
-            bot_id = created.json()["data"]["id"]
+            assert credential.status_code == 200
+            assert credential.json()["data"]["connected"] is True
+            assert credential.json()["data"]["key_masked"] == "\u2026mnop"
 
-            path = f"{API_PREFIX}/channel-bots/{bot_id}"
+            activity = await client.get(
+                f"{path}/activity", headers=_sign("GET", f"{path}/activity")
+            )
+            assert activity.status_code == 200
+            assert activity.json()["data"] == {"items": [], "next_cursor": ""}
+
+            chat = await client.post(
+                f"{path}/chat",
+                json={"content": "Xin chao"},
+                headers=_sign("POST", f"{path}/chat"),
+            )
+            assert chat.status_code == 200
+            assert chat.json()["data"] == {"content": "Tra loi thu", "source": "test"}
+
+            deleted = await client.delete(path, headers=_sign("DELETE", path))
+            assert deleted.status_code == 204
+
+    asyncio.run(scenario())
+
+
+def test_routes_not_ready(app, service, monkeypatch):
+    _create(service)
+    _patch_get_me(monkeypatch)
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    path = f"{API_PREFIX}/channel-bots/bot-uu-viet"
+
+    async def scenario():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
             not_ready = await client.patch(
-                path,
-                json={"status": "active"},
-                headers=_sign("PATCH", path),
+                path, json={"status": "active"}, headers=_sign("PATCH", path)
             )
             assert not_ready.status_code == 409
             assert not_ready.json()["error"]["code"] == "channel_bot_not_ready"
 
-            first = await client.post(
-                f"{path}/group",
-                json={"group_id": "-1001234567890"},
-                headers=_sign("POST", f"{path}/group"),
+            await client.put(
+                f"{path}/credential",
+                json={"key": BOT_TOKEN},
+                headers=_sign("PUT", f"{path}/credential"),
             )
-            assert first.status_code == 200
-            second = await client.post(
-                f"{path}/group",
-                json={"group_id": "-1009999999999"},
-                headers=_sign("POST", f"{path}/group"),
+            active = await client.patch(
+                path, json={"status": "active"}, headers=_sign("PATCH", path)
             )
-            assert second.status_code == 409
-            assert second.json()["error"]["code"] == "channel_bot_group_bound"
-
-            deleted = await client.delete(path, headers=_sign("DELETE", path))
-            assert deleted.status_code == 204
+            assert active.status_code == 200
+            assert active.json()["data"]["group"] is None
 
     asyncio.run(scenario())

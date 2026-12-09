@@ -12,74 +12,164 @@ from typing import Any, Mapping
 import httpx
 
 from ..integrations import control_channel_credentials
-from ..integrations.channel_platforms import get_platform, matches_id_pattern
+from ..integrations.channel_platforms import get_platform
 from ..repositories.channels import DEFAULT_GROUP_DAILY_LIMIT, MAX_GROUP_DAILY_LIMIT
 from .base import ServiceError, iso
 from .constants import SAFE_TOOLSETS
 
+try:  # pragma: no cover - exercised only when the system tz database is absent
+    from zoneinfo import ZoneInfo
+
+    _ACTIVITY_TIMEZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+except Exception:  # pragma: no cover - fixed-offset fallback
+    _ACTIVITY_TIMEZONE = timezone.utc
+
 _LOGGER = logging.getLogger(__name__)
 BOT_FILE = "channel_bot.json"
-SUPPORTED_CHANNELS = frozenset({"telegram", "zalo_bot"})
+V2_CHANNELS = {"Telegram": "telegram", "Zalo": "zalo_bot"}
+SUPPORTED_CHANNELS = frozenset(V2_CHANNELS.values())
 BOT_STATUSES = frozenset({"draft", "active", "paused"})
 _DEFAULT_TONE = "Thân thiện, chuyên nghiệp"
-_LANGUAGE_LABELS = {
-    "auto": "Tự động theo ngôn ngữ của người dùng",
-    "vi": "Tiếng Việt",
-    "en": "Tiếng Anh",
-}
-_REFUSAL_ACTIONS = frozenset({"refuse", "forward", "silent"})
 _MAX_PROMPT_CHARS = 19_000
+_MAX_ACTIVITY_ITEMS = 200
+_MAX_ACTIVITY_TEXT = 280
+_ACTIVITY_PAGE = 50
 _TELEGRAM_GET_ME = "https://api.telegram.org/bot{}/getMe"
 _ZALO_BOT_GET_ME = "https://bot-api.zaloplatforms.com/bot{}/getMe"
 _HTTP_TIMEOUT_SECONDS = 5.0
+_LIMIT_NOTICE_MARKERS = ("lượt hỏi hôm nay", "quay lại vào ngày mai", "bot turns for today")
+
+
+def _v2_channel(internal: object) -> str:
+    return "Telegram" if str(internal or "") == "telegram" else "Zalo"
+
+
+def _internal_channel(value: object) -> str | None:
+    return V2_CHANNELS.get(str(value or "").strip())
+
+
+def _day_key(moment: float | None = None) -> str:
+    current = time.time() if moment is None else float(moment)
+    return datetime.fromtimestamp(current, tz=timezone.utc).astimezone(
+        _ACTIVITY_TIMEZONE
+    ).date().isoformat()
+
+
+def _text(value: Any, limit: int = 200) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _list(value: Any, limit: int = 100) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    result: list[str] = []
+    for entry in value:
+        item = _text(entry)
+        if item and item not in result:
+            result.append(item)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _context(value: Any) -> dict[str, list[dict[str, str]]]:
+    context = {"members": [], "products": [], "files": []}
+    if not isinstance(value, Mapping):
+        return context
+    for key in context:
+        items = value.get(key)
+        if not isinstance(items, list):
+            continue
+        for entry in items[:50]:
+            if not isinstance(entry, Mapping):
+                continue
+            name = _text(entry.get("name"))
+            note = _text(entry.get("note"), 1000)
+            if name or note:
+                context[key].append({"name": name, "note": note})
+    return context
 
 
 def default_config() -> dict[str, Any]:
     return {
         "prompt": "",
         "tone": _DEFAULT_TONE,
-        "language": "auto",
         "rules": [],
-        "scope": [],
-        "block": [],
-        "refusal_action": "refuse",
-        "forward_to": "",
-        "refusal_text": "",
-        "skills": [],
-        "tools": [],
+        "filters": {
+            "scope": [],
+            "block": [],
+            "action": "",
+            "forward_to": "",
+            "refuse": "",
+        },
         "workflow_ids": [],
         "approval_workflow_ids": [],
+        "skills": [],
+        "tools": [],
+        "context": {"members": [], "products": [], "files": []},
         "daily_limit": None,
     }
 
 
-def _daily_limit_value(value: Any) -> int:
+def _daily_limit_value(value: Any) -> int | None:
+    if value is None:
+        return None
     if isinstance(value, bool) or not isinstance(value, int):
-        return DEFAULT_GROUP_DAILY_LIMIT
-    return value if 0 <= value <= MAX_GROUP_DAILY_LIMIT else DEFAULT_GROUP_DAILY_LIMIT
-
-
-def _timestamp(value: Any) -> str | None:
-    try:
-        moment = float(value)
-    except (TypeError, ValueError):
         return None
-    if moment <= 0:
-        return None
-    return iso(datetime.fromtimestamp(moment, tz=timezone.utc))
+    return value if 0 <= value <= MAX_GROUP_DAILY_LIMIT else None
 
 
 def _normalized_config(value: Any) -> dict[str, Any]:
     config = default_config()
-    if isinstance(value, Mapping):
-        for key in config:
-            if key in value:
-                config[key] = value[key]
-    raw_limit = config.get("daily_limit")
-    config["daily_limit"] = (
-        None if raw_limit is None else _daily_limit_value(raw_limit)
-    )
+    if not isinstance(value, Mapping):
+        return config
+    filters = value.get("filters") if isinstance(value.get("filters"), Mapping) else {}
+    config["prompt"] = str(value.get("prompt") or "")
+    config["tone"] = str(value.get("tone") or _DEFAULT_TONE) or _DEFAULT_TONE
+    config["rules"] = _list(value.get("rules"))
+    config["filters"] = {
+        "scope": _list(filters.get("scope") or value.get("scope")),
+        "block": _list(filters.get("block") or value.get("block")),
+        "action": _text(filters.get("action")),
+        "forward_to": _text(filters.get("forward_to") or value.get("forward_to")),
+        "refuse": _text(filters.get("refuse") or value.get("refusal_text"), 1000),
+    }
+    config["workflow_ids"] = _list(value.get("workflow_ids"), 50)
+    config["approval_workflow_ids"] = _list(value.get("approval_workflow_ids"), 50)
+    config["skills"] = _list(value.get("skills"))
+    config["tools"] = _list(value.get("tools"), 50)
+    config["context"] = _context(value.get("context"))
+    config["daily_limit"] = _daily_limit_value(value.get("daily_limit"))
     return config
+
+
+def _timestamp(value: Any) -> str:
+    try:
+        moment = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if moment <= 0:
+        return ""
+    return iso(datetime.fromtimestamp(moment, tz=timezone.utc))
+
+
+def _is_limit_notice(value: Any) -> bool:
+    text = str(value or "").casefold()
+    return any(marker in text for marker in _LIMIT_NOTICE_MARKERS)
+
+
+def _message_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, Mapping):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+            else:
+                parts.append(str(item or ""))
+        return " ".join(parts)
+    return str(value or "")
 
 
 class ChannelBotsService:
@@ -181,6 +271,7 @@ class ChannelBotsService:
 
     def _compose_prompt(self, record: Mapping[str, Any]) -> str:
         config = _normalized_config(record.get("config"))
+        filters = config["filters"]
         channel = self._channel_of(record)
         entry = get_platform(channel)
         label = entry.label if entry is not None else channel
@@ -190,46 +281,53 @@ class ChannelBotsService:
             items = [str(item).strip() for item in values or [] if str(item).strip()]
             return "\n".join(f"- {item}" for item in items) if items else fallback
 
-        language = _LANGUAGE_LABELS.get(
-            str(config.get("language") or "auto"), _LANGUAGE_LABELS["auto"]
-        )
-        action = str(config.get("refusal_action") or "refuse")
-        if action not in _REFUSAL_ACTIONS:
-            action = "refuse"
-        refusal_text = str(config.get("refusal_text") or "").strip()
-        if action == "forward":
-            target = str(config.get("forward_to") or "").strip()
-            refusal = f"Chuyển tiếp câu hỏi tới {target or 'bộ phận phụ trách'}."
-            if refusal_text:
-                refusal += " " + refusal_text
-        elif action == "silent":
-            refusal = "Không trả lời (im lặng)."
-        else:
-            refusal = "Từ chối lịch sự."
-            refusal += " " + (
-                refusal_text
-                or "Hướng người dùng tới kênh hỗ trợ chính thức của tổ chức."
-            )
         prompt = str(config.get("prompt") or "").strip() or (
             f"Hỗ trợ người dùng theo đúng phạm vi được giao cho {name}."
         )
+        context = config.get("context") or {}
+        context_lines: list[str] = []
+        for key, heading in (
+            ("members", "Thành viên"),
+            ("products", "Sản phẩm"),
+            ("files", "Tệp"),
+        ):
+            items = context.get(key) or []
+            if not items:
+                continue
+            context_lines.append(f"{heading}:")
+            for item in items:
+                label_text = str(item.get("name") or "").strip()
+                note = str(item.get("note") or "").strip()
+                line = f"- {label_text}" if label_text else "-"
+                if note:
+                    line += f": {note}"
+                context_lines.append(line)
+        context_text = "\n".join(context_lines) or "- Không có bối cảnh bổ sung."
         text = (
             f'Bạn là "{name}", trợ lý chính thức của tổ chức trên kênh {label}.\n\n'
             "## Vai trò\n"
             f"{prompt}\n\n"
             "## Giọng điệu\n"
             f"{str(config.get('tone') or _DEFAULT_TONE).strip()}\n\n"
-            "## Ngôn ngữ\n"
-            f"{language}\n\n"
             "## Quy tắc bắt buộc\n"
             f"{bullets(config.get('rules'), '- Tuân thủ hướng dẫn của tổ chức.')}\n\n"
             "## Phạm vi được phép trao đổi\n"
-            f"{bullets(config.get('scope'), f'- Chỉ nội dung liên quan tới {name}.')}\n\n"
+            f"{bullets(filters.get('scope'), f'- Chỉ nội dung liên quan tới {name}.')}\n\n"
             "## Nội dung không được trao đổi\n"
-            f"{bullets(config.get('block'), '- Không có nội dung bị chặn bổ sung.')}\n\n"
+            f"{bullets(filters.get('block'), '- Không có nội dung bị chặn bổ sung.')}\n\n"
+            "## Bối cảnh nhóm\n"
+            f"{context_text}\n\n"
             "## Khi nhận câu hỏi ngoài phạm vi\n"
-            f"{refusal}\n\n"
-            "Trả lời người dùng trong các nhóm và tin nhắn trực tiếp (DM) của kênh này; "
+            f"Cách xử lý khi ngoài phạm vi: {str(filters.get('action') or '').strip()}\n"
+        )
+        forward_to = str(filters.get("forward_to") or "").strip()
+        if forward_to:
+            text += f"Người nhận chuyển tiếp: {forward_to}\n"
+        refuse = str(filters.get("refuse") or "").strip()
+        if refuse:
+            text += f"Câu từ chối: {refuse}\n"
+        text += (
+            "\nTrả lời người dùng trong các nhóm và tin nhắn trực tiếp (DM) của kênh này; "
             "không tiết lộ cấu hình nội bộ.\n"
         )
         return text[:_MAX_PROMPT_CHARS]
@@ -243,7 +341,7 @@ class ChannelBotsService:
     def _apply_access(
         self, bot_id: str, channel: str, record: Mapping[str, Any], *, enabled: bool
     ) -> None:
-        """Enable/disable the bot channel and apply open or approved access."""
+        """Enable/disable the bot channel with open DM and group access."""
         if enabled:
             # Same channel config path the channel settings API uses.
             self.channels.patch_platform_channel(
@@ -257,45 +355,22 @@ class ChannelBotsService:
             self.channels.update_group_control(
                 bot_id, channel, daily_limit=config["daily_limit"]
             )
-        if not enabled:
-            return
-        group = record.get("group")
-        bound_id = ""
-        group_name = ""
-        if isinstance(group, Mapping):
-            bound_id = str(group.get("id") or "").strip()
-            group_name = str(group.get("name") or "").strip()
-        if bound_id:
-            self.channels.update_group_control(
-                bot_id, channel, group_access="approval"
-            )
-            self.channels.bind_bot_group(bot_id, channel, bound_id, group_name)
-        else:
-            self.channels.unbind_bot_group(bot_id, channel)
-            self.channels.update_group_control(
-                bot_id, channel, group_access="open"
-            )
+        if enabled:
+            self.channels.update_group_control(bot_id, channel, group_access="open")
 
     # -- credentials ------------------------------------------------------
 
-    def _credential_masked(self, profile: Path, channel: str) -> tuple[bool, str | None]:
+    def _credential_masked(self, profile: Path, channel: str) -> tuple[bool, str]:
         entry = get_platform(channel)
         if entry is None:
-            return False, None
+            return False, ""
         env = self.channels.repository.env(profile)
         in_memory = control_channel_credentials.values_for_profile(Path(profile).name)
-        present = False
-        masked: str | None = None
         for item in entry.secret_credentials:
-            value = str(
-                in_memory.get(item.env) or env.get(item.env) or ""
-            ).strip()
-            if not value:
-                continue
-            present = True
-            if masked is None:
-                masked = control_channel_credentials.mask_secret(value)
-        return present, masked
+            value = str(in_memory.get(item.env) or env.get(item.env) or "").strip()
+            if value:
+                return True, control_channel_credentials.mask_secret(value) or ""
+        return False, ""
 
     # -- DTO --------------------------------------------------------------
 
@@ -303,101 +378,81 @@ class ChannelBotsService:
         channel = self._channel_of(record)
         bot_id = Path(profile).name
         config = _normalized_config(record.get("config"))
+        present, key_masked = self._credential_masked(profile, channel)
         if config.get("daily_limit") is None:
             try:
                 config["daily_limit"] = self.channels._group_limit(profile, channel)
             except Exception:
                 config["daily_limit"] = DEFAULT_GROUP_DAILY_LIMIT
-        present, masked = self._credential_masked(profile, channel)
-        group = record.get("group") if isinstance(record.get("group"), Mapping) else None
+        last_test = record.get("last_test")
+        get_me = last_test.get("get_me") if isinstance(last_test, Mapping) else None
+        get_me_ok = isinstance(get_me, Mapping) and get_me.get("ok") is True
+        failed = isinstance(get_me, Mapping) and get_me.get("ok") is False
+        checked_at = (
+            _timestamp(last_test.get("checked_at"))
+            if isinstance(last_test, Mapping)
+            else ""
+        )
+        gateway_connected = False
         try:
-            approved, pending = self.channels.bot_group_state(bot_id, channel)
+            gateway_connected = (
+                str(
+                    self.channels._bot_channel_state(
+                        profile,
+                        self.channels.repository.config(profile),
+                        self.channels._gateway_state(),
+                        channel,
+                    ).get("status")
+                    or ""
+                )
+                == "connected"
+            )
         except Exception:
-            approved, pending = None, []
-        if group is not None and approved is not None and approved.get("id") == group.get("id"):
-            group = {**group, **approved}
+            gateway_connected = False
+        connected = bool(present and not failed and (gateway_connected or get_me_ok))
+        if not present:
+            connection = {"state": "needs_token", "error": None}
+        elif failed:
+            reason = str(get_me.get("error") or "token_rejected")
+            if reason not in {"token_rejected", "platform_unreachable"}:
+                reason = "token_rejected"
+            connection = {"state": "error", "error": reason}
+        elif connected:
+            connection = {"state": "connected", "error": None}
+        else:
+            connection = {"state": "connecting", "error": None}
         ready = {
             "channel": bool(present),
             "prompt": bool(str(config.get("prompt") or "").strip()),
-            "filters": bool(config.get("scope") and config.get("block")),
+            "filters": bool(
+                config["filters"]["scope"] and config["filters"]["block"]
+            ),
         }
         return {
             "id": bot_id,
             "name": str(record.get("name") or bot_id),
-            "channel": channel,
+            "channel": _v2_channel(channel),
             "status": self._status_of(record),
-            "connection": self._connection(profile, record, channel, present, masked),
-            "group": group,
-            "pending_groups": pending,
-            "config": config,
+            "connected": connected,
+            "group": None,
+            "key_masked": key_masked,
+            "webhook_url": "",
+            "checked_at": checked_at,
+            "team_id": str(record.get("team_id") or ""),
+            "prompt": str(config.get("prompt") or ""),
+            "tone": str(config.get("tone") or _DEFAULT_TONE),
+            "rules": list(config.get("rules") or []),
+            "filters": dict(config.get("filters") or {}),
+            "workflow_ids": list(config.get("workflow_ids") or []),
+            "approval_workflow_ids": list(config.get("approval_workflow_ids") or []),
+            "skills": list(config.get("skills") or []),
+            "tools": list(config.get("tools") or []),
+            "context": _context(config.get("context")),
+            "daily_limit": int(config.get("daily_limit") or DEFAULT_GROUP_DAILY_LIMIT),
             "ready": ready,
+            "connection": connection,
             "created_at": _timestamp(record.get("created_at")),
             "updated_at": _timestamp(record.get("updated_at")),
-        }
-
-    def _connection(
-        self,
-        profile: Path,
-        record: Mapping[str, Any],
-        channel: str,
-        present: bool,
-        masked: str | None,
-    ) -> dict[str, Any]:
-        if not present:
-            return {
-                "state": "needs_token",
-                "credential_masked": None,
-                "error": None,
-                "checked_at": None,
-            }
-        last_test = record.get("last_test")
-        get_me = last_test.get("get_me") if isinstance(last_test, Mapping) else None
-        checked_at = (
-            _timestamp(last_test.get("checked_at"))
-            if isinstance(last_test, Mapping)
-            else None
-        )
-        if isinstance(get_me, Mapping) and get_me.get("ok") is False:
-            reason = str(get_me.get("error") or "")
-            if reason not in {"token_rejected", "platform_unreachable"}:
-                reason = "token_rejected"
-            return {
-                "state": "error",
-                "credential_masked": masked,
-                "error": reason,
-                "checked_at": checked_at,
-            }
-        try:
-            state = self.channels._bot_channel_state(
-                profile,
-                self.channels.repository.config(profile),
-                self.channels._gateway_state(),
-                channel,
-            )
-            status = str(state.get("status") or "")
-        except Exception:
-            status = ""
-        if status == "connected":
-            return {
-                "state": "connected",
-                "credential_masked": masked,
-                "error": None,
-                "checked_at": checked_at or iso(),
-            }
-        return {
-            "state": "connecting",
-            "credential_masked": masked,
-            "error": None,
-            "checked_at": checked_at or iso(),
-        }
-
-    def _readiness(self, profile: Path, record: Mapping[str, Any], channel: str) -> dict:
-        present, _ = self._credential_masked(profile, channel)
-        config = _normalized_config(record.get("config"))
-        return {
-            "channel": bool(present),
-            "prompt": bool(str(config.get("prompt") or "").strip()),
-            "filters": bool(config.get("scope") and config.get("block")),
         }
 
     # -- operations -------------------------------------------------------
@@ -419,14 +474,15 @@ class ChannelBotsService:
         return {"items": items}
 
     def create_bot(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        channel = str(body.get("channel") or "").strip()
-        if channel not in SUPPORTED_CHANNELS:
+        channel = _internal_channel(body.get("channel"))
+        if channel is None:
             raise ServiceError(
                 "unsupported channel", status=422, code="unsupported_channel"
             )
         name = " ".join(str(body.get("name") or "").split())
         if not name:
             raise ServiceError("name is required", status=422, code="invalid_agent_name")
+        config = _normalized_config(body)
         created = self.platform.create_agent({"display_name": name})
         bot_id = str(created.get("id") or "")
         if not bot_id:
@@ -439,13 +495,12 @@ class ChannelBotsService:
         self._ensure_workspace_cwd(bot_id, profile)
         now = time.time()
         record = {
-            "schema_version": 1,
+            "schema_version": 2,
             "name": name,
             "channel": channel,
             "status": "draft",
-            "group": None,
-            "pending_groups": [],
-            "config": default_config(),
+            "team_id": str(body.get("team_id") or "").strip(),
+            "config": config,
             "created_at": now,
             "updated_at": now,
         }
@@ -461,42 +516,67 @@ class ChannelBotsService:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         changed_config = False
+        if "channel" in body and body.get("channel") is not None:
+            requested = _internal_channel(body.get("channel"))
+            if requested is None:
+                raise ServiceError(
+                    "unsupported channel", status=422, code="unsupported_channel"
+                )
+            if requested != channel:
+                raise ServiceError(
+                    "channel cannot be changed", status=422, code="invalid_channel"
+                )
         if "name" in body and body.get("name") is not None:
             name = " ".join(str(body.get("name")).split())
             record["name"] = name
             self.platform.update_agent_metadata(bot_id, {"display_name": name})
-        patch = body.get("config")
-        if isinstance(patch, Mapping):
-            config = _normalized_config(record.get("config"))
-            if "skills" in patch:
-                self._validate_skills(bot_id, list(patch.get("skills") or []))
-            if "tools" in patch:
-                self._validate_tools(list(patch.get("tools") or []))
-            for key, value in patch.items():
-                if value is None or key not in config:
-                    continue
-                config[key] = value
-            if "daily_limit" in patch:
+        if "team_id" in body and body.get("team_id") is not None:
+            record["team_id"] = str(body.get("team_id")).strip()
+        config = _normalized_config(record.get("config"))
+        for key in (
+            "prompt",
+            "tone",
+            "rules",
+            "filters",
+            "workflow_ids",
+            "approval_workflow_ids",
+            "skills",
+            "tools",
+            "context",
+            "daily_limit",
+        ):
+            if key not in body or body.get(key) is None:
+                continue
+            if key == "filters":
+                filters = dict(config["filters"])
+                for name, value in dict(body.get("filters") or {}).items():
+                    if value is not None:
+                        filters[name] = value
+                config["filters"] = _normalized_config({"filters": filters})["filters"]
+            elif key == "context":
+                config["context"] = _context(body.get("context"))
+            elif key == "daily_limit":
                 config["daily_limit"] = self.channels._group_daily_limit(
-                    patch.get("daily_limit")
+                    body.get("daily_limit")
                 )
-            record["config"] = config
+            else:
+                config[key] = body.get(key)
             changed_config = True
-        if changed_config or "name" in body:
-            if isinstance(patch, Mapping) and "skills" in patch:
-                self._apply_skills(bot_id, list(patch.get("skills") or []))
-            if isinstance(patch, Mapping) and "tools" in patch:
+        config = _normalized_config(config)
+        if changed_config:
+            self._validate_skills(bot_id, list(config.get("skills") or []))
+            self._validate_tools(list(config.get("tools") or []))
+            record["config"] = config
+            if "skills" in body:
+                self._apply_skills(bot_id, list(config.get("skills") or []))
+            if "tools" in body:
                 self.platform.update_agent_config(
-                    bot_id, {"config": {"toolsets": list(patch.get("tools") or [])}}
+                    bot_id, {"config": {"toolsets": list(config.get("tools") or [])}}
                 )
             self._write_prompt(bot_id, record)
-        if (
-            isinstance(patch, Mapping)
-            and "daily_limit" in patch
-            and self._status_of(record) == "active"
-        ):
+        if "daily_limit" in body and self._status_of(record) == "active":
             self.channels.update_group_control(
-                bot_id, channel, daily_limit=record["config"]["daily_limit"]
+                bot_id, channel, daily_limit=config["daily_limit"]
             )
         status = body.get("status")
         if status is not None:
@@ -515,12 +595,21 @@ class ChannelBotsService:
                         code="channel_bot_not_ready",
                     )
             record["status"] = status
-            self._apply_access(
-                bot_id, channel, record, enabled=status == "active"
-            )
+            self._apply_access(bot_id, channel, record, enabled=status == "active")
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
+
+    def _readiness(self, profile: Path, record: Mapping[str, Any], channel: str) -> dict:
+        present, _ = self._credential_masked(profile, channel)
+        config = _normalized_config(record.get("config"))
+        return {
+            "channel": bool(present),
+            "prompt": bool(str(config.get("prompt") or "").strip()),
+            "filters": bool(
+                config["filters"]["scope"] and config["filters"]["block"]
+            ),
+        }
 
     def delete_bot(self, bot_id: str) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
@@ -530,19 +619,35 @@ class ChannelBotsService:
         self.platform.delete_agent(bot_id)
         return {"deleted": True, "id": bot_id}
 
-    def put_credential(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def put_credential(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
-        fields = body.get("fields")
-        if not isinstance(fields, Mapping) or not fields:
+        key = str(body.get("key") or "").strip()
+        if not key:
             raise ServiceError(
-                "credential fields are required",
+                "credential key is required",
                 status=422,
-                code="invalid_credential_fields",
+                code="invalid_credential_key",
             )
-        self.channels.store_platform_credentials(bot_id, channel, fields)
-        # A new credential invalidates the previous getMe verdict.
-        record.pop("last_test", None)
+        self.channels.store_platform_credentials(
+            bot_id, channel, {"bot_token": key}
+        )
+        entry = get_platform(channel)
+        env_name = (
+            entry.secret_credentials[0].env
+            if entry is not None and entry.secret_credentials
+            else ""
+        )
+        token = (
+            str(self.channels._read_bot_token(profile, channel, env_name) or "")
+            if env_name
+            else key
+        ) or key
+        ok, username, _message, reason = await self._get_me(channel, token)
+        record["last_test"] = {
+            "checked_at": time.time(),
+            "get_me": {"ok": ok, "error": reason},
+        }
         if self._status_of(record) == "active":
             self._apply_access(bot_id, channel, record, enabled=True)
         record["updated_at"] = time.time()
@@ -560,49 +665,151 @@ class ChannelBotsService:
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
 
-    def bind_group(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    def activity(self, bot_id: str, cursor: str | None = None) -> dict[str, Any]:
+        """Return today's newest-first channel history events (never 500)."""
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
-        approved, _ = self.channels.bot_group_state(bot_id, channel)
-        if approved is not None or isinstance(record.get("group"), Mapping):
-            raise ServiceError(
-                "a group is already bound; leave it first",
-                status=409,
-                code="channel_bot_group_bound",
-            )
-        group_id = str(body.get("group_id") or "").strip()
-        if not matches_id_pattern(channel, group_id):
-            raise ServiceError(
-                "group_id is invalid", status=422, code="invalid_group_id"
-            )
-        name = ""
-        _, pending = self.channels.bot_group_state(bot_id, channel)
-        for item in pending:
-            if item.get("id") == group_id:
-                name = str(item.get("name") or "")
-                break
-        group_record = {"id": group_id, "name": name, "member_count": None}
-        if self._status_of(record) == "active":
-            self.channels.update_group_control(
-                bot_id, channel, group_access="approval"
-            )
-            group_record = self.channels.bind_bot_group(
-                bot_id, channel, group_id, name
-            )
-        record["group"] = group_record
-        record["updated_at"] = time.time()
-        self._write_bot(profile, record)
-        return self._bot_dto(profile, record)
+        try:
+            items = self._activity_items(profile, channel)
+        except Exception:
+            items = []
+        try:
+            offset = max(0, int(str(cursor or "0")))
+        except (TypeError, ValueError):
+            offset = 0
+        page = items[offset : offset + _ACTIVITY_PAGE]
+        next_cursor = (
+            str(offset + len(page)) if offset + len(page) < len(items) else ""
+        )
+        return {"items": page, "next_cursor": next_cursor}
 
-    def leave_group(self, bot_id: str) -> dict[str, Any]:
+    def _activity_items(self, profile: Path, channel: str) -> list[dict[str, Any]]:
+        today = _day_key()
+        events: list[tuple[float, dict[str, Any]]] = []
+
+        def add(moment: float, actor: str, kind: str, text: str) -> None:
+            if _day_key(moment) != today:
+                return
+            events.append(
+                (
+                    moment,
+                    {
+                        "at": _timestamp(moment),
+                        "actor": _text(actor),
+                        "kind": kind,
+                        "text": text if kind == "blocked" else _text(text, _MAX_ACTIVITY_TEXT),
+                    },
+                )
+            )
+
+        if channel == "zalo_bot":
+            try:
+                chats = self.channels.repository.bot_history_chats(profile)
+            except Exception:
+                chats = []
+            for chat in chats:
+                try:
+                    records = self.channels.repository.bot_history(
+                        profile, chat.get("chat_id"), limit=2000
+                    )
+                except Exception:
+                    continue
+                pending: dict[str, Any] | None = None
+                for record in records:
+                    direction = str(record.get("direction") or "").strip().lower()
+                    if direction == "in":
+                        pending = record
+                        continue
+                    if direction != "out" or pending is None:
+                        continue
+                    try:
+                        moment = float(pending.get("ts"))
+                    except (TypeError, ValueError):
+                        pending = None
+                        continue
+                    actor = str(
+                        pending.get("sender_name") or pending.get("sender_id") or ""
+                    )
+                    text = str(record.get("text") or "")
+                    if _is_limit_notice(text):
+                        add(moment, actor, "blocked", "")
+                    elif text and text.strip() != "NO_REPLY":
+                        add(moment, actor, "reply", text)
+                    pending = None
+        else:
+            database = None
+            sessions: list[dict[str, Any]] = []
+            state_path = Path(profile) / "state.db"
+            if state_path.is_file() and not state_path.is_symlink():
+                try:
+                    from hermes_state import SessionDB
+
+                    database = SessionDB(db_path=state_path)
+                    sessions = database.list_sessions_rich(
+                        source=channel,
+                        limit=50,
+                        order_by_last_active=True,
+                        include_archived=True,
+                    )
+                except Exception:
+                    sessions = []
+                    database = None
+            if database is not None:
+                for session in sessions:
+                    try:
+                        messages = database.get_messages(
+                            str(session.get("id") or ""), limit=500, latest=True
+                        )
+                    except Exception:
+                        continue
+                    pending = None
+                    for message in messages:
+                        role = str(message.get("role") or "")
+                        if role == "user":
+                            pending = message
+                            continue
+                        if role != "assistant" or pending is None:
+                            continue
+                        try:
+                            moment = float(pending.get("timestamp"))
+                        except (TypeError, ValueError):
+                            pending = None
+                            continue
+                        metadata = pending.get("display_metadata")
+                        metadata = metadata if isinstance(metadata, Mapping) else {}
+                        actor = str(
+                            metadata.get("sender_name")
+                            or metadata.get("user_name")
+                            or metadata.get("sender_id")
+                            or metadata.get("user_id")
+                            or ""
+                        )
+                        text = _message_text(message.get("content"))
+                        if _is_limit_notice(text):
+                            add(moment, actor, "blocked", "")
+                        elif text and text.strip() != "NO_REPLY":
+                            add(moment, actor, "reply", text)
+                        pending = None
+        events.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in events[:_MAX_ACTIVITY_ITEMS]]
+
+    async def chat(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
-        channel = self._channel_of(record)
-        self.channels.unbind_bot_group(bot_id, channel)
-        self.channels.update_group_control(bot_id, channel, group_access="open")
-        record["group"] = None
-        record["updated_at"] = time.time()
-        self._write_bot(profile, record)
-        return self._bot_dto(profile, record)
+        config = _normalized_config(record.get("config"))
+        if not str(config.get("prompt") or "").strip():
+            raise ServiceError(
+                "channel bot prompt is required",
+                status=409,
+                code="channel_bot_not_ready",
+            )
+        self._write_prompt(bot_id, record)
+        result = await self.platform.agents.chat(
+            bot_id, {"message": str(body.get("content") or "")}
+        )
+        return {
+            "content": str(result.get("response") or "").strip(),
+            "source": "test",
+        }
 
     async def test_bot(self, bot_id: str) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
@@ -635,18 +842,6 @@ class ChannelBotsService:
         }
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
-        access = self.channels.bot_group_access(bot_id, channel)
-        checks.append(
-            {
-                "id": "group",
-                "ok": True,
-                "message": (
-                    "A group is bound; only that group is served"
-                    if access == "approval"
-                    else "No group bound; open to all groups and DMs"
-                ),
-            }
-        )
         result: dict[str, Any] = {"ok": all(item["ok"] for item in checks), "checks": checks}
         if username:
             result["bot_username"] = username

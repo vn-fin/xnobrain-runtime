@@ -1,4 +1,4 @@
-"""Channel bot dashboard contracts (one organization channel per agent)."""
+"""Channel bot dashboard contracts (v2 shape; one organization channel per agent)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-ChannelBotChannel = Literal["telegram", "zalo_bot"]
 ChannelBotStatus = Literal["draft", "active", "paused"]
-ChannelBotLanguage = Literal["auto", "vi", "en"]
-ChannelBotRefusal = Literal["refuse", "forward", "silent"]
+_MAX_CONTEXT_ITEMS = 50
 
 
-def _bounded_list(value: Any, *, limit: int, item_length: int = 200) -> list[str]:
+def _bounded_list(value: Any, *, limit: int = 100, item_length: int = 200) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, (list, tuple)):
@@ -31,11 +29,68 @@ def _bounded_list(value: Any, *, limit: int, item_length: int = 200) -> list[str
     return result
 
 
+class ChannelBotFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: list[str] = Field(default_factory=list)
+    block: list[str] = Field(default_factory=list)
+    action: str = Field(default="", max_length=200)
+    forward_to: str = Field(default="", max_length=200)
+    refuse: str = Field(default="", max_length=1000)
+
+    @field_validator("scope", "block")
+    @classmethod
+    def _lists(cls, value: list[str]) -> list[str]:
+        return _bounded_list(value, limit=100)
+
+    @field_validator("action", "forward_to", "refuse")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        return str(value or "").strip()
+
+
+class ChannelBotContextItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=1000)
+
+    @field_validator("name", "note")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        return " ".join(str(value or "").split())
+
+
+class ChannelBotContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    members: list[ChannelBotContextItem] = Field(default_factory=list)
+    products: list[ChannelBotContextItem] = Field(default_factory=list)
+    files: list[ChannelBotContextItem] = Field(default_factory=list)
+
+    @field_validator("members", "products", "files")
+    @classmethod
+    def _items(cls, value: list[ChannelBotContextItem]):
+        if len(value) > _MAX_CONTEXT_ITEMS:
+            raise ValueError("too many context items")
+        return value
+
+
 class ChannelBotCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=120)
-    channel: ChannelBotChannel
+    channel: str = Field(min_length=1, max_length=32)
+    team_id: str = Field(default="", max_length=200)
+    prompt: str = Field(default="", max_length=8000)
+    tone: str = Field(default="Thân thiện, chuyên nghiệp", max_length=200)
+    rules: list[str] = Field(default_factory=list)
+    filters: ChannelBotFilters = Field(default_factory=ChannelBotFilters)
+    workflow_ids: list[str] = Field(default_factory=list)
+    approval_workflow_ids: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+    context: ChannelBotContext = Field(default_factory=ChannelBotContext)
 
     @field_validator("name")
     @classmethod
@@ -45,56 +100,35 @@ class ChannelBotCreate(BaseModel):
             raise ValueError("name is required")
         return text
 
-
-class ChannelBotConfigPatch(BaseModel):
-    """Partial channel bot config; omitted fields keep their stored value."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    prompt: str | None = Field(default=None, max_length=8000)
-    tone: str | None = Field(default=None, max_length=200)
-    language: ChannelBotLanguage | None = None
-    rules: list[str] | None = None
-    scope: list[str] | None = None
-    block: list[str] | None = None
-    refusal_action: ChannelBotRefusal | None = None
-    forward_to: str | None = Field(default=None, max_length=200)
-    refusal_text: str | None = Field(default=None, max_length=1000)
-    skills: list[str] | None = None
-    tools: list[str] | None = None
-    workflow_ids: list[str] | None = None
-    approval_workflow_ids: list[str] | None = None
-    daily_limit: int | None = Field(default=None, ge=0, le=1000)
-
-    @field_validator(
-        "rules",
-        "scope",
-        "block",
-        "skills",
-        "tools",
-        "workflow_ids",
-        "approval_workflow_ids",
-    )
+    @field_validator("rules", "workflow_ids", "approval_workflow_ids", "skills", "tools")
     @classmethod
-    def _lists(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
+    def _lists(cls, value: list[str]) -> list[str]:
         return _bounded_list(value, limit=100)
 
-    @field_validator("prompt", "tone", "forward_to", "refusal_text")
+    @field_validator("prompt", "tone", "team_id")
     @classmethod
-    def _text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return str(value).strip()
+    def _text(cls, value: str) -> str:
+        return str(value or "").strip()
 
 
 class ChannelBotPatch(BaseModel):
+    """Any subset of the create body plus a lifecycle status."""
+
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    channel: str | None = Field(default=None, max_length=32)
+    team_id: str | None = Field(default=None, max_length=200)
     status: ChannelBotStatus | None = None
-    config: ChannelBotConfigPatch | None = None
+    prompt: str | None = Field(default=None, max_length=8000)
+    tone: str | None = Field(default=None, max_length=200)
+    rules: list[str] | None = None
+    filters: ChannelBotFilters | None = None
+    workflow_ids: list[str] | None = None
+    approval_workflow_ids: list[str] | None = None
+    skills: list[str] | None = None
+    tools: list[str] | None = None
+    context: ChannelBotContext | None = None
 
     @field_validator("name")
     @classmethod
@@ -106,26 +140,44 @@ class ChannelBotPatch(BaseModel):
             raise ValueError("name is required")
         return text
 
+    @field_validator("rules", "workflow_ids", "approval_workflow_ids", "skills", "tools")
+    @classmethod
+    def _lists(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _bounded_list(value, limit=100)
+
+    @field_validator("prompt", "tone", "team_id")
+    @classmethod
+    def _text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return str(value).strip()
+
 
 class ChannelBotCredentialPut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    fields: dict[str, str] = Field(min_length=1, max_length=8)
+    key: str = Field(min_length=1, max_length=4096)
 
-    @field_validator("fields")
+    @field_validator("key")
     @classmethod
-    def _fields(cls, value: dict[str, str]) -> dict[str, str]:
-        cleaned: dict[str, str] = {}
-        for key, entry in value.items():
-            name = str(key or "").strip()
-            text = str(entry or "")
-            if not name or not text or len(text.encode("utf-8")) > 4096:
-                raise ValueError("credential field is invalid")
-            cleaned[name] = text
-        return cleaned
+    def _key(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("key is required")
+        return text
 
 
-class ChannelBotGroupRequest(BaseModel):
+class ChannelBotChat(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    group_id: str = Field(min_length=1, max_length=64)
+    content: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("content")
+    @classmethod
+    def _content(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("content is required")
+        return text
