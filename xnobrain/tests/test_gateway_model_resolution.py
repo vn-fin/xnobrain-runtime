@@ -22,10 +22,13 @@ class _FakeRouter:
     def __init__(self, model="ocg/deepseek-v4.1-flash", candidates=None):
         self.model = model
         self.candidates = list(candidates or [model])
+        self.decisions = {}
         self.calls = []
 
     async def resolve_blend_route(self, name, message="", **kwargs):
         self.calls.append((name, message))
+        if name in self.decisions:
+            return self.decisions[name]
         return {"model": self.model, "candidates": list(self.candidates)}
 
 
@@ -214,6 +217,38 @@ class GatewayModelResolutionTests(unittest.TestCase):
             ["ocg/second", "ocg/third"],
         )
 
+    def test_named_blend_resolves_with_ordered_fallbacks(self):
+        self.router.model = "ocg/blend-selected"
+        self.router.candidates = ["ocg/blend-selected", "ocg/blend-second", "ocg/blend-third"]
+        runner = self.install(SimpleNamespace(platforms={}), "duo", with_agent=True)
+
+        model, _ = runner._resolve_session_agent_runtime(
+            source=self.source(), session_key="session-1", user_config={}
+        )
+        agent, guard = self.build_agent(model)
+
+        self.assertEqual(model, "ocg/blend-selected")
+        self.assertEqual(self.router.calls, [("duo", "")])
+        guard.assert_called_once_with(agent)
+        self.assertEqual(
+            [entry["model"] for entry in agent._fallback_chain],
+            ["ocg/blend-second", "ocg/blend-third"],
+        )
+
+    def test_unknown_blend_name_stays_unchanged_without_fallbacks(self):
+        self.router.decisions["not-a-blend"] = None
+        runner = self.install(SimpleNamespace(platforms={}), "not-a-blend", with_agent=True)
+
+        model, _ = runner._resolve_session_agent_runtime(
+            source=self.source(), session_key="session-1", user_config={}
+        )
+        agent, guard = self.build_agent(model)
+
+        self.assertEqual(model, "not-a-blend")
+        self.assertEqual(self.router.calls, [("not-a-blend", "")])
+        guard.assert_not_called()
+        self.assertEqual(getattr(agent, "_fallback_chain", []), [])
+
     def test_explicit_model_gets_no_fallback_chain(self):
         runner = self.install(SimpleNamespace(platforms={}), "anthropic/claude", with_agent=True)
 
@@ -223,6 +258,7 @@ class GatewayModelResolutionTests(unittest.TestCase):
         agent, guard = self.build_agent(model)
 
         guard.assert_not_called()
+        self.assertEqual(self.router.calls, [])
         self.assertEqual(getattr(agent, "_fallback_chain", []), [])
 
     def test_platform_extra_model_gets_no_auto_fallbacks(self):

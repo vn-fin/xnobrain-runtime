@@ -34,11 +34,12 @@ _LOGGER = logging.getLogger(__name__)
 _DELEGATED_PLATFORMS = set(platform_ids())
 _TYPING_INTERVAL_SECONDS = 4.0
 _AUTO_MODEL_TIMEOUT_SECONDS = 30.0
-# One pending Auto decision per turn/thread. The gateway builds its AIAgent
-# after resolving the turn model, so the init hook consumes this before any
-# other agent construction can see it. ContextVars keep concurrent turns apart.
-_GATEWAY_AUTO_FALLBACKS: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar(
-    "gateway_auto_fallbacks", default=None
+# One pending Auto/blend decision per turn/thread. The gateway builds its
+# AIAgent after resolving the turn model, so the init hook consumes this before
+# any other agent construction can see it. ContextVars keep concurrent turns
+# from sharing fallback candidates.
+_GATEWAY_ROUTE_FALLBACKS: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar(
+    "gateway_route_fallbacks", default=None
 )
 # The HTTP call must outlive the run's own bounded session timeout. Once the
 # Runtime may have accepted a turn, the gateway never starts a native second
@@ -340,46 +341,61 @@ def _run_gateway_router(awaitable):
     return values[0] if values else None
 
 
-def _record_gateway_auto_fallbacks(model, decision):
-    """Remember the Auto decision's alternates for the next agent construction."""
+def _record_gateway_route_fallbacks(model, decision):
+    """Remember the route decision's alternates for the next agent construction."""
     selected = str(model or "").strip()
     candidates = [
         str(candidate).strip()
         for candidate in (decision.get("candidates") if isinstance(decision, Mapping) else []) or []
         if str(candidate).strip()
     ]
-    _GATEWAY_AUTO_FALLBACKS.set(
+    _GATEWAY_ROUTE_FALLBACKS.set(
         (selected, tuple(candidate for candidate in candidates if candidate != selected))
     )
 
 
-def _take_gateway_auto_fallbacks(model):
-    """Consume this turn's Auto alternates, but only for the selected model."""
-    recorded = _GATEWAY_AUTO_FALLBACKS.get()
-    _GATEWAY_AUTO_FALLBACKS.set(None)
+def _take_gateway_route_fallbacks(model):
+    """Consume this turn's route alternates, only for the selected model."""
+    recorded = _GATEWAY_ROUTE_FALLBACKS.get()
+    _GATEWAY_ROUTE_FALLBACKS.set(None)
     if recorded is None or recorded[0] != str(model or "").strip():
         return ()
     return recorded[1]
 
 
 def _concrete_gateway_model(model):
-    """Resolve Auto exactly as chat and cron do, before an inference request."""
+    """Resolve Auto or a runtime-owned blend before an inference request."""
     name = str(model or "").strip()
-    if name != LLM_ROUTER_DEFAULT_MODEL:
-        # An explicit Brain/channel model must never inherit an Auto chain.
-        _GATEWAY_AUTO_FALLBACKS.set(None)
+    if not name:
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
         return model
-    decision = _run_gateway_router(
-        _gateway_model_router().resolve_blend_route(LLM_ROUTER_DEFAULT_MODEL, "")
-    )
-    selected = str(decision.get("model") or "").strip() if isinstance(decision, Mapping) else ""
+    if name == LLM_ROUTER_DEFAULT_MODEL:
+        decision = _run_gateway_router(_gateway_model_router().resolve_blend_route(name, ""))
+        selected = str(decision.get("model") or "").strip() if isinstance(decision, Mapping) else ""
+        if not selected:
+            raise LLMRouterAPIError(
+                "no model is available for auto",
+                code="provider_connection_required",
+                status=409,
+            )
+        _record_gateway_route_fallbacks(selected, decision)
+        return selected
+    if "/" in name:
+        # An explicit provider/model must never be looked up as a blend.
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+
+    # Cron's rule: a non-empty name without "/" may be a runtime-owned blend.
+    # resolve_blend_route returns None for anything that is not a saved blend.
+    decision = _run_gateway_router(_gateway_model_router().resolve_blend_route(name, ""))
+    if not isinstance(decision, Mapping):
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+    selected = str(decision.get("model") or "").strip()
     if not selected:
-        raise LLMRouterAPIError(
-            "no model is available for auto",
-            code="provider_connection_required",
-            status=409,
-        )
-    _record_gateway_auto_fallbacks(selected, decision)
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+    _record_gateway_route_fallbacks(selected, decision)
     return selected
 
 
@@ -475,12 +491,12 @@ def install_gateway_turns():
                 provider="custom:xnobrain",
             )
         original_init(agent, *args, **kwargs)
-        fallback_models = _take_gateway_auto_fallbacks(
+        fallback_models = _take_gateway_route_fallbacks(
             kwargs.get("model") or getattr(agent, "model", "")
         )
         if fallback_models:
-            # Auto resolved to one candidate; keep the others as Hermes native
-            # fallbacks, exactly as chat and cron do for a runtime-owned blend.
+            # Auto or a runtime-owned blend resolved to one candidate; keep the
+            # others as Hermes native fallbacks, exactly as chat and cron do.
             from .conversation_runner import ConversationRunnerMixin
 
             if binding is None:
