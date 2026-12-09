@@ -1346,7 +1346,7 @@ _GROUP_OPEN_RECORD_STATE: dict[tuple[str, str, str], float] = {}
 def _seen_group_name(source) -> str:
     """Return the group title an event source carries, when it carries one."""
     platform = _source_platform(source)
-    if platform == "zalo":
+    if platform in {"zalo", "telegram"}:
         return " ".join(str(getattr(source, "chat_name", "") or "").split())[:100]
     if platform == "discord":
         server = str(getattr(source, "chat_name", "") or "").split(" / ", 1)[0]

@@ -125,3 +125,15 @@ class ProfileSystemPromptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeenGroupNameTests(unittest.TestCase):
+    def test_telegram_group_title_is_recorded(self):
+        source = SimpleNamespace(
+            platform=SimpleNamespace(value="telegram"), chat_name="  Test   brain "
+        )
+        self.assertEqual(gateway_cli._seen_group_name(source), "Test brain")
+
+    def test_unknown_platform_has_no_name(self):
+        source = SimpleNamespace(platform=SimpleNamespace(value="slack"), chat_name="x")
+        self.assertEqual(gateway_cli._seen_group_name(source), "")
