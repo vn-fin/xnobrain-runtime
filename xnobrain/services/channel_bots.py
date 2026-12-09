@@ -273,7 +273,7 @@ class ChannelBotsService:
             "name": str(record.get("name") or bot_id),
             "channel": channel,
             "status": self._status_of(record),
-            "connection": self._connection(profile, channel, present, masked),
+            "connection": self._connection(profile, record, channel, present, masked),
             "group": group,
             "pending_groups": pending,
             "config": config,
@@ -285,6 +285,7 @@ class ChannelBotsService:
     def _connection(
         self,
         profile: Path,
+        record: Mapping[str, Any],
         channel: str,
         present: bool,
         masked: str | None,
@@ -296,8 +297,23 @@ class ChannelBotsService:
                 "error": None,
                 "checked_at": None,
             }
-        checked_at = iso()
-        error = None
+        last_test = record.get("last_test")
+        get_me = last_test.get("get_me") if isinstance(last_test, Mapping) else None
+        checked_at = (
+            _timestamp(last_test.get("checked_at"))
+            if isinstance(last_test, Mapping)
+            else None
+        )
+        if isinstance(get_me, Mapping) and get_me.get("ok") is False:
+            reason = str(get_me.get("error") or "")
+            if reason not in {"token_rejected", "platform_unreachable"}:
+                reason = "token_rejected"
+            return {
+                "state": "error",
+                "credential_masked": masked,
+                "error": reason,
+                "checked_at": checked_at,
+            }
         try:
             state = self.channels._bot_channel_state(
                 profile,
@@ -309,18 +325,17 @@ class ChannelBotsService:
         except Exception:
             status = ""
         if status == "connected":
-            connection = "connected"
-        elif status == "gateway_down":
-            connection, error = "error", "gateway_down"
-        elif status == "needs_token":
-            connection, error = "error", "credential_rejected"
-        else:
-            connection = "connecting"
+            return {
+                "state": "connected",
+                "credential_masked": masked,
+                "error": None,
+                "checked_at": checked_at or iso(),
+            }
         return {
-            "state": connection,
+            "state": "connecting",
             "credential_masked": masked,
-            "error": error,
-            "checked_at": checked_at,
+            "error": None,
+            "checked_at": checked_at or iso(),
         }
 
     def _readiness(self, profile: Path, record: Mapping[str, Any], channel: str) -> dict:
@@ -464,6 +479,8 @@ class ChannelBotsService:
                 code="invalid_credential_fields",
             )
         self.channels.store_platform_credentials(bot_id, channel, fields)
+        # A new credential invalidates the previous getMe verdict.
+        record.pop("last_test", None)
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -538,9 +555,17 @@ class ChannelBotsService:
             }
         ]
         username = None
+        get_me_result: dict[str, Any] | None = None
         if token:
-            ok, username, message = await self._get_me(channel, token)
+            ok, username, message, reason = await self._get_me(channel, token)
             checks.append({"id": "get_me", "ok": ok, "message": message})
+            get_me_result = {"ok": ok, "error": reason}
+        record["last_test"] = {
+            "checked_at": time.time(),
+            "get_me": get_me_result,
+        }
+        record["updated_at"] = time.time()
+        self._write_bot(profile, record)
         approved, _ = self.channels.bot_group_state(bot_id, channel)
         checks.append(
             {
@@ -555,7 +580,7 @@ class ChannelBotsService:
         return result
 
     @staticmethod
-    async def _get_me(channel: str, token: str) -> tuple[bool, str | None, str]:
+    async def _get_me(channel: str, token: str) -> tuple[bool, str | None, str, str]:
         """Call the platform getMe endpoint without logging the tokenized URL."""
         base = _TELEGRAM_GET_ME if channel == "telegram" else _ZALO_BOT_GET_ME
         url = base.format(token)
@@ -567,16 +592,16 @@ class ChannelBotsService:
             ) as client:
                 response = await client.post(url, json={})
         except Exception:
-            return False, None, "Platform did not answer"
+            return False, None, "Platform did not answer", "platform_unreachable"
         if response.status_code != 200:
-            return False, None, "Platform rejected the token"
+            return False, None, "Platform rejected the token", "token_rejected"
         try:
             body = response.json()
         except (ValueError, TypeError):
-            return False, None, "Platform returned an invalid response"
+            return False, None, "Platform returned an invalid response", "platform_unreachable"
         if not isinstance(body, dict) or body.get("ok") is not True:
-            return False, None, "Platform rejected the token"
+            return False, None, "Platform rejected the token", "token_rejected"
         result = body.get("result")
         result = result if isinstance(result, dict) else {}
         username = str(result.get("username") or result.get("name") or "").strip()
-        return True, (username[:64] or None), "Bot identity verified"
+        return True, (username[:64] or None), "Bot identity verified", ""

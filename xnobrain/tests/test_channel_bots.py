@@ -294,6 +294,58 @@ def test_channel_patch_falls_back_to_env_when_store_unconfigured(
     assert control.values == {}
 
 
+def test_failed_get_me_is_persisted_and_cleared_by_new_credential(
+    service, platform, monkeypatch
+):
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    service.create_bot({"name": "Bot Test Ket Noi", "channel": "telegram"})
+    bot_id = "bot-test-ket-noi"
+    service.put_credential(
+        bot_id, {"fields": {"bot_token": "123456:abcdefghijklmnop"}}
+    )
+
+    async def token_rejected(channel, token):
+        return False, None, "Platform rejected the token", "token_rejected"
+
+    monkeypatch.setattr(ChannelBotsService, "_get_me", staticmethod(token_rejected))
+    result = asyncio.run(service.test_bot(bot_id))
+    assert result["ok"] is False
+    failed = service.get_bot(bot_id)
+    assert failed["connection"]["state"] == "error"
+    assert failed["connection"]["error"] == "token_rejected"
+    assert failed["connection"]["checked_at"] is not None
+    stored = json.loads(
+        (platform.repository.profile_path(bot_id) / "channel_bot.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert stored["last_test"]["get_me"] == {"ok": False, "error": "token_rejected"}
+
+    # A fresh credential drops the stale verdict.
+    service.put_credential(
+        bot_id, {"fields": {"bot_token": "654321:ponmlkjihgfedcba"}}
+    )
+    cleared = service.get_bot(bot_id)
+    assert cleared["connection"]["state"] == "connecting"
+    assert cleared["connection"]["error"] is None
+    stored = json.loads(
+        (platform.repository.profile_path(bot_id) / "channel_bot.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "last_test" not in stored
+
+    async def unreachable(channel, token):
+        return False, None, "Platform did not answer", "platform_unreachable"
+
+    monkeypatch.setattr(ChannelBotsService, "_get_me", staticmethod(unreachable))
+    asyncio.run(service.test_bot(bot_id))
+    network_failure = service.get_bot(bot_id)
+    assert network_failure["connection"]["state"] == "error"
+    assert network_failure["connection"]["error"] == "platform_unreachable"
+
+
 def test_group_pending_entries_are_reported(service, platform, monkeypatch):
     control = _FakeControl()
     _patch_control(monkeypatch, control)
