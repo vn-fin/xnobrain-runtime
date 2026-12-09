@@ -57,6 +57,8 @@ _TOOL_LABELS = {
     "video_gen": "Tạo video",
     "computer_use": "Điều khiển máy",
     "context_engine": "Bộ nhớ ngữ cảnh",
+    "web": "Tìm trên web",
+    "x_search": "Tìm trên X",
 }
 
 
