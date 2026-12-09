@@ -93,7 +93,7 @@ _GROUP_SEEN_TIMEOUT_SECONDS = 5.0
 _SILENT_REPLY = "NO_REPLY"
 
 _GROUP_CACHE_LOCK = threading.RLock()
-_GROUP_APPROVED_CACHE: dict[str, tuple[int, int, frozenset[str], int]] = {}
+_GROUP_APPROVED_CACHE: dict[str, tuple[int, int, frozenset[str], int, str]] = {}
 _GROUP_SEEN_LOCK = threading.RLock()
 _GROUP_SEEN_STATE: dict[tuple[str, str, str], float] = {}
 _GROUP_LIMIT_NOTICE_LOCK = threading.RLock()
@@ -1048,30 +1048,33 @@ def _group_limit(value) -> int:
     return limit
 
 
-def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str], int]:
-    """Return (approved group IDs, daily limit) for one platform.
+def _read_group_state(
+    profile_home: Path, platform: str
+) -> tuple[frozenset[str], int, str]:
+    """Return (approved group IDs, daily limit, group access) for one platform.
 
     The cache is keyed by file path and platform, so a ``zalo_bot`` entry never
     authorizes the same ID on ``zalo``. Any read or parse failure fails closed:
-    no group is approved and the default limit is used.
+    no group is approved, the default limit is used, and access is ``approval``.
     """
     path = _group_state_path(profile_home)
     try:
         if path.is_symlink():
-            return frozenset(), _GROUP_DEFAULT_LIMIT
+            return frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
         stat = path.stat()
     except FileNotFoundError:
-        return frozenset(), _GROUP_DEFAULT_LIMIT
+        return frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
     except OSError:
-        return frozenset(), _GROUP_DEFAULT_LIMIT
+        return frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
     key = f"{path}\0{platform}"
     stamp = (int(stat.st_mtime_ns), int(stat.st_size))
     with _GROUP_CACHE_LOCK:
         cached = _GROUP_APPROVED_CACHE.get(key)
         if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
-            return cached[2], cached[3]
+            return cached[2], cached[3], cached[4]
     approved: frozenset[str] = frozenset()
     limit = _GROUP_DEFAULT_LIMIT
+    access = "approval"
     try:
         with path.open("r", encoding="utf-8") as file:
             value = json.load(file)
@@ -1079,6 +1082,9 @@ def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str]
         record = platforms.get(platform) if isinstance(platforms, dict) else None
         if isinstance(record, dict):
             limit = _group_limit(record.get("daily_limit"))
+            access = str(record.get("group_access") or "approval").strip().lower()
+            if access not in {"approval", "open"}:
+                access = "approval"
             groups = record.get("groups")
             if isinstance(groups, dict):
                 approved = frozenset(
@@ -1087,17 +1093,17 @@ def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str]
                     if isinstance(entry, dict) and entry.get("status") == "approved"
                 )
     except Exception:
-        approved, limit = frozenset(), _GROUP_DEFAULT_LIMIT
+        approved, limit, access = frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
     with _GROUP_CACHE_LOCK:
-        _GROUP_APPROVED_CACHE[key] = (stamp[0], stamp[1], approved, limit)
-    return approved, limit
+        _GROUP_APPROVED_CACHE[key] = (stamp[0], stamp[1], approved, limit, access)
+    return approved, limit, access
 
 
 def _group_is_approved(profile_home: Path, platform: str, group_id: str) -> bool:
     if not group_id:
         return False
-    approved, _ = _read_group_state(profile_home, platform)
-    return group_id in approved
+    approved, _, access = _read_group_state(profile_home, platform)
+    return access == "open" or group_id in approved
 
 
 def _source_chat_type(source) -> str:
@@ -1208,7 +1214,7 @@ def _group_limit_notice(profile_home: Path, platform: str, group_id: str, sender
         if key in _GROUP_LIMIT_NOTICE_STATE:
             return ""
         _GROUP_LIMIT_NOTICE_STATE[key] = now
-    _, limit = _read_group_state(profile_home, platform)
+    _, limit, _ = _read_group_state(profile_home, platform)
     return _GROUP_LIMIT_TEXT.format(limit=limit or _GROUP_DEFAULT_LIMIT)
 
 

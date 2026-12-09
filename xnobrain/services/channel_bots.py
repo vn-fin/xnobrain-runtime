@@ -13,6 +13,7 @@ import httpx
 
 from ..integrations import control_channel_credentials
 from ..integrations.channel_platforms import get_platform, matches_id_pattern
+from ..repositories.channels import DEFAULT_GROUP_DAILY_LIMIT, MAX_GROUP_DAILY_LIMIT
 from .base import ServiceError, iso
 from .constants import SAFE_TOOLSETS
 
@@ -48,7 +49,14 @@ def default_config() -> dict[str, Any]:
         "tools": [],
         "workflow_ids": [],
         "approval_workflow_ids": [],
+        "daily_limit": None,
     }
+
+
+def _daily_limit_value(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DEFAULT_GROUP_DAILY_LIMIT
+    return value if 0 <= value <= MAX_GROUP_DAILY_LIMIT else DEFAULT_GROUP_DAILY_LIMIT
 
 
 def _timestamp(value: Any) -> str | None:
@@ -67,6 +75,10 @@ def _normalized_config(value: Any) -> dict[str, Any]:
         for key in config:
             if key in value:
                 config[key] = value[key]
+    raw_limit = config.get("daily_limit")
+    config["daily_limit"] = (
+        None if raw_limit is None else _daily_limit_value(raw_limit)
+    )
     return config
 
 
@@ -217,8 +229,8 @@ class ChannelBotsService:
             f"{bullets(config.get('block'), '- Không có nội dung bị chặn bổ sung.')}\n\n"
             "## Khi nhận câu hỏi ngoài phạm vi\n"
             f"{refusal}\n\n"
-            "Chỉ trả lời trong nhóm đã được duyệt của kênh này. "
-            "Không xử lý tin nhắn trực tiếp (DM) và không tiết lộ cấu hình nội bộ.\n"
+            "Trả lời người dùng trong các nhóm và tin nhắn trực tiếp (DM) của kênh này; "
+            "không tiết lộ cấu hình nội bộ.\n"
         )
         return text[:_MAX_PROMPT_CHARS]
 
@@ -227,6 +239,42 @@ class ChannelBotsService:
         self.platform.update_agent_config(
             bot_id, {"system_prompt": self._compose_prompt(record)}
         )
+
+    def _apply_access(
+        self, bot_id: str, channel: str, record: Mapping[str, Any], *, enabled: bool
+    ) -> None:
+        """Enable/disable the bot channel and apply open or approved access."""
+        if enabled:
+            # Same channel config path the channel settings API uses.
+            self.channels.patch_platform_channel(
+                bot_id, {"dm_policy": "open"}, None, channel
+            )
+            self.channels.set_platform_channel_enabled(bot_id, True, None, channel)
+        else:
+            self.channels.set_platform_channel_enabled(bot_id, False, None, channel)
+        config = _normalized_config(record.get("config"))
+        if config.get("daily_limit") is not None:
+            self.channels.update_group_control(
+                bot_id, channel, daily_limit=config["daily_limit"]
+            )
+        if not enabled:
+            return
+        group = record.get("group")
+        bound_id = ""
+        group_name = ""
+        if isinstance(group, Mapping):
+            bound_id = str(group.get("id") or "").strip()
+            group_name = str(group.get("name") or "").strip()
+        if bound_id:
+            self.channels.update_group_control(
+                bot_id, channel, group_access="approval"
+            )
+            self.channels.bind_bot_group(bot_id, channel, bound_id, group_name)
+        else:
+            self.channels.unbind_bot_group(bot_id, channel)
+            self.channels.update_group_control(
+                bot_id, channel, group_access="open"
+            )
 
     # -- credentials ------------------------------------------------------
 
@@ -255,16 +303,21 @@ class ChannelBotsService:
         channel = self._channel_of(record)
         bot_id = Path(profile).name
         config = _normalized_config(record.get("config"))
+        if config.get("daily_limit") is None:
+            try:
+                config["daily_limit"] = self.channels._group_limit(profile, channel)
+            except Exception:
+                config["daily_limit"] = DEFAULT_GROUP_DAILY_LIMIT
         present, masked = self._credential_masked(profile, channel)
         group = record.get("group") if isinstance(record.get("group"), Mapping) else None
         try:
             approved, pending = self.channels.bot_group_state(bot_id, channel)
         except Exception:
             approved, pending = None, []
-        if approved is not None:
-            group = approved
+        if group is not None and approved is not None and approved.get("id") == group.get("id"):
+            group = {**group, **approved}
         ready = {
-            "channel": bool(present and group),
+            "channel": bool(present),
             "prompt": bool(str(config.get("prompt") or "").strip()),
             "filters": bool(config.get("scope") and config.get("block")),
         }
@@ -341,12 +394,8 @@ class ChannelBotsService:
     def _readiness(self, profile: Path, record: Mapping[str, Any], channel: str) -> dict:
         present, _ = self._credential_masked(profile, channel)
         config = _normalized_config(record.get("config"))
-        try:
-            group, _ = self.channels.bot_group_state(Path(profile).name, channel)
-        except Exception:
-            group = None
         return {
-            "channel": bool(present and group),
+            "channel": bool(present),
             "prompt": bool(str(config.get("prompt") or "").strip()),
             "filters": bool(config.get("scope") and config.get("block")),
         }
@@ -427,6 +476,10 @@ class ChannelBotsService:
                 if value is None or key not in config:
                     continue
                 config[key] = value
+            if "daily_limit" in patch:
+                config["daily_limit"] = self.channels._group_daily_limit(
+                    patch.get("daily_limit")
+                )
             record["config"] = config
             changed_config = True
         if changed_config or "name" in body:
@@ -437,6 +490,14 @@ class ChannelBotsService:
                     bot_id, {"config": {"toolsets": list(patch.get("tools") or [])}}
                 )
             self._write_prompt(bot_id, record)
+        if (
+            isinstance(patch, Mapping)
+            and "daily_limit" in patch
+            and self._status_of(record) == "active"
+        ):
+            self.channels.update_group_control(
+                bot_id, channel, daily_limit=record["config"]["daily_limit"]
+            )
         status = body.get("status")
         if status is not None:
             if status not in BOT_STATUSES:
@@ -454,8 +515,9 @@ class ChannelBotsService:
                         code="channel_bot_not_ready",
                     )
             record["status"] = status
-            enabled = status == "active"
-            self.channels.set_platform_channel_enabled(bot_id, enabled, None, channel)
+            self._apply_access(
+                bot_id, channel, record, enabled=status == "active"
+            )
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -464,7 +526,7 @@ class ChannelBotsService:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         self.channels.delete_platform_credentials(bot_id, channel)
-        self.channels.set_platform_channel_enabled(bot_id, False, None, channel)
+        self._apply_access(bot_id, channel, record, enabled=False)
         self.platform.delete_agent(bot_id)
         return {"deleted": True, "id": bot_id}
 
@@ -481,6 +543,8 @@ class ChannelBotsService:
         self.channels.store_platform_credentials(bot_id, channel, fields)
         # A new credential invalidates the previous getMe verdict.
         record.pop("last_test", None)
+        if self._status_of(record) == "active":
+            self._apply_access(bot_id, channel, record, enabled=True)
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -491,7 +555,7 @@ class ChannelBotsService:
         self.channels.delete_platform_credentials(bot_id, channel)
         if self._status_of(record) == "active":
             record["status"] = "paused"
-            self.channels.set_platform_channel_enabled(bot_id, False, None, channel)
+        self._apply_access(bot_id, channel, record, enabled=False)
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -500,7 +564,7 @@ class ChannelBotsService:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         approved, _ = self.channels.bot_group_state(bot_id, channel)
-        if approved is not None:
+        if approved is not None or isinstance(record.get("group"), Mapping):
             raise ServiceError(
                 "a group is already bound; leave it first",
                 status=409,
@@ -517,9 +581,15 @@ class ChannelBotsService:
             if item.get("id") == group_id:
                 name = str(item.get("name") or "")
                 break
-        record["group"] = self.channels.bind_bot_group(
-            bot_id, channel, group_id, name
-        )
+        group_record = {"id": group_id, "name": name, "member_count": None}
+        if self._status_of(record) == "active":
+            self.channels.update_group_control(
+                bot_id, channel, group_access="approval"
+            )
+            group_record = self.channels.bind_bot_group(
+                bot_id, channel, group_id, name
+            )
+        record["group"] = group_record
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -528,10 +598,9 @@ class ChannelBotsService:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         self.channels.unbind_bot_group(bot_id, channel)
+        self.channels.update_group_control(bot_id, channel, group_access="open")
         record["group"] = None
-        record["status"] = "paused"
         record["updated_at"] = time.time()
-        self.channels.set_platform_channel_enabled(bot_id, False, None, channel)
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
 
@@ -566,12 +635,16 @@ class ChannelBotsService:
         }
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
-        approved, _ = self.channels.bot_group_state(bot_id, channel)
+        access = self.channels.bot_group_access(bot_id, channel)
         checks.append(
             {
                 "id": "group",
-                "ok": approved is not None,
-                "message": "A group is bound" if approved is not None else "No group bound",
+                "ok": True,
+                "message": (
+                    "A group is bound; only that group is served"
+                    if access == "approval"
+                    else "No group bound; open to all groups and DMs"
+                ),
             }
         )
         result: dict[str, Any] = {"ok": all(item["ok"] for item in checks), "checks": checks}

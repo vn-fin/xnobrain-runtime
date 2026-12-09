@@ -1,5 +1,6 @@
 """Gateway launcher installs the same correlation and credentials as Runtime turns."""
 
+import json
 import os
 import sys
 import types
@@ -241,6 +242,63 @@ class GatewayChannelCredentialTests(unittest.TestCase):
                 self.assertEqual(result["root_environment"], 1)
                 self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], self.TOKEN)
             sleep.assert_called_once()
+
+
+class GatewayGroupAccessTests(unittest.TestCase):
+    """The gateway approval cache must honor a platform's open group access."""
+
+    def _write(self, profile: Path, *, access=None, approved=()):
+        record = {
+            "daily_limit": 7,
+            "groups": {
+                group_id: {"status": "approved", "name": ""}
+                for group_id in approved
+            },
+        }
+        if access is not None:
+            record["group_access"] = access
+        path = profile / "zalo" / "groups.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"schema_version": 1, "platforms": {"telegram": record}}),
+            encoding="utf-8",
+        )
+
+    def test_open_group_access_admits_any_group_and_cache_refreshes(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            gateway_cli._GROUP_APPROVED_CACHE.clear()
+            self._write(profile, access="open")
+            approved, limit, access = gateway_cli._read_group_state(
+                profile, "telegram"
+            )
+            self.assertEqual((limit, access), (7, "open"))
+            self.assertEqual(approved, frozenset())
+            self.assertTrue(
+                gateway_cli._group_is_approved(profile, "telegram", "-1001")
+            )
+
+            import time
+
+            time.sleep(0.01)
+            self._write(profile, access="approval")
+            self.assertFalse(
+                gateway_cli._group_is_approved(profile, "telegram", "-1001")
+            )
+
+    def test_missing_group_access_keeps_approval_behaviour(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            gateway_cli._GROUP_APPROVED_CACHE.clear()
+            self._write(profile, approved=("-1001",))
+            self.assertTrue(
+                gateway_cli._group_is_approved(profile, "telegram", "-1001")
+            )
+            self.assertFalse(
+                gateway_cli._group_is_approved(profile, "telegram", "-1002")
+            )
+            _, _, access = gateway_cli._read_group_state(profile, "telegram")
+            self.assertEqual(access, "approval")
 
 
 if __name__ == "__main__":

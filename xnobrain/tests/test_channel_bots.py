@@ -261,7 +261,130 @@ def test_group_binding_allows_only_one_group(service, monkeypatch):
 
     left = service.leave_group("bot-nhom")
     assert left["group"] is None
+    assert left["status"] == "draft"
+
+
+def _ready(service, bot_id: str, token: str = "123456:abcdefghijklmnop"):
+    service.patch_bot(
+        bot_id,
+        {"config": {"prompt": "Ho tro", "scope": ["ho tro"], "block": ["khac"]}},
+    )
+    service.put_credential(bot_id, {"fields": {"bot_token": token}})
+    return service.patch_bot(bot_id, {"status": "active"})
+
+
+def test_active_open_access_uses_existing_dm_and_group_policy(
+    service, platform, monkeypatch
+):
+    from xnobrain.services.channels import _GUEST_DM_USAGE_KEY
+
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    service.create_bot({"name": "Bot Open", "channel": "telegram"})
+    bot = _ready(service, "bot-open")
+
+    assert bot["ready"]["channel"] is True
+    profile = platform.repository.profile_path("bot-open")
+    config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+    platform_config = config["platforms"]["telegram"]
+    assert platform_config["enabled"] is True
+    assert platform_config["extra"]["dm_policy"] == "open"
+    env = platform.channels.repository.env(profile)
+    assert env["TELEGRAM_ALLOW_ALL_USERS"] == "true"
+
+    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
+    assert groups["group_access"] == "open"
+    assert groups["daily_limit"] == 20
+    assert groups["groups"] == {}
+    assert platform.channels._group_is_approved(
+        profile, "telegram", "-1009999999999"
+    )
+    assert "tin nhắn trực tiếp (DM)" in platform.prompts["bot-open"]
+    assert "Không xử lý tin nhắn trực tiếp" not in platform.prompts["bot-open"]
+
+    # Open group turns and open guest DMs share the existing per-sender limit.
+    for index in range(20):
+        asyncio.run(
+            platform.channels._consume_group_turn(
+                profile, "telegram", "-1009999999999", "sender-1", f"g{index}"
+            )
+        )
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(
+            platform.channels._consume_group_turn(
+                profile, "telegram", "-1009999999999", "sender-1", "g20"
+            )
+        )
+    assert raised.value.status == 429
+    for index in range(20):
+        asyncio.run(
+            platform.channels._consume_group_turn(
+                profile, "telegram", _GUEST_DM_USAGE_KEY, "sender-1", f"d{index}"
+            )
+        )
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(
+            platform.channels._consume_group_turn(
+                profile, "telegram", _GUEST_DM_USAGE_KEY, "sender-1", "d20"
+            )
+        )
+    assert raised.value.status == 429
+
+    updated = service.patch_bot("bot-open", {"config": {"daily_limit": 5}})
+    assert updated["config"]["daily_limit"] == 5
+    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
+    assert groups["daily_limit"] == 5
+
+
+def test_draft_and_paused_disable_channel_and_bound_group_restricts(
+    service, platform, monkeypatch
+):
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    service.create_bot({"name": "Bot Lifecycle", "channel": "telegram"})
+    bot_id = "bot-lifecycle"
+    profile = platform.repository.profile_path(bot_id)
+    service.patch_bot(
+        bot_id,
+        {"config": {"prompt": "Ho tro", "scope": ["a"], "block": ["b"]}},
+    )
+    service.put_credential(
+        bot_id, {"fields": {"bot_token": "123456:abcdefghijklmnop"}}
+    )
+    draft_config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+    assert not draft_config.get("platforms", {}).get("telegram", {}).get("enabled")
+
+    active = service.patch_bot(bot_id, {"status": "active"})
+    assert active["status"] == "active"
+
+    bound = service.bind_group(bot_id, {"group_id": "-1001234567890"})
+    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
+    assert groups["group_access"] == "approval"
+    assert set(groups["groups"]) == {"-1001234567890"}
+    assert groups["groups"]["-1001234567890"]["status"] == "approved"
+    assert not platform.channels._group_is_approved(
+        profile, "telegram", "-1009999999999"
+    )
+
+    paused = service.patch_bot(bot_id, {"status": "paused"})
+    assert paused["status"] == "paused"
+    assert paused["group"]["id"] == "-1001234567890"
+    paused_config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+    assert paused_config["platforms"]["telegram"]["enabled"] is False
+
+    left = service.leave_group(bot_id)
+    assert left["group"] is None
     assert left["status"] == "paused"
+    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
+    assert groups["group_access"] == "open"
+    assert platform.channels._group_is_approved(profile, "telegram", "-1001234")
+
+    paused_active = service.patch_bot(bot_id, {"status": "active"})
+    assert paused_active["status"] == "active"
+    cleared = service.delete_credential(bot_id)
+    assert cleared["status"] == "paused"
+    final_config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+    assert final_config["platforms"]["telegram"]["enabled"] is False
 
 
 def test_channel_patch_writes_tokens_to_control(service, platform, monkeypatch):

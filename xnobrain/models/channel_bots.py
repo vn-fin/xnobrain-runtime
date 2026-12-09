@@ -64,6 +64,7 @@ class ChannelBotConfigPatch(BaseModel):
     tools: list[str] | None = None
     workflow_ids: list[str] | None = None
     approval_workflow_ids: list[str] | None = None
+    daily_limit: int | None = Field(default=None, ge=0, le=1000)
 
     @field_validator(
         "rules",

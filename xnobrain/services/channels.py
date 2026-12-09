@@ -363,7 +363,16 @@ class ChannelsService:
         profile = self._profile(agent_id)
         with _GROUP_LOCK:
             state, record = self._group_state(profile, platform)
+            record["group_access"] = "approval"
             groups = record["groups"]
+            for existing_id in list(groups):
+                candidate = groups[existing_id]
+                if (
+                    isinstance(candidate, dict)
+                    and candidate.get("status") == "approved"
+                    and existing_id != group_id
+                ):
+                    del groups[existing_id]
             timestamp = time.time()
             existing = groups.get(group_id)
             group = dict(existing) if isinstance(existing, dict) else {}
@@ -409,6 +418,13 @@ class ChannelsService:
             ]:
                 del groups[group_id]
             self.repository.write_groups(profile, state)
+
+    def bot_group_access(self, agent_id: str, platform: str) -> str:
+        """Return ``open`` or ``approval`` for one bot profile/platform."""
+        profile = self._profile(agent_id)
+        _, record = self._group_state(profile, platform)
+        access = str(record.get("group_access") or "approval")
+        return access if access in {"approval", "open"} else "approval"
 
     def bot_group_state(
         self, agent_id: str, platform: str
@@ -1913,7 +1929,11 @@ class ChannelsService:
         state = self.repository.groups(profile)
         record = state["platforms"].get(platform)
         if not isinstance(record, dict):
-            record = {"daily_limit": DEFAULT_GROUP_DAILY_LIMIT, "groups": {}}
+            record = {
+                "daily_limit": DEFAULT_GROUP_DAILY_LIMIT,
+                "group_access": "approval",
+                "groups": {},
+            }
             state["platforms"][platform] = record
         return state, record
 
@@ -1928,6 +1948,9 @@ class ChannelsService:
         """Record one observed group; never grow pending beyond the cap."""
         with _GROUP_LOCK:
             state, record = self._group_state(profile, platform)
+            if str(record.get("group_access") or "approval") == "open":
+                # Open access approves every group; nothing is pending.
+                return "approved"
             groups = record["groups"]
             existing = groups.get(group_id)
             timestamp = time.time()
@@ -1958,6 +1981,8 @@ class ChannelsService:
 
     def _group_is_approved(self, profile: Path, platform: str, group_id: str) -> bool:
         _, record = self._group_state(profile, platform)
+        if str(record.get("group_access") or "approval") == "open":
+            return bool(group_id)
         entry = record["groups"].get(group_id)
         return bool(entry and entry.get("status") == "approved")
 
@@ -2148,6 +2173,39 @@ class ChannelsService:
             "group_id": group_id,
         }
 
+    def update_group_control(
+        self,
+        agent_id: str,
+        platform: str,
+        *,
+        daily_limit: Any = None,
+        group_access: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply persisted group control without an owner/API authorization step.
+
+        Used by the organization channel-bot service, which authorizes the
+        request through its own signed route.
+        """
+        self._require_feature()
+        platform = self._group_platform(platform)
+        profile = self._profile(agent_id)
+        with _GROUP_LOCK:
+            state, record = self._group_state(profile, platform)
+            if daily_limit is not None:
+                record["daily_limit"] = self._group_daily_limit(daily_limit)
+            if group_access is not None:
+                access = str(group_access or "").strip().lower()
+                record["group_access"] = (
+                    access if access in {"approval", "open"} else "approval"
+                )
+            self.repository.write_groups(profile, state)
+            return {
+                "daily_limit": int(
+                    record.get("daily_limit", DEFAULT_GROUP_DAILY_LIMIT)
+                ),
+                "group_access": str(record.get("group_access") or "approval"),
+            }
+
     async def update_group_settings(
         self,
         agent_id: str,
@@ -2161,11 +2219,10 @@ class ChannelsService:
         profile = self._profile(agent_id)
         self._require_pairing_owner(agent_id, profile, trusted)
         self._require_enabled_channel(profile, platform)
-        with _GROUP_LOCK:
-            state, record = self._group_state(profile, platform)
-            record["daily_limit"] = limit
-            self.repository.write_groups(profile, state)
-        return {"daily_limit": limit}
+        result = self.update_group_control(
+            agent_id, platform, daily_limit=limit
+        )
+        return {"daily_limit": result["daily_limit"]}
 
     @staticmethod
     def _platform_config(config: Mapping[str, Any], platform: str) -> dict[str, Any]:
