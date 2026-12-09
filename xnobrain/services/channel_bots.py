@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -846,7 +847,9 @@ class ChannelBotsService:
         events.sort(key=lambda item: item[0], reverse=True)
         return [item[1] for item in events[:_MAX_ACTIVITY_ITEMS]]
 
-    async def chat(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def chat(
+        self, bot_id: str, body: Mapping[str, Any], user_id: str = ""
+    ) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         config = _normalized_config(record.get("config"))
         if not str(config.get("prompt") or "").strip():
@@ -856,11 +859,29 @@ class ChannelBotsService:
                 code="channel_bot_not_ready",
             )
         self._write_prompt(bot_id, record)
-        result = await self.platform.agents.chat(
-            bot_id, {"message": str(body.get("content") or "")}
+        from ..trusted_context import TrustedRequestContext
+
+        # The admitted conversation-run path, like the agent API, so a managed
+        # workspace does not reject the test turn for missing admission.
+        trusted = TrustedRequestContext(
+            subject=user_id,
+            tenant_id=os.getenv("RUNTIME_WORKSPACE_OWNER_TENANT_ID", "").strip(),
+            organization_id=os.getenv("RUNTIME_WORKSPACE_ORGANIZATION_ID", "").strip(),
         )
+        result = await self.platform.agent_api.completion(
+            bot_id,
+            {
+                "model": bot_id,
+                "messages": [
+                    {"role": "user", "content": str(body.get("content") or "")}
+                ],
+            },
+            trusted,
+        )
+        choices = result.get("choices") or [{}]
+        message = choices[0].get("message") or {}
         return {
-            "content": str(result.get("response") or "").strip(),
+            "content": str(message.get("content") or "").strip(),
             "source": "test",
         }
 

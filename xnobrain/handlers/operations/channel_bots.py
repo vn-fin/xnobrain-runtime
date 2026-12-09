@@ -10,6 +10,8 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     path = getattr(request, "path_params", {}) or {}
     query = getattr(request, "query_params", {}) or {}
     bot_id = path.get("bot_id", "")
+    headers = getattr(request, "headers", {}) or {}
+    user_id = str(headers.get("x-xnobrain-org-admin-user") or "").strip()
     return {
         "channel_bots_list": (
             service.list_bots,
@@ -57,7 +59,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "channel_bots_chat": (
-            lambda: service.chat(bot_id, body),
+            lambda: service.chat(bot_id, body, user_id),
             "channel bot test turn completed successfully",
             200,
         ),

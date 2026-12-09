@@ -86,6 +86,16 @@ class _Agents:
         return {"response": self.reply}
 
 
+class _AgentAPI:
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.reply = "Tra loi thu"
+
+    async def completion(self, agent_id, body, trusted):
+        self.calls.append({"agent_id": agent_id, "body": dict(body), "trusted": trusted})
+        return {"choices": [{"message": {"role": "assistant", "content": self.reply}}]}
+
+
 class _Platform:
     def __init__(self, root: Path, repository: FileRepository):
         self.repository = repository
@@ -94,6 +104,7 @@ class _Platform:
         self.prompts: dict[str, str] = {}
         self.skills: dict[str, bool] = {}
         self.agents = _Agents(self)
+        self.agent_api = _AgentAPI()
         self.channels = ChannelsService(self)
 
     def _conversation_profile(self, agent_id: str) -> Path:
@@ -484,9 +495,16 @@ def test_chat_runs_agent_without_sending(service, platform, monkeypatch):
     _patch_get_me(monkeypatch)
     control = _FakeControl()
     _patch_control(monkeypatch, control)
-    result = asyncio.run(service.chat("bot-uu-viet", {"content": "Xin chao"}))
+    result = asyncio.run(
+        service.chat("bot-uu-viet", {"content": "Xin chao"}, "user-1")
+    )
     assert result == {"content": "Tra loi thu", "source": "test"}
-    assert platform.agents.chat_calls[-1]["body"] == {"message": "Xin chao"}
+    call = platform.agent_api.calls[-1]
+    assert call["body"] == {
+        "model": "bot-uu-viet",
+        "messages": [{"role": "user", "content": "Xin chao"}],
+    }
+    assert call["trusted"].subject == "user-1"
 
     _create(service, name="Bot Khong Prompt", prompt="")
     with pytest.raises(ServiceError) as raised:
