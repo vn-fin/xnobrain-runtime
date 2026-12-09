@@ -77,6 +77,13 @@ _TOOL_LABELS = {
 }
 
 
+def _complete_png(encoded: str) -> bool:
+    try:
+        return base64.b64decode(encoded, validate=True).endswith(b"IEND\xaeB`\x82")
+    except (ValueError, TypeError):
+        return False
+
+
 def _v2_channel(internal: object) -> str:
     return _V2_BY_INTERNAL.get(str(internal or ""), "")
 
@@ -1252,7 +1259,8 @@ class ChannelBotsService:
                     code="channel_already_connected",
                 )
             image = str(result.get("image_base64") or "")
-            if result.get("status") == "qr" and image:
+            # The bridge writes qr.png in place; wait until the PNG is complete.
+            if result.get("status") == "qr" and _complete_png(image):
                 break
             if time.monotonic() >= deadline:
                 raise ServiceError(

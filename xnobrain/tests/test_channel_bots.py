@@ -41,7 +41,7 @@ USER = "user-1"
 BOT_TOKEN = "123456:abcdefghijklmnop"
 SLACK_BOT_TOKEN = "xoxb-1234567890-abcdefghij"
 SLACK_APP_TOKEN = "xapp-1-A0123456789-abcdefghij"
-ZALO_QR_PNG = b"\x89PNG\r\n\x1a\nchannel-bot-qr"
+ZALO_QR_PNG = b"\x89PNG\r\n\x1a\nchannel-bot-qr\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
 def _slug(name: str) -> str:
