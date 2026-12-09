@@ -98,6 +98,7 @@ def default_config() -> dict[str, Any]:
     return {
         "prompt": "",
         "tone": _DEFAULT_TONE,
+        "language": "Tiếng Việt",
         "rules": [],
         "filters": {
             "scope": [],
@@ -130,6 +131,7 @@ def _normalized_config(value: Any) -> dict[str, Any]:
     filters = value.get("filters") if isinstance(value.get("filters"), Mapping) else {}
     config["prompt"] = str(value.get("prompt") or "")
     config["tone"] = str(value.get("tone") or _DEFAULT_TONE) or _DEFAULT_TONE
+    config["language"] = _text(value.get("language"), 40) or "Tiếng Việt"
     config["rules"] = _list(value.get("rules"))
     config["filters"] = {
         "scope": _list(filters.get("scope") or value.get("scope")),
@@ -385,7 +387,8 @@ class ChannelBotsService:
             "## Vai trò\n"
             f"{prompt}\n\n"
             "## Giọng điệu\n"
-            f"{str(config.get('tone') or _DEFAULT_TONE).strip()}\n\n"
+            f"{str(config.get('tone') or _DEFAULT_TONE).strip()}\n"
+            f"Ngôn ngữ trả lời: {str(config.get('language') or 'Tiếng Việt').strip()}\n\n"
             "## Quy tắc bắt buộc\n"
             f"{bullets(config.get('rules'), '- Tuân thủ hướng dẫn của tổ chức.')}\n\n"
             "## Phạm vi được phép trao đổi\n"
@@ -518,6 +521,7 @@ class ChannelBotsService:
             "team_id": str(record.get("team_id") or ""),
             "prompt": str(config.get("prompt") or ""),
             "tone": str(config.get("tone") or _DEFAULT_TONE),
+            "language": str(config.get("language") or "Tiếng Việt"),
             "rules": list(config.get("rules") or []),
             "filters": dict(config.get("filters") or {}),
             "workflow_ids": list(config.get("workflow_ids") or []),
@@ -625,6 +629,7 @@ class ChannelBotsService:
         for key in (
             "prompt",
             "tone",
+            "language",
             "rules",
             "filters",
             "workflow_ids",

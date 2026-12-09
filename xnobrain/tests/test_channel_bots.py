@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response
 from httpx import ASGITransport, AsyncClient
 
 from xnobrain.integrations import control_channel_credentials as store
+from xnobrain.models.channel_bots import ChannelBotCreate, ChannelBotPatch
 from xnobrain.repositories.files import FileRepository
 from xnobrain.routes.channel_bots import org_admin_signature
 from xnobrain.routes.definition import API_PREFIX
@@ -363,6 +364,43 @@ def test_active_open_access_and_credential_put(service, platform, monkeypatch):
     assert groups["group_access"] == "open"
     assert groups["daily_limit"] == 20
     assert platform.channels._group_is_approved(profile, "telegram", "-100999")
+
+
+def test_language_is_saved_and_composed_into_prompt(service, platform):
+    bot = _create(service, language="Tiếng Anh")
+    assert bot["language"] == "Tiếng Anh"
+    assert "Ngôn ngữ trả lời: Tiếng Anh" in platform.prompts["bot-uu-viet"]
+
+    updated = service.patch_bot("bot-uu-viet", {"language": "Tiếng Việt"})
+    assert updated["language"] == "Tiếng Việt"
+    assert "Ngôn ngữ trả lời: Tiếng Việt" in platform.prompts["bot-uu-viet"]
+
+
+def test_route_models_accept_language_and_daily_limit():
+    created = ChannelBotCreate(
+        name="Bot", channel="Telegram", language="Tiếng Anh", daily_limit=5
+    )
+    assert created.language == "Tiếng Anh"
+    assert created.daily_limit == 5
+
+    patched = ChannelBotPatch(daily_limit=7, language="Tiếng Việt")
+    assert patched.daily_limit == 7
+    assert patched.language == "Tiếng Việt"
+    assert ChannelBotPatch().daily_limit is None
+
+    with pytest.raises(ValueError):
+        ChannelBotCreate(name="Bot", channel="Telegram", daily_limit=0)
+    with pytest.raises(ValueError):
+        ChannelBotPatch(daily_limit=10_000)
+
+
+def test_active_patch_daily_limit_updates_group_control(service, platform, monkeypatch):
+    _create(service)
+    _activate(service, "bot-uu-viet", monkeypatch)
+    service.patch_bot("bot-uu-viet", {"daily_limit": 7})
+    profile = platform.repository.profile_path("bot-uu-viet")
+    groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
+    assert groups["daily_limit"] == 7
 
 
 def test_paused_and_delete_credential(service, platform, monkeypatch):

@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..repositories.channels import MAX_GROUP_DAILY_LIMIT
+
 ChannelBotStatus = Literal["draft", "active", "paused"]
 _MAX_CONTEXT_ITEMS = 50
 
@@ -84,6 +86,7 @@ class ChannelBotCreate(BaseModel):
     team_id: str = Field(default="", max_length=200)
     prompt: str = Field(default="", max_length=8000)
     tone: str = Field(default="Thân thiện, chuyên nghiệp", max_length=200)
+    language: str = Field(default="Tiếng Việt", max_length=40)
     rules: list[str] = Field(default_factory=list)
     filters: ChannelBotFilters = Field(default_factory=ChannelBotFilters)
     workflow_ids: list[str] = Field(default_factory=list)
@@ -91,6 +94,7 @@ class ChannelBotCreate(BaseModel):
     skills: list[str] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=list)
     context: ChannelBotContext = Field(default_factory=ChannelBotContext)
+    daily_limit: int | None = Field(default=None, ge=1, le=MAX_GROUP_DAILY_LIMIT)
 
     @field_validator("name")
     @classmethod
@@ -105,7 +109,7 @@ class ChannelBotCreate(BaseModel):
     def _lists(cls, value: list[str]) -> list[str]:
         return _bounded_list(value, limit=100)
 
-    @field_validator("prompt", "tone", "team_id")
+    @field_validator("prompt", "tone", "language", "team_id")
     @classmethod
     def _text(cls, value: str) -> str:
         return str(value or "").strip()
@@ -122,6 +126,7 @@ class ChannelBotPatch(BaseModel):
     status: ChannelBotStatus | None = None
     prompt: str | None = Field(default=None, max_length=8000)
     tone: str | None = Field(default=None, max_length=200)
+    language: str | None = Field(default=None, max_length=40)
     rules: list[str] | None = None
     filters: ChannelBotFilters | None = None
     workflow_ids: list[str] | None = None
@@ -129,6 +134,7 @@ class ChannelBotPatch(BaseModel):
     skills: list[str] | None = None
     tools: list[str] | None = None
     context: ChannelBotContext | None = None
+    daily_limit: int | None = Field(default=None, ge=1, le=MAX_GROUP_DAILY_LIMIT)
 
     @field_validator("name")
     @classmethod
@@ -147,7 +153,7 @@ class ChannelBotPatch(BaseModel):
             return None
         return _bounded_list(value, limit=100)
 
-    @field_validator("prompt", "tone", "team_id")
+    @field_validator("prompt", "tone", "language", "team_id")
     @classmethod
     def _text(cls, value: str | None) -> str | None:
         if value is None:
