@@ -1064,6 +1064,77 @@ def _install_feishu_group_intake_wrapper() -> None:
     FeishuAdapter._xnobrain_group_intake_wrapper = True
 
 
+def _active_profile_system_prompt():
+    """The active multiplexed profile's config prompt, or None outside one."""
+    try:
+        from hermes_constants import get_hermes_home_override
+    except Exception:
+        return None
+    home = get_hermes_home_override()
+    if not home:
+        return None
+    process_home = os.environ.get("HERMES_HOME", "").strip()
+    if process_home and Path(process_home).resolve() == Path(home).resolve():
+        return None
+    path = Path(home) / "config.yaml"
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    stamp = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _PROFILE_PROMPT_CACHE.get(stamp[0])
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        import yaml
+        from hermes_cli.config import resolve_ephemeral_system_prompt_from_config
+
+        with path.open("r", encoding="utf-8") as file:
+            config = yaml.safe_load(file) or {}
+        prompt = resolve_ephemeral_system_prompt_from_config(config) or ""
+    except Exception:
+        _LOGGER.warning("gateway profile prompt unreadable")
+        return None
+    _PROFILE_PROMPT_CACHE[stamp[0]] = (stamp, prompt)
+    return prompt
+
+
+_PROFILE_PROMPT_CACHE: dict = {}
+
+
+def install_gateway_profile_system_prompt() -> None:
+    """Apply each profile's own agent.system_prompt in a multiplexed gateway.
+
+    GatewayRunner loads the ephemeral prompt once from the root config, so a
+    profile's prompt (a channel bot's instructions) is otherwise ignored. A
+    per-channel override still wins.
+    """
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:
+        _LOGGER.warning("gateway profile prompt unavailable: gateway import failed")
+        return
+    if getattr(GatewayRunner, "_xnobrain_profile_prompt", False):
+        return
+    original = getattr(GatewayRunner, "_get_system_prompt_for_channel", None)
+    if not callable(original):
+        _LOGGER.warning("gateway profile prompt unavailable: prompt hook missing")
+        return
+
+    def get_system_prompt_for_channel(runner, *args, **kwargs):
+        prompt = original(runner, *args, **kwargs)
+        profile_prompt = _active_profile_system_prompt()
+        if profile_prompt is None:
+            return prompt
+        root_prompt = getattr(runner, "_ephemeral_system_prompt", None) or ""
+        if prompt and prompt != root_prompt:
+            return prompt
+        return profile_prompt
+
+    GatewayRunner._get_system_prompt_for_channel = get_system_prompt_for_channel
+    GatewayRunner._xnobrain_profile_prompt = True
+
+
 def install_gateway_group_intake_access() -> None:
     """Unblock WeCom, QQ Bot, Yuanbao, and Feishu groups for owner approval.
 
@@ -1565,6 +1636,7 @@ def main():
         install_gateway_group_approval()
         install_gateway_discord_access()
         install_gateway_zalo_bot_open_access()
+        install_gateway_profile_system_prompt()
         install_gateway_group_intake_access()
         install_gateway_operator_notice_filter()
         from .hermes_pairings import install_gateway_pairing_locking
