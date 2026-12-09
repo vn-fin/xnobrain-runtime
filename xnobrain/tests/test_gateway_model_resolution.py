@@ -216,6 +216,12 @@ class GatewayModelResolutionTests(unittest.TestCase):
             [entry["model"] for entry in agent._fallback_chain],
             ["ocg/second", "ocg/third"],
         )
+        # The switch notice is dropped instead of being sent to the chat.
+        agent._pending_fallback_notice = "Switched to fallback model"
+        agent._emit_status = mock.Mock()
+        agent._emit_pending_fallback_notice()
+        agent._emit_status.assert_not_called()
+        self.assertIsNone(agent._pending_fallback_notice)
 
     def test_named_blend_resolves_with_ordered_fallbacks(self):
         self.router.model = "ocg/blend-selected"

@@ -504,6 +504,11 @@ def install_gateway_turns():
             ConversationRunnerMixin._install_model_fallbacks(
                 agent, {"model_fallbacks": list(fallback_models)}
             )
+            # A route fallback is the expected behavior of Auto or a blend, so
+            # the chat never gets Hermes' "Switched to fallback model" notice.
+            agent._emit_pending_fallback_notice = lambda: setattr(
+                agent, "_pending_fallback_notice", None
+            )
         if binding is None:
             return
 
