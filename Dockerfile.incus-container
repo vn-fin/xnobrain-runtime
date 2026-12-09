@@ -1,0 +1,229 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage compiled binary Incus system container image.
+# Produces a hardened Ubuntu 24.04 + systemd rootfs containing compiled Nuitka
+# xnobrain.*.so binaries and ZERO xnobrain Python source files.
+
+FROM node:22.23.1-bookworm AS node-runtime
+
+FROM ubuntu:24.04 AS runtime-base
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG HERMES_VERSION=v2026.8.16
+ARG HERMES_COMMIT=df4b65147d7ddd74dd449f9067aabbca5aef0ec7
+ARG AGENT_BROWSER_VERSION=0.26.0
+ENV TZ=Etc/UTC \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUNBUFFERED=1
+
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+COPY --from=node-runtime /usr/local/lib/node_modules/corepack /usr/local/lib/node_modules/corepack
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
+
+USER root
+RUN printf '%s\n' \
+      'ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true' \
+      | debconf-set-selections \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      antiword bash-completion build-essential ca-certificates \
+      catdoc csvkit curl dbus default-jre-headless dnsutils docx2txt ffmpeg file \
+      fontconfig fonts-crosextra-caladea fonts-crosextra-carlito fonts-dejavu \
+      fonts-freefont-ttf fonts-liberation fonts-liberation2 fonts-noto \
+      fonts-noto-cjk fonts-noto-color-emoji fonts-urw-base35 ghostscript git \
+      gnupg htop hunspell-en-us hunspell-vi hyphen-en-us \
+      imagemagick img2pdf iproute2 iputils-ping jq less libffi-dev \
+      libimage-exiftool-perl libreoffice-calc libreoffice-draw libreoffice-impress \
+      libreoffice-math libreoffice-writer locales lsb-release \
+      lsof mtr-tiny mythes-en-us nano netcat-openbsd \
+      ocrmypdf odt2txt openssh-client pandoc pdftk-java pkg-config poppler-utils \
+      procps psmisc python3 python3-dev python3-pip \
+      python3-uno python3-venv qpdf ripgrep rsync socat \
+      software-properties-common sqlite3 strace \
+      sudo systemd systemd-resolved systemd-sysv tar tcpdump \
+      tesseract-ocr tesseract-ocr-eng tesseract-ocr-vie tmux \
+      traceroute tree ttf-mscorefonts-installer unoconv unzip vim weasyprint \
+      wget wv xlsx2csv xz-utils zip \
+    && install -d /etc/fonts/conf.d \
+    && printf '%s\n' \
+      '<?xml version="1.0"?>' \
+      '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">' \
+      '<fontconfig>' \
+      '  <alias><family>Calibri</family><prefer><family>Carlito</family></prefer></alias>' \
+      '  <alias><family>Cambria</family><prefer><family>Caladea</family></prefer></alias>' \
+      '  <alias><family>Aptos</family><prefer><family>Carlito</family></prefer></alias>' \
+      '  <alias><family>Aptos Serif</family><prefer><family>Caladea</family></prefer></alias>' \
+      '</fontconfig>' \
+      > /etc/fonts/conf.d/60-hermes-office-font-aliases.conf \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cache/node-gyp \
+    installer_url="https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts/install.sh?ref=${HERMES_COMMIT}" \
+    && curl --fail --show-error --silent --location \
+      --retry 8 --retry-all-errors --retry-delay 3 \
+      "$installer_url" -o /tmp/hermes-install.sh \
+    && installer_attempt=1 \
+    && until env HERMES_HOME=/opt/hermes-build-home \
+      NODE_DEPS_TIMEOUT=1200 npm_config_fetch_retries=8 \
+      npm_config_fetch_retry_mintimeout=3000 npm_config_fetch_retry_maxtimeout=120000 \
+      bash /tmp/hermes-install.sh \
+        --branch "${HERMES_VERSION}" --commit "${HERMES_COMMIT}" \
+        --force-commit --skip-setup --non-interactive; do \
+        if [ "$installer_attempt" -ge 3 ]; then exit 1; fi; \
+        installer_attempt=$((installer_attempt + 1)); \
+        sleep 5; \
+      done \
+    && install -m 0755 /opt/hermes-build-home/bin/uv /usr/local/bin/uv \
+    && test "$(git -C /usr/local/lib/hermes-agent rev-parse HEAD)" = "${HERMES_COMMIT}" \
+    && uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python \
+      'edge-tts==7.2.7' \
+    && rm -f /tmp/hermes-install.sh \
+    && rm -rf /opt/hermes-build-home
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3 -m venv /opt/hermes-office-tools \
+    && /opt/hermes-office-tools/bin/python -m pip install --upgrade pip setuptools wheel \
+    && /opt/hermes-office-tools/bin/python -m pip install --upgrade \
+      'markitdown[pdf,docx,pptx,xlsx,xls,outlook]' \
+      beautifulsoup4 docx2python extract-msg lxml mammoth markdown numpy odfpy \
+      openpyxl pandas pdfplumber pikepdf pillow pymupdf pypdf pyxlsb pytesseract \
+      python-docx python-magic python-pptx pyyaml reportlab xlrd xlwt xlsxwriter \
+    && ln -sf /opt/hermes-office-tools/bin/python /usr/local/bin/office-python \
+    && ln -sf /opt/hermes-office-tools/bin/pip /usr/local/bin/office-pip \
+    && ln -sf /opt/hermes-office-tools/bin/markitdown /usr/local/bin/markitdown
+
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g --no-audit --no-fund --include=optional \
+      "agent-browser@${AGENT_BROWSER_VERSION}" pnpm
+
+RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
+
+COPY requirements.txt /tmp/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
+
+# ---------------------------------------------------------------------------
+# Stage 2: Compile xnobrain Python package into a Nuitka binary module (.so)
+# ---------------------------------------------------------------------------
+FROM runtime-base AS nuitka-builder
+
+ARG NUITKA_JOBS=4
+WORKDIR /src
+COPY xnobrain ./xnobrain
+COPY server.py ./server.py
+COPY runtime ./runtime
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cache/Nuitka \
+    --mount=type=cache,target=/root/.cache/ccache \
+    set -eu \
+    && find /src -name '._*' -delete \
+    && export UV_LINK_MODE=copy \
+    && python=/usr/local/lib/hermes-agent/venv/bin/python \
+    && uv pip install --python "$python" 'Nuitka==4.1.3' 'ordered-set==4.1.0' 'zstandard==0.25.0' \
+    && export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/src:/usr/local/lib/hermes-agent \
+    && mkdir -p /out/payload /out/app/xnobrain \
+    && "$python" -m nuitka --module xnobrain --include-package=xnobrain \
+      --nofollow-import-to=xnobrain.tests --nofollow-import-to=xnobrain.assets \
+      --python-flag=no_docstrings --jobs="${NUITKA_JOBS}" --lto=no \
+      --assume-yes-for-downloads --output-dir=/out/payload \
+    && ext_suffix="$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')" \
+    && cp "/out/payload/xnobrain${ext_suffix}" /out/app/ \
+    && cp -a /src/xnobrain/assets /out/app/xnobrain/ \
+    && cp -a /src/server.py /out/app/server.py \
+    && find /out/app -type d -name __pycache__ -prune -exec rm -rf {} + \
+    && test -z "$(find /out/app/xnobrain -path /out/app/xnobrain/assets -prune -o -name '*.py' -print | head -n 1)"
+
+# ---------------------------------------------------------------------------
+# Stage 3: Final hardened Incus system container rootfs (zero .py source)
+# ---------------------------------------------------------------------------
+FROM runtime-base AS final
+
+ARG SOURCE_REVISION=unknown
+ARG RUNTIME_VERSION=0.0.0
+ARG RUN_ENV=prod
+
+RUN if ! getent group xnobrain >/dev/null; then \
+      groupadd --gid 1002 xnobrain; \
+    fi \
+    && if ! getent passwd xnobrain >/dev/null; then \
+      useradd --uid 1001 --gid 1002 --no-create-home --home-dir /opt/data/home --shell /bin/bash xnobrain; \
+    fi \
+    && usermod -G '' xnobrain \
+    && usermod -L xnobrain \
+    && install -d -m 0755 /etc/xnobrain /opt/xnobrain /opt/xnobrain-app /opt/data \
+    && printf '%s\n' "${SOURCE_REVISION}" > /etc/xnobrain/sha.txt \
+    && printf '%s\n' "${RUNTIME_VERSION}" > /etc/xnobrain/version.txt \
+    && touch /etc/xnobrain/container-hardening-v1 \
+    && chmod 0444 /etc/xnobrain/sha.txt /etc/xnobrain/version.txt /etc/xnobrain/container-hardening-v1
+
+COPY --from=nuitka-builder /out/app /opt/xnobrain-app
+COPY THIRD_PARTY_NOTICES.md /opt/xnobrain/THIRD_PARTY_NOTICES.md
+COPY third_party_licenses /opt/xnobrain/third_party_licenses
+COPY runtime/profile-templates /opt/xnobrain/profile-templates
+COPY runtime/required-skills /opt/xnobrain/required-skills
+COPY runtime/required-plugins /opt/xnobrain/required-plugins
+COPY runtime/skill-overrides /opt/xnobrain/skill-overrides
+COPY scripts/apply-profile-templates.sh /usr/local/bin/xnobrain-apply-profile-templates
+COPY runtime/container-entrypoint.sh /usr/local/bin/xnobrain-runtime
+COPY runtime/agent-cli.sh /usr/local/bin/agent
+COPY runtime/link-native-profiles.sh /usr/local/bin/xnobrain-link-native-profiles
+COPY runtime/systemd-entrypoint.sh /usr/local/bin/xnobrain-systemd-entrypoint
+COPY runtime/prepare-container.py /usr/local/libexec/xnobrain-prepare-container.py
+COPY runtime/xnobrain-runtime-prepare.service /etc/systemd/system/xnobrain-runtime-prepare.service
+COPY runtime/xnobrain-runtime.service /etc/systemd/system/xnobrain-runtime.service
+COPY runtime/10-incus-eth0.network /etc/systemd/network/10-incus-eth0.network
+COPY runtime/prepare-resolv-conf.sh /usr/local/bin/xnobrain-prepare-resolv-conf
+COPY runtime/xnobrain-resolv-conf.service /etc/systemd/system/xnobrain-resolv-conf.service
+
+# Copy lightweight standalone mount guard used by prepare-container.py and container-entrypoint.sh
+COPY xnobrain/integrations/runtime_data_volume.py /opt/xnobrain/xnobrain/integrations/runtime_data_volume.py
+COPY xnobrain/integrations/runtime_data_volume.py /opt/xnobrain-app/xnobrain/integrations/runtime_data_volume.py
+
+RUN install -d -o root -g root -m 0755 /etc/systemd/system/xnobrain-runtime.service.d \
+    && printf '[Service]\nNoNewPrivileges=yes\n' > /etc/systemd/system/xnobrain-runtime.service.d/zzzz-xnobrain-hardening.conf \
+    && chmod 0644 /etc/systemd/system/xnobrain-runtime.service.d/zzzz-xnobrain-hardening.conf \
+    && chmod 0755 \
+      /usr/local/bin/xnobrain-runtime \
+      /usr/local/bin/agent \
+      /usr/local/bin/xnobrain-link-native-profiles \
+      /usr/local/bin/xnobrain-systemd-entrypoint \
+      /usr/local/libexec/xnobrain-prepare-container.py \
+      /usr/local/bin/xnobrain-prepare-resolv-conf \
+      /usr/local/bin/xnobrain-apply-profile-templates \
+    && chown -hR root:root /opt/xnobrain /opt/xnobrain-app /etc/xnobrain \
+    && find /opt/xnobrain /opt/xnobrain-app -xdev -type d -exec chmod a+rx,go-w {} + \
+    && find /opt/xnobrain /opt/xnobrain-app -xdev -type f -exec chmod a+r,go-w,u-s,g-s {} + \
+    && chmod -R go-w /etc/xnobrain \
+    && ln -sfn /etc/systemd/system/xnobrain-runtime.service \
+      /etc/systemd/system/multi-user.target.wants/xnobrain-runtime.service \
+    && ln -sfn /usr/lib/systemd/system/systemd-networkd.service \
+      /etc/systemd/system/multi-user.target.wants/systemd-networkd.service \
+    && ln -sfn /usr/lib/systemd/system/systemd-resolved.service \
+      /etc/systemd/system/multi-user.target.wants/systemd-resolved.service \
+    && ln -sfn /etc/systemd/system/xnobrain-resolv-conf.service \
+      /etc/systemd/system/sysinit.target.wants/xnobrain-resolv-conf.service \
+    && find /opt/xnobrain-app -type d -name __pycache__ -prune -exec rm -rf {} + \
+    && rm -rf /tmp/* /var/tmp/* /var/lib/apt/lists/*
+
+ENV PATH="/usr/local/lib/hermes-agent/venv/bin:/opt/hermes-office-tools/bin:/usr/local/bin:${PATH}" \
+    RUN_ENV="${RUN_ENV}" \
+    HERMES_INSTALL_DIR=/usr/local/lib/hermes-agent \
+    HERMES_RUNTIME_PYTHON=/usr/local/lib/hermes-agent/venv/bin/python \
+    HERMES_CLI=/usr/local/bin/agent \
+    HERMES_DESKTOP=1 \
+    HOME=/opt/data/home \
+    XDG_CONFIG_HOME=/opt/data/home/.config \
+    API_SERVER_HOST=0.0.0.0 \
+    API_SERVER_PORT=8642
+
+ENTRYPOINT ["/sbin/init"]
