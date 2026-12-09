@@ -200,6 +200,20 @@ class RolloutV2SoftDrainTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(observed["result"]["drained"])
             self.assertFalse(observed["result"]["busy"])
 
+    async def test_soft_drain_auto_expires_after_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_dir:
+            platform = _make_platform(Path(raw_dir), active_runs=0)
+            service = RuntimeUpdateService(platform)
+            service._soft_drain_ttl_seconds = 0.05
+            with patch.dict(os.environ, {"RUNTIME_INTERNAL_SERVICE_TOKEN": "tok-123"}):
+                drained = await service.soft_drain(update_token="tok-123")
+                self.assertTrue(drained["drained"])
+                self.assertTrue(service.dispatch_paused)
+                service._soft_drain_expires_at = 0.0
+                self.assertFalse(service.dispatch_paused)
+                self.assertFalse(platform.organization_connector.dispatch_paused)
+                service.require_dispatch(storage_growth=False)
+
 
 if __name__ == "__main__":
     unittest.main()

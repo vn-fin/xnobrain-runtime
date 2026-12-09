@@ -131,7 +131,7 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as src, \
     dst.addfile(root_dir)
 
     for member in src:
-        clean = member.name.lstrip("./")
+        clean = member.name.removeprefix("./").lstrip("/")
         if not clean or clean == ".dockerenv":
             continue
         out = copy.copy(member)
@@ -142,7 +142,7 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as src, \
         }
         out.name = "rootfs/" + clean
         if out.islnk():
-            out.linkname = "rootfs/" + out.linkname.lstrip("./")
+            out.linkname = "rootfs/" + out.linkname.removeprefix("./").lstrip("/")
         if out.isreg():
             dst.addfile(out, src.extractfile(member))
         else:

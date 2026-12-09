@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ _ALLOWED_LAYOUTS = {
 
 # Phases before any candidate/source step; later phases need recovery.
 _ABORTABLE_PHASES = frozenset({"draining", "drained"})
+_SOFT_DRAIN_TTL_SECONDS = 300.0
 
 
 class RuntimeUpdateService:
@@ -60,14 +62,32 @@ class RuntimeUpdateService:
         self._lock = asyncio.Lock()
         self._condition = asyncio.Condition()
         self._soft_drained = False
+        self._soft_drain_expires_at: float | None = None
+        self._soft_drain_ttl_seconds = _SOFT_DRAIN_TTL_SECONDS
         self._maintenance = self.repository.maintenance()
         if self._maintenance.get("dispatch_paused"):
             self.platform.organization_connector.dispatch_paused = True
         self._active_organization_commands: set[str] = set()
 
+    def _is_soft_drained(self) -> bool:
+        if not self._soft_drained:
+            return False
+        if (
+            self._soft_drain_expires_at is not None
+            and time.monotonic() >= self._soft_drain_expires_at
+        ):
+            self._soft_drained = False
+            self._soft_drain_expires_at = None
+            persisted_paused = bool(self.repository.maintenance().get("dispatch_paused"))
+            self.platform.organization_connector.dispatch_paused = persisted_paused
+            return False
+        return True
+
     @property
     def dispatch_paused(self) -> bool:
-        return self._soft_drained or bool(self.repository.maintenance().get("dispatch_paused"))
+        return self._is_soft_drained() or bool(
+            self.repository.maintenance().get("dispatch_paused")
+        )
 
     def require_dispatch(self, *, storage_growth: bool = True) -> None:
         if storage_growth:
@@ -75,7 +95,7 @@ class RuntimeUpdateService:
 
             require_storage_growth()
         self.platform.repository.storage_mount.check()
-        if self._soft_drained:
+        if self._is_soft_drained():
             raise ServiceError(
                 "Runtime is draining for container rollout",
                 status=503,
@@ -90,9 +110,28 @@ class RuntimeUpdateService:
         """Pause new work in memory for immutable container rebuild if idle."""
         self._authorize(update_token)
         async with self._lock:
-            counts = self._active_counts(include_leases=True, business_only=True)
+            was_drained = self._is_soft_drained()
+            prev_expires_at = self._soft_drain_expires_at
+            prev_connector_paused = bool(
+                getattr(self.platform.organization_connector, "dispatch_paused", False)
+            )
+            # Close the admission gate before inspecting active work so no new
+            # request can slip in between the count check and setting the gate.
+            self._soft_drained = True
+            self._soft_drain_expires_at = time.monotonic() + self._soft_drain_ttl_seconds
+            self.platform.organization_connector.dispatch_paused = True
+            try:
+                counts = self._active_counts(include_leases=True, business_only=True)
+            except Exception:
+                self._soft_drained = was_drained
+                self._soft_drain_expires_at = prev_expires_at
+                self.platform.organization_connector.dispatch_paused = prev_connector_paused
+                raise
             active = int(counts.get("total", 0))
             if active > 0:
+                self._soft_drained = was_drained
+                self._soft_drain_expires_at = prev_expires_at
+                self.platform.organization_connector.dispatch_paused = prev_connector_paused
                 return {
                     "drained": False,
                     "busy": True,
@@ -100,8 +139,6 @@ class RuntimeUpdateService:
                     "counts": counts,
                     "dispatch_paused": self.dispatch_paused,
                 }
-            self._soft_drained = True
-            self.platform.organization_connector.dispatch_paused = True
             return {
                 "drained": True,
                 "busy": False,
@@ -115,6 +152,7 @@ class RuntimeUpdateService:
         self._authorize(update_token)
         async with self._lock:
             self._soft_drained = False
+            self._soft_drain_expires_at = None
             persisted_paused = bool(self.repository.maintenance().get("dispatch_paused"))
             self.platform.organization_connector.dispatch_paused = persisted_paused
             return {
@@ -453,18 +491,16 @@ class RuntimeUpdateService:
                 if not checkpoint:
                     self._conflict("approved Runtime update checkpoint was not found")
                 self._validate_checkpoint(request, checkpoint)
-                target = self._effective_target(request)
                 try:
                     verification = await self._durable_io(
-                        self.storage.verify_source
-                        if target.get("kind") == "runtime_source_v1"
-                        else self.storage.verify,
+                        self.storage.verify,
                         checkpoint["manifest"],
                         accepted_paths(self.repository, checkpoint),
                     )
                 except RuntimeUpdateStorageError as error:
                     self._storage_error(error)
                 preserved = verification["preserved"]
+                target = self._effective_target(request)
                 if target.get("kind") in {"incus_image", "runtime_source_v1"}:
                     installed = self._target_identity(target)
                     identity_matches = installed == target
@@ -561,9 +597,7 @@ class RuntimeUpdateService:
         checkpoint = self.repository.checkpoint(checkpoint_id)
         self._validate_checkpoint(request, checkpoint)
         try:
-            verification = await self._durable_io(
-                self.storage.verify_source, checkpoint["manifest"]
-            )
+            verification = await self._durable_io(self.storage.verify, checkpoint["manifest"])
         except RuntimeUpdateStorageError as error:
             self._storage_error(error)
         if not verification["preserved"]:
@@ -865,8 +899,6 @@ class RuntimeUpdateService:
         return counts
 
     async def _cancel_active(self) -> None:
-        if getattr(self.platform, "team_rooms", None) is not None:
-            await self.platform.team_rooms.shutdown()
         await self.platform.conversation_runs.shutdown()
         if getattr(self.platform, "organization_team_executions", None) is not None:
             await self.platform.organization_team_executions.shutdown()
