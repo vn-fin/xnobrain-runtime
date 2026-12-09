@@ -28,8 +28,8 @@ _LANGUAGE_LABELS = {
 }
 _REFUSAL_ACTIONS = frozenset({"refuse", "forward", "silent"})
 _MAX_PROMPT_CHARS = 19_000
-_TELEGRAM_GET_ME = "https://api.telegram.org/bot{}"
-_ZALO_BOT_GET_ME = "https://bot-api.zaloplatforms.com/bot{}"
+_TELEGRAM_GET_ME = "https://api.telegram.org/bot{}/getMe"
+_ZALO_BOT_GET_ME = "https://bot-api.zaloplatforms.com/bot{}/getMe"
 _HTTP_TIMEOUT_SECONDS = 5.0
 
 

@@ -508,14 +508,56 @@ def migrate_env_credentials(
     return migrated
 
 
+def root_profile_id(environ: dict[str, str] | None = None) -> str:
+    """Return the root/default profile id Hermes uses for this workspace."""
+    env = os.environ if environ is None else environ
+    configured = str(env.get("HERMES_ROOT_PROFILE") or env.get("HERMES_HOME") or "").strip()
+    if configured:
+        return Path(configured).name
+    return (Path.home() / ".hermes").name
+
+
+def apply_root_environment(profile_id: str | None = None) -> int:
+    """Expose the root profile's Control values to Hermes' root config loader.
+
+    Only the gateway process does this. Hermes reads root-profile platform
+    tokens through ``os.environ`` when no profile secret scope is installed;
+    non-root profiles continue to use the per-profile secret-scope overlay.
+    """
+    from .credential_guard import channel_credential_envs
+
+    names = channel_credential_envs()
+    profile = str(profile_id or "").strip() or root_profile_id()
+    applied = 0
+    for key, value in values_for_profile(profile).items():
+        if key not in names or not value:
+            continue
+        os.environ[key] = value
+        applied += 1
+    if applied:
+        _invalidate_redaction()
+    return applied
+
+
 def sync_channel_credentials(*, migrate: bool = False) -> dict[str, int | bool | str]:
     """Refresh the in-memory map (and optionally migrate the profile ``.env``)."""
     client = ChannelCredentialClient()
     if not client.configured():
-        return {"configured": False, "records": 0, "credentials": 0}
+        return {
+            "configured": False,
+            "status": "unconfigured",
+            "records": 0,
+            "credentials": 0,
+        }
     status = client.status(refresh=True)
     if status != "available":
-        return {"configured": True, "available": False, "records": 0, "credentials": 0}
+        return {
+            "configured": True,
+            "available": False,
+            "status": status,
+            "records": 0,
+            "credentials": 0,
+        }
     migrated = migrate_env_credentials(client) if migrate else 0
     try:
         records = client.fetch()
@@ -524,6 +566,7 @@ def sync_channel_credentials(*, migrate: bool = False) -> dict[str, int | bool |
         return {
             "configured": True,
             "available": True,
+            "status": "error",
             "records": 0,
             "credentials": migrated,
         }
@@ -540,6 +583,7 @@ def sync_channel_credentials(*, migrate: bool = False) -> dict[str, int | bool |
     return {
         "configured": True,
         "available": True,
+        "status": "available",
         "records": len(records),
         "credentials": credentials + migrated,
     }

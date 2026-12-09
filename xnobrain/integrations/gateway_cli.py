@@ -486,36 +486,86 @@ def apply_gateway_platform_credential_gate(config, secret=None):
     return config
 
 
-def _refresh_channel_credentials(*, migrate: bool = False) -> None:
-    """Reload Control-held channel credentials into this process's memory."""
-    try:
-        from .control_channel_credentials import sync_channel_credentials
+_GATEWAY_CREDENTIAL_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+_GATEWAY_CREDENTIAL_RETRY_BUDGET_SECONDS = 19.0
 
-        sync_channel_credentials(migrate=migrate)
+
+def sync_gateway_channel_credentials(
+    *, migrate: bool = False, retry: bool = False
+) -> dict:
+    """Fetch Control credentials and expose root-profile values to Hermes.
+
+    Runs before Hermes loads gateway config or creates platform adapters. When
+    Control is unreachable it retries briefly, then the existing platform
+    credential gate starts without the unavailable platforms.
+    """
+    from .control_channel_credentials import (
+        apply_root_environment,
+        sync_channel_credentials,
+    )
+
+    delays = _GATEWAY_CREDENTIAL_RETRY_DELAYS if retry else ()
+    started = time.monotonic()
+    result: dict = {}
+    for index in range(len(delays) + 1):
+        result = sync_channel_credentials(migrate=migrate and index == 0)
+        status = str(result.get("status") or "")
+        if not result.get("configured") or status == "available":
+            break
+        if status != "error" or index >= len(delays):
+            break
+        delay = delays[index]
+        if time.monotonic() - started + delay >= _GATEWAY_CREDENTIAL_RETRY_BUDGET_SECONDS:
+            break
+        time.sleep(delay)
+    applied = apply_root_environment()
+    status = str(result.get("status") or "")
+    if status == "available":
+        count = int(result.get("credentials") or 0)
+        _LOGGER.info(
+            "Gateway channel credentials ready: %d credential(s), %d root env",
+            count,
+            applied,
+            extra={
+                "event": "gateway_channel_credentials_ready",
+                "credentials": count,
+                "root_environment": applied,
+            },
+        )
+    elif status == "unconfigured":
+        _LOGGER.info(
+            "Gateway channel credential store is not configured",
+            extra={"event": "gateway_channel_credentials_unconfigured"},
+        )
+    else:
+        # Stable reason and counts only; never a URL, body, or secret.
+        _LOGGER.warning(
+            "Gateway starts without Control channel credentials",
+            extra={
+                "event": "gateway_channel_credentials_unavailable",
+                "reason": status,
+                "root_environment": applied,
+            },
+        )
+    return {**result, "root_environment": applied}
+
+
+def _refresh_channel_credentials(*, migrate: bool = False, retry: bool = False) -> None:
+    """Refresh credentials in this process; safe to call from any thread."""
+    try:
+        sync_gateway_channel_credentials(migrate=migrate, retry=retry)
     except Exception:
         # No URL, identity, body, or secret is ever logged.
         _LOGGER.warning("Channel credential refresh failed", exc_info=False)
 
 
-def _refresh_channel_credentials_soon(*, migrate: bool = False) -> None:
-    worker = threading.Thread(
-        target=_refresh_channel_credentials,
-        kwargs={"migrate": migrate},
-        name="xnobrain-channel-credentials",
-        daemon=True,
-    )
-    worker.start()
-
-
 def install_channel_credential_refresh() -> None:
-    """Fetch Control credentials at gateway start and on SIGUSR1 reload."""
-    _refresh_channel_credentials_soon(migrate=True)
-
+    """Refresh before a Hermes restart and allow a manual SIGUSR1 refresh."""
     if hasattr(signal, "SIGUSR1"):
         previous = signal.getsignal(signal.SIGUSR1)
 
         def refresh_on_signal(signum, frame):
-            _refresh_channel_credentials_soon()
+            _refresh_channel_credentials()
             if callable(previous):
                 previous(signum, frame)
 
@@ -533,9 +583,9 @@ def install_channel_credential_refresh() -> None:
         return
 
     def request_restart(self, *args, **kwargs):
-        # Practical SIGUSR1 hook: the pinned handler funnels through here, and
-        # the process also re-fetches at the next start.
-        _refresh_channel_credentials_soon()
+        # Refresh first so the next config load sees the latest credentials;
+        # the restarted process also re-fetches before its own first load.
+        _refresh_channel_credentials()
         return original(self, *args, **kwargs)
 
     request_restart._xnobrain_channel_credentials = True
@@ -1427,6 +1477,13 @@ def install_runtime_channel_delegation() -> None:
 
 
 def main():
+    # Must run before Hermes imports config or creates platform adapters: the
+    # root profile's tokens are read from the process environment at that time.
+    try:
+        sync_gateway_channel_credentials(migrate=True, retry=True)
+    except Exception:
+        _LOGGER.warning("Gateway channel credential startup failed", exc_info=False)
+
     from .conversation_credentials import install_workspace_router_key_scope
 
     try:
