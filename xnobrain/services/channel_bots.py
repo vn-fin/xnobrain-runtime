@@ -62,6 +62,9 @@ _ZALO_QR_TTL_SECONDS = 120.0
 _ZALO_QR_START_SECONDS = 20.0
 _ZALO_QR_POLL_SECONDS = 0.5
 _LIMIT_NOTICE_MARKERS = ("lượt hỏi hôm nay", "quay lại vào ngày mai", "bot turns for today")
+# A channel bot answers people outside the organization, so it never gets
+# shell, code execution or desktop control, whatever the agent itself allows.
+_CHANNEL_BOT_BLOCKED_TOOLSETS = frozenset({"terminal", "code_execution", "computer_use"})
 _TOOL_LABELS = {
     "browser": "Trình duyệt web",
     "file": "Đọc/ghi tệp",
@@ -391,6 +394,12 @@ class ChannelBotsService:
             if str(tool) not in SAFE_TOOLSETS:
                 raise ServiceError(
                     "unknown Hermes toolset", status=422, code="unknown_tool"
+                )
+            if str(tool) in _CHANNEL_BOT_BLOCKED_TOOLSETS:
+                raise ServiceError(
+                    "toolset is not allowed for a channel bot",
+                    status=422,
+                    code="tool_not_allowed",
                 )
 
     def _apply_skills(
@@ -756,7 +765,7 @@ class ChannelBotsService:
             skills = []
         tools = [
             {"id": tool, "label": _TOOL_LABELS.get(tool, tool)}
-            for tool in sorted(SAFE_TOOLSETS)
+            for tool in sorted(SAFE_TOOLSETS - _CHANNEL_BOT_BLOCKED_TOOLSETS)
         ]
         return {"skills": skills, "tools": tools}
 

@@ -250,7 +250,7 @@ def _create(service, name="Bot Uu Viet", channel="Telegram", **kwargs):
         "workflow_ids": ["wf-1"],
         "approval_workflow_ids": ["awf-1"],
         "skills": ["skill-a"],
-        "tools": ["terminal"],
+        "tools": ["web"],
         "context": {
             "members": [{"name": "Chi Lan", "note": "Phu trach"}],
             "products": [{"name": "Goi A", "note": "San pham"}],
@@ -731,13 +731,22 @@ def test_options_lists_skills_and_safe_tools(service):
         "enabled": True,
     }
     tools = options["tools"]
-    assert [item["id"] for item in tools] == sorted(SAFE_TOOLSETS)
+    ids = [item["id"] for item in tools]
+    assert ids == sorted(SAFE_TOOLSETS - {"terminal", "code_execution", "computer_use"})
     labels = {item["id"]: item["label"] for item in tools}
     assert labels["browser"] == "Trình duyệt web"
     assert labels["session_search"] == "Tìm trong hội thoại cũ"
     assert labels["web"] == "Tìm trên web"
     for item in tools:
         assert set(item) == {"id", "label"}
+
+
+def test_channel_bot_rejects_risky_toolsets(service):
+    _create(service)
+    for tool in ("terminal", "code_execution", "computer_use"):
+        with pytest.raises(ServiceError) as caught:
+            service.patch_bot("bot-uu-viet", {"tools": [tool]})
+        assert caught.value.code == "tool_not_allowed"
 
 
 def test_patch_disables_removed_skills(service, platform):
