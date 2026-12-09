@@ -601,7 +601,9 @@ class ChannelBotsService:
                 )
             if status == "active":
                 ready = self._readiness(profile, record, channel)
-                if not all(ready.values()):
+                # Filters live in the prompt and groups are open, so a bot
+                # only needs a connected channel and instructions to run.
+                if not (ready["channel"] and ready["prompt"]):
                     raise ServiceError(
                         "channel bot is not ready",
                         status=409,

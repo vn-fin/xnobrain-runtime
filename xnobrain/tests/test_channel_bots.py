@@ -312,7 +312,7 @@ def test_unsupported_channels_are_422(service):
         assert raised.value.code == "unsupported_channel"
 
 
-def test_activation_requires_credential_prompt_and_filters(service, monkeypatch):
+def test_activation_requires_credential_and_prompt(service, monkeypatch):
     _create(service, prompt="", filters={"scope": [], "block": []})
     with pytest.raises(ServiceError) as raised:
         service.patch_bot("bot-uu-viet", {"status": "active"})
@@ -326,6 +326,10 @@ def test_activation_requires_credential_prompt_and_filters(service, monkeypatch)
     with pytest.raises(ServiceError) as raised:
         service.patch_bot("bot-uu-viet", {"status": "active"})
     assert raised.value.code == "channel_bot_not_ready"
+
+    # Filters are optional: they live in the prompt.
+    service.patch_bot("bot-uu-viet", {"prompt": "Trả lời ngắn gọn."})
+    assert service.patch_bot("bot-uu-viet", {"status": "active"})["status"] == "active"
 
 
 def test_active_open_access_and_credential_put(service, platform, monkeypatch):
