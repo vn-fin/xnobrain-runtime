@@ -279,10 +279,24 @@ def install_gateway_group_approval() -> None:
             if profile_home is not None and group_id:
                 _report_group_seen(runner, source, profile_home, group_id)
             return False
+        if _zalo_bot_dm_is_open(runner, source):
+            return True
         return original(runner, source, *args, **kwargs)
 
     GatewayRunner._is_user_authorized = is_user_authorized
     GatewayRunner._xnobrain_group_approval = True
+
+
+def _zalo_bot_dm_is_open(runner, source) -> bool:
+    """Admit a Zalo Bot DM when the bot's configured dm_policy is "open"."""
+    if _source_platform(source) != "zalo_bot":
+        return False
+    finder = getattr(runner, "_adapter_for_source", None)
+    try:
+        adapter = finder(source) if callable(finder) else None
+    except Exception:
+        adapter = None
+    return adapter is not None and _adapter_dm_policy(adapter, "ZALO_BOT_DM_POLICY") == "open"
 
 
 def _current_profile():
@@ -905,6 +919,15 @@ def install_gateway_zalo_bot_open_access() -> None:
         cls = type(adapter)
         if cls.__name__ == "ZaloAdapter" and callable(getattr(cls, "_passes_allowlist", None)):
             _wrap_zalo_bot_open_access(cls)
+            # The adapter coerces "open" to "disabled" and drops every DM before
+            # _passes_allowlist runs. "pairing" with no allowlist forwards the
+            # DM; the gateway authorization wrapper then admits it as open.
+            if (
+                _adapter_dm_policy(adapter, "ZALO_BOT_DM_POLICY") == "open"
+                and getattr(adapter, "dm_policy", "") == "disabled"
+            ):
+                adapter.dm_policy = "pairing"
+                adapter._dm_policy = "pairing"
         return adapter
 
     GatewayRunner._create_adapter = create_adapter
