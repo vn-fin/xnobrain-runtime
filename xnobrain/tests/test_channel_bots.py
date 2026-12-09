@@ -472,6 +472,8 @@ def test_activity_empty_and_basic(service, platform, monkeypatch):
     activity = service.activity("bot-uu-viet")
     assert [item["kind"] for item in activity["items"]] == ["blocked", "reply"]
     assert activity["items"][1]["actor"] == "Chi Lan"
+    assert activity["items"][1]["question"] == "Xin chao"
+    assert activity["items"][0]["question"] == ""
     assert activity["items"][1]["text"] == "Xin chao, toi co the giup gi?"
     assert activity["items"][0]["text"] == ""
     assert activity["next_cursor"] == ""

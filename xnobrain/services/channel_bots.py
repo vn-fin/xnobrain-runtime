@@ -175,7 +175,7 @@ def _message_text(value: Any) -> str:
 
 
 def _session_replies(state_path: Path, channel: str, owner: str, seen: set[str]):
-    """Yield (actor, asked_at, reply) for each answered user turn in a state.db.
+    """Yield (actor, asked_at, question, reply) for each answered user turn.
 
     ``owner`` limits a shared (root) database to one bot's sessions by their
     ``agent:<owner>:`` session key. Read-only; any error yields nothing.
@@ -207,7 +207,7 @@ def _session_replies(state_path: Path, channel: str, owner: str, seen: set[str])
                 " WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY id",
                 (session_id,),
             ).fetchall()
-            pending: tuple[str, float] | None = None
+            pending: tuple[str, float, str] | None = None
             for role, content, timestamp, metadata in rows:
                 if role == "user":
                     try:
@@ -224,7 +224,7 @@ def _session_replies(state_path: Path, channel: str, owner: str, seen: set[str])
                         actor = str(
                             meta.get("sender_name") or meta.get("user_name") or actor
                         )
-                    pending = (actor, moment)
+                    pending = (actor, moment, _message_text(content).strip())
                     continue
                 if pending is None:
                     continue
@@ -239,7 +239,7 @@ def _session_replies(state_path: Path, channel: str, owner: str, seen: set[str])
                 if not text:
                     continue
                 if text != "NO_REPLY":
-                    yield pending[0], pending[1], text
+                    yield pending[0], pending[1], pending[2], text
                 pending = None
     except sqlite3.Error:
         return
@@ -776,7 +776,7 @@ class ChannelBotsService:
         today = _day_key()
         events: list[tuple[float, dict[str, Any]]] = []
 
-        def add(moment: float, actor: str, kind: str, text: str) -> None:
+        def add(moment: float, actor: str, kind: str, text: str, question: str = "") -> None:
             if _day_key(moment) != today:
                 return
             events.append(
@@ -787,6 +787,8 @@ class ChannelBotsService:
                         "actor": _text(actor),
                         "kind": kind,
                         "text": text if kind == "blocked" else _text(text, _MAX_ACTIVITY_TEXT),
+                        # Blocked content is never echoed back.
+                        "question": "" if kind == "blocked" else _text(question, _MAX_ACTIVITY_TEXT),
                     },
                 )
             )
@@ -800,11 +802,11 @@ class ChannelBotsService:
             sources.append((Path(root) / "state.db", Path(profile).name))
         seen: set[str] = set()
         for state_path, owner in sources:
-            for actor, moment, text in _session_replies(state_path, channel, owner, seen):
+            for actor, moment, question, text in _session_replies(state_path, channel, owner, seen):
                 if _is_limit_notice(text):
                     add(moment, actor, "blocked", "")
                 else:
-                    add(moment, actor, "reply", text)
+                    add(moment, actor, "reply", text, question)
 
         # The daily-limit notice is sent without an agent turn, so it is only
         # in the Zalo Bot history.
