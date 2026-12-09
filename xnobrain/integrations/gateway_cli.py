@@ -885,19 +885,45 @@ def install_gateway_zalo_bot_open_access() -> None:
     try:
         from plugins.platforms.zalo_bot.adapter import ZaloAdapter
     except Exception:
-        _LOGGER.warning("gateway Zalo Bot open-access wrapper unavailable: import failed")
+        ZaloAdapter = None
+    if ZaloAdapter is not None:
+        _wrap_zalo_bot_open_access(ZaloAdapter)
+    # The plugin loader imports the adapter again under its own module name
+    # (hermes_plugins.zalo_bot__<hash>.adapter), so that class is a different
+    # object. Wrap whatever class the gateway actually instantiates.
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:
+        _LOGGER.warning("gateway Zalo Bot open-access wrapper unavailable: gateway import failed")
         return
-    if getattr(ZaloAdapter, "_xnobrain_open_access_wrapper", False):
+    if getattr(GatewayRunner, "_xnobrain_zalo_open_access", False):
         return
-    original = ZaloAdapter._passes_allowlist
+    original_create = GatewayRunner._create_adapter
+
+    def create_adapter(runner, *args, **kwargs):
+        adapter = original_create(runner, *args, **kwargs)
+        cls = type(adapter)
+        if cls.__name__ == "ZaloAdapter" and callable(getattr(cls, "_passes_allowlist", None)):
+            _wrap_zalo_bot_open_access(cls)
+        return adapter
+
+    GatewayRunner._create_adapter = create_adapter
+    GatewayRunner._xnobrain_zalo_open_access = True
+
+
+def _wrap_zalo_bot_open_access(adapter_class) -> None:
+    """Relax only open-policy DM rejections on one Zalo Bot adapter class."""
+    if getattr(adapter_class, "_xnobrain_open_access_wrapper", False):
+        return
+    original = adapter_class._passes_allowlist
 
     def passes_allowlist(self, user_id):
         if original(self, user_id):
             return True
         return _adapter_dm_policy(self, "ZALO_BOT_DM_POLICY") == "open"
 
-    ZaloAdapter._passes_allowlist = passes_allowlist
-    ZaloAdapter._xnobrain_open_access_wrapper = True
+    adapter_class._passes_allowlist = passes_allowlist
+    adapter_class._xnobrain_open_access_wrapper = True
 
 
 def _group_intake_policy(adapter) -> str:
