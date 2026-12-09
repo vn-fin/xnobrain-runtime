@@ -28,6 +28,13 @@ from .accounting_context import (
     inference_accounting,
 )
 from .channel_platforms import get_platform, group_platform_ids, platform_ids
+from .credential_guard import (
+    install as install_credential_guard,
+)
+from .credential_guard import (
+    install_gateway_outbound_redaction,
+    redact_known_values,
+)
 from .llm_router_support import LLM_ROUTER_DEFAULT_MODEL, LLMRouterAPIError
 
 _LOGGER = logging.getLogger(__name__)
@@ -126,6 +133,11 @@ class _GatewayIngressRedaction(logging.Filter):
             record.msg = "gateway ingress event redacted"
             record.args = ()
             return True
+        redacted = redact_known_values(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+            message = redacted
         for prefix in _REDACTED_INGRESS_PREFIXES:
             if message.startswith(prefix):
                 record.msg = "gateway ingress event redacted"
@@ -1364,9 +1376,11 @@ def main():
         # Applied before config load so the gateway's own startup scope and
         # every multiplexed per-turn scope see the workspace Router key.
         install_workspace_router_key_scope()
+        install_credential_guard()
         install_gateway_platform_credential_gate()
         install_gateway_log_redaction()
         install_gateway_pairing_messages()
+        install_gateway_outbound_redaction()
         install_gateway_group_approval()
         install_gateway_discord_access()
         install_gateway_zalo_bot_open_access()

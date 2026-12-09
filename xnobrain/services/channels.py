@@ -42,6 +42,7 @@ from ..integrations.channel_tool_common import (
     MIN_RETENTION_DAYS,
 )
 from ..integrations.control_mcp_grants import WorkspaceMcpGrantClient
+from ..integrations.credential_guard import redact_for_profile
 from ..integrations.plugin_artifacts import builtin_platform_metadata
 from ..repositories.channels import (
     DEFAULT_GROUP_DAILY_LIMIT,
@@ -792,6 +793,7 @@ class ChannelsService:
     ) -> dict[str, Any]:
         """Deliver approved text, then link a personal thread to this conversation."""
         profile = self._profile(agent_id)
+        text = redact_for_profile(text, profile)
         self._conversation_exists(agent_id, conversation_id)
         limit = zalo_channels.max_message_length(platform)
         if len(text) > limit:
@@ -1270,7 +1272,7 @@ class ChannelsService:
             raise ServiceError("channel turn failed", status=502, code="channel_turn_failed")
         raw_usage = record.get("usage")
         usage = raw_usage if isinstance(raw_usage, Mapping) else {}
-        reply = str(record.get("output") or "")
+        reply = redact_for_profile(str(record.get("output") or ""), profile)
         if connect_requested:
             reply = _TOKEN_CONNECT_INSTRUCTIONS.get(
                 request["platform"], _GATEWAY_CONNECT_INSTRUCTION
