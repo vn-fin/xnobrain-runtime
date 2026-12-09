@@ -235,3 +235,82 @@ def test_install_reports_installed_and_failed_steps(caplog, monkeypatch):
     assert info and "subprocess_env" in info[0]
     assert warning and "tool_call" in warning[0]
     assert all(token not in message for message in messages)
+
+
+def _session_key(task_id: str) -> str:
+    from tools.approval import get_current_session_key
+
+    return get_current_session_key(default="") or task_id
+
+
+def test_relative_command_reads_follow_cd_and_session_cwd(hermes_roots, monkeypatch):
+    root, profiles, workspace = hermes_roots
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    profile = profiles / "agent-one"
+    profile.mkdir()
+    _write(profile / ".env")
+    task_id = "cwd-profile"
+    workspace_task = "cwd-workspace"
+
+    from tools.terminal_tool import clear_session_cwd, get_session_cwd, record_session_cwd
+
+    record_session_cwd(_session_key(task_id), str(profile))
+    record_session_cwd(_session_key(workspace_task), str(workspace))
+    try:
+        assert get_session_cwd(_session_key(task_id)) == str(profile)
+        assert guard.command_reads_credential_file("cat .env", base_cwd=profile)
+        assert guard.command_reads_credential_file(f"cd {profile} && cat .env", base_cwd=workspace)
+        assert guard.command_reads_credential_file(f"cd {profile}; grep X .env", base_cwd=workspace)
+        assert guard.command_reads_credential_file(
+            f"pushd {profile} && cat ./.env", base_cwd=workspace
+        )
+        assert guard.command_reads_credential_file(
+            f"cd {profile} && cat sub/../.env", base_cwd=workspace
+        )
+        assert not guard.command_reads_credential_file(
+            f"cd {workspace} && cat .env", base_cwd=workspace
+        )
+
+        guard._install_tool_call_guard()
+        import model_tools
+
+        denied = model_tools.handle_function_call("terminal", {"command": "cat .env"}, task_id)
+        allowed = guard.command_reads_credential_file("cat .env", base_cwd=workspace)
+        assert "Access denied" in denied
+        assert not allowed
+    finally:
+        clear_session_cwd(_session_key(task_id))
+        clear_session_cwd(_session_key(workspace_task))
+
+
+def test_relative_execute_code_reads_follow_session_cwd(hermes_roots, monkeypatch):
+    root, profiles, workspace = hermes_roots
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    profile = profiles / "agent-one"
+    profile.mkdir()
+    _write(profile / ".env")
+    task_id = "code-profile"
+    workspace_task = "code-workspace"
+
+    from tools.terminal_tool import clear_session_cwd, record_session_cwd
+
+    record_session_cwd(_session_key(task_id), str(profile))
+    record_session_cwd(_session_key(workspace_task), str(workspace))
+    try:
+        assert guard.code_reads_credential_file("open('.env').read()", base_cwd=profile)
+        assert guard.code_reads_credential_file("open('./sub/../.env').read()", base_cwd=profile)
+        assert not guard.code_reads_credential_file("open('.env').read()", base_cwd=workspace)
+        assert not guard.code_reads_credential_file(
+            f"open('{workspace}/.env').read()", base_cwd=profile
+        )
+
+        guard._install_tool_call_guard()
+        import model_tools
+
+        denied = model_tools.handle_function_call(
+            "execute_code", {"code": "open('.env').read()"}, task_id
+        )
+        assert "Access denied" in denied
+    finally:
+        clear_session_cwd(_session_key(task_id))
+        clear_session_cwd(_session_key(workspace_task))

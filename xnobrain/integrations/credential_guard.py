@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -364,6 +365,9 @@ def _expand_path_token(token: str) -> str:
     return expanded
 
 
+_STRING_LITERAL = re.compile(r"(?P<quote>['\"])(?P<value>.*?)(?P=quote)", re.S)
+
+
 def _path_token_denied(token: str) -> bool:
     expanded = _expand_path_token(token)
     if not expanded:
@@ -375,28 +379,119 @@ def _path_token_denied(token: str) -> bool:
     return _is_profile_env_path(expanded)
 
 
-def _text_references_profile_env(text: str, *, code: bool = False) -> bool:
+def _basename(token: str) -> str:
+    return str(token).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def _cwd_inside_profile(cwd: Path | str | None) -> bool:
+    if cwd is None:
+        return False
+    resolved = _resolved(cwd)
+    return any(_is_within(resolved, root) for root in _scope_roots())
+
+
+def _credential_token_is_denied(token: str, cwd: Path) -> bool:
+    cleaned = unquote(str(token or "")).strip("\"'`()[]{}<>").rstrip(".,;:")
+    if not cleaned or cleaned.startswith("-"):
+        return False
+    candidates = [cleaned]
+    if "=" in cleaned and not cleaned.startswith("="):
+        value = cleaned.split("=", 1)[1].strip()
+        if value:
+            candidates.append(value)
+    for candidate in candidates:
+        if not _is_credential_basename(_basename(candidate)):
+            continue
+        expanded = _expand_path_token(candidate)
+        if os.path.isabs(expanded) or expanded.startswith(("~", "$")):
+            if _path_token_denied(candidate):
+                return True
+            continue
+        resolved = _resolved(Path(cwd) / expanded)
+        if _is_profile_env_path(resolved):
+            return True
+    return False
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        tokens = segment.split()
+    return [token.strip("\"'`()[]{}<>") for token in tokens if token.strip("\"'`()[]{}<>")]
+
+
+def _command_relative_reference(command: str, base_cwd: Path | str | None) -> bool:
+    cwd = _resolved(base_cwd or os.getcwd())
+    for segment in re.split(r"&&|\|\||;|\n", command):
+        tokens = _shell_tokens(segment)
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in {"cd", "pushd"}:
+                index += 1
+                while index < len(tokens) and tokens[index].startswith("-"):
+                    index += 1
+                if index < len(tokens):
+                    target = tokens[index]
+                    if target not in {"-", "~-"}:
+                        expanded = _expand_path_token(target)
+                        if expanded and not expanded.startswith("$") and "://" not in expanded:
+                            if not os.path.isabs(expanded):
+                                expanded = os.path.join(str(cwd), expanded)
+                            cwd = _resolved(expanded)
+                    index += 1
+                continue
+            if _credential_token_is_denied(token, cwd):
+                return True
+            index += 1
+    return False
+
+
+def _code_relative_reference(code: str, base_cwd: Path | str | None) -> bool:
+    if not _cwd_inside_profile(base_cwd):
+        return False
+    for match in _STRING_LITERAL.finditer(code):
+        literal = match.group("value").strip()
+        if not literal or "://" in literal:
+            continue
+        if not _is_credential_basename(_basename(literal)):
+            continue
+        if os.path.isabs(literal) or literal.startswith(("~", "$")):
+            continue
+        return True
+    return False
+
+
+def _text_references_profile_env(
+    text: str, *, code: bool = False, base_cwd: Path | str | None = None
+) -> bool:
     marker = _CODE_HERMES_MARKER if code else _HERMES_HOME_MARKER
     if marker.search(text) and _PLAIN_ENV_NAME.search(text):
         return True
     for match in _PATH_REFERENCE.finditer(text):
         if _path_token_denied(match.group("path")):
             return True
+    if base_cwd is not None:
+        if code and _code_relative_reference(text, base_cwd):
+            return True
+        if not code and _command_relative_reference(text, base_cwd):
+            return True
     return False
 
 
-def command_reads_credential_file(command: Any) -> bool:
-    """True only when a command names a Hermes profile credential file or proc environ."""
+def command_reads_credential_file(command: Any, base_cwd: Path | str | None = None) -> bool:
+    """True only when a command names a profile credential file or proc environ."""
     if not isinstance(command, str) or not command.strip():
         return False
-    return _text_references_profile_env(command)
+    return _text_references_profile_env(command, base_cwd=base_cwd)
 
 
-def code_reads_credential_file(code: Any) -> bool:
-    """True only when Python code names a Hermes profile credential file or proc environ."""
+def code_reads_credential_file(code: Any, base_cwd: Path | str | None = None) -> bool:
+    """True only when Python code names a profile credential file or proc environ."""
     if not isinstance(code, str) or not code.strip():
         return False
-    return _text_references_profile_env(code, code=True)
+    return _text_references_profile_env(code, code=True, base_cwd=base_cwd)
 
 
 def _install_subprocess_env_guard() -> None:
@@ -502,6 +597,43 @@ def _denied_tool_result(function_name: str) -> str:
     )
 
 
+def _task_cwd(task_id: Any = "") -> Path:
+    """Resolve the task's effective cwd using Hermes' terminal/execute_code ladder."""
+    key = str(task_id or "")
+    try:
+        from tools.approval import get_current_session_key
+
+        key = get_current_session_key(default="") or key
+    except Exception:
+        pass
+    try:
+        from tools.terminal_tool import get_session_cwd
+
+        recorded = get_session_cwd(key)
+        if recorded:
+            return _resolved(recorded)
+    except Exception:
+        pass
+    try:
+        from tools.file_tools import _registered_task_cwd_override
+
+        override = _registered_task_cwd_override(key or "default")
+        if override:
+            return _resolved(override)
+    except Exception:
+        pass
+    configured = os.environ.get("TERMINAL_CWD", "").strip()
+    if configured:
+        return _resolved(os.path.expanduser(configured))
+    return _resolved(os.getcwd())
+
+
+def _call_task_id(args: tuple, kwargs: dict) -> Any:
+    if "task_id" in kwargs:
+        return kwargs.get("task_id")
+    return args[0] if args else ""
+
+
 def _install_tool_call_guard() -> None:
     """Refuse terminal and execute_code calls that address credential files."""
     try:
@@ -515,11 +647,23 @@ def _install_tool_call_guard() -> None:
 
     def handle_function_call(function_name, function_args, *args, **kwargs):
         if isinstance(function_args, Mapping):
+            task_id = _call_task_id(args, kwargs)
+            base_cwd = _task_cwd(task_id)
             command = function_args.get("command")
             code = function_args.get("code")
-            if function_name == "terminal" and command_reads_credential_file(command):
-                return _denied_tool_result("terminal")
-            if function_name == "execute_code" and code_reads_credential_file(code):
+            if function_name == "terminal":
+                workdir = function_args.get("workdir")
+                if workdir:
+                    expanded = _expand_path_token(str(workdir))
+                    if expanded:
+                        if not os.path.isabs(expanded):
+                            expanded = os.path.join(str(base_cwd), expanded)
+                        base_cwd = _resolved(expanded)
+                if command_reads_credential_file(command, base_cwd=base_cwd):
+                    return _denied_tool_result("terminal")
+            if function_name == "execute_code" and code_reads_credential_file(
+                code, base_cwd=base_cwd
+            ):
                 return _denied_tool_result("execute_code")
         result = original(function_name, function_args, *args, **kwargs)
         if isinstance(result, str):
