@@ -772,6 +772,87 @@ def install_gateway_turns():
     AIAgent._xnobrain_gateway_attribution = True
 
 
+def _gateway_session_key_profile(store, session_key: str) -> str | None:
+    """Decode a gateway session key's profile with Hermes' own helper.
+
+    Upstream exposes ``SessionStore._profile_from_session_key``; the local copy
+    keeps isolation working if a future Hermes moves or drops that helper.
+    """
+    decoder = getattr(store, "_profile_from_session_key", None)
+    if callable(decoder):
+        return decoder(session_key)
+    parts = str(session_key or "").split(":")
+    if not parts or parts[0] != "agent":
+        return None
+    namespace = parts[1] if len(parts) > 1 and parts[1] else "main"
+    return "default" if namespace == "main" else namespace
+
+
+def install_gateway_session_profile_isolation() -> None:
+    """Keep a multiplexed profile from recovering another profile's session.
+
+    Multiplexed profiles share one ``state.db``. When a new session key has no
+    routing entry, Hermes falls back to the latest row for the platform peer
+    and, while multiplexing, allows any recovered row. A Telegram DM chat id is
+    the user id for every bot in the workspace, so that fallback can hand the
+    root agent's transcript to a channel bot profile. Narrow the guard to the
+    requested profile while multiplexing; without multiplex, defer to upstream.
+    """
+    try:
+        from gateway import session as gateway_session
+    except Exception:
+        _LOGGER.warning(
+            "gateway session profile isolation unavailable: gateway import failed"
+        )
+        return
+    store = getattr(gateway_session, "SessionStore", None)
+    original = getattr(store, "_recovered_row_allowed_for_active_profile", None)
+    if not callable(original):
+        _LOGGER.warning(
+            "gateway session profile isolation unavailable: "
+            "SessionStore._recovered_row_allowed_for_active_profile missing"
+        )
+        return
+    if getattr(original, "_xnobrain_profile_isolation", False):
+        return
+    if not callable(getattr(store, "_profile_from_session_key", None)):
+        _LOGGER.warning(
+            "gateway session profile isolation: SessionStore._profile_from_session_key "
+            "missing; decoding session-key profiles locally"
+        )
+
+    def recovered_row_allowed_for_active_profile(
+        store_instance, *, requested_session_key: str, recovered: dict
+    ) -> bool:
+        if not getattr(store_instance.config, "multiplex_profiles", False):
+            return original(
+                store_instance,
+                requested_session_key=requested_session_key,
+                recovered=recovered,
+            )
+        recovered_key = str(recovered.get("session_key") or "")
+        if recovered_key == requested_session_key:
+            return True
+        requested_profile = _gateway_session_key_profile(
+            store_instance, requested_session_key
+        )
+        recovered_profile = (
+            _gateway_session_key_profile(store_instance, recovered_key)
+            if recovered_key
+            else None
+        )
+        if recovered_profile is None:
+            # Legacy rows carry no profile namespace; they belong to main only.
+            return requested_profile == "default"
+        return recovered_profile == requested_profile
+
+    recovered_row_allowed_for_active_profile._xnobrain_profile_isolation = True
+    recovered_row_allowed_for_active_profile._xnobrain_original = original
+    store._recovered_row_allowed_for_active_profile = (
+        recovered_row_allowed_for_active_profile
+    )
+
+
 def _env_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1767,6 +1848,7 @@ def main():
         install_gateway_pairing_locking()
         install_gateway_turns()
         install_gateway_model_resolution()
+        install_gateway_session_profile_isolation()
         install_runtime_channel_delegation()
         enforce(manager)
 
