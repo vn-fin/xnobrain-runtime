@@ -873,8 +873,11 @@ class ChannelBotsService:
             bot_id,
             {
                 "model": bot_id,
+                # Conversation runs read SOUL.md, not agent.system_prompt, so
+                # the test turn carries the composed prompt the channel uses.
                 "messages": [
-                    {"role": "user", "content": str(body.get("content") or "")}
+                    {"role": "system", "content": self._compose_prompt(record)},
+                    {"role": "user", "content": str(body.get("content") or "")},
                 ],
             },
             trusted,

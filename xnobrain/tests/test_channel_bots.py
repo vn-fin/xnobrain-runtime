@@ -502,10 +502,10 @@ def test_chat_runs_agent_without_sending(service, platform, monkeypatch):
     )
     assert result == {"content": "Tra loi thu", "source": "test"}
     call = platform.agent_api.calls[-1]
-    assert call["body"] == {
-        "model": "bot-uu-viet",
-        "messages": [{"role": "user", "content": "Xin chao"}],
-    }
+    assert call["body"]["model"] == "bot-uu-viet"
+    system, user = call["body"]["messages"]
+    assert system["role"] == "system" and system["content"]
+    assert user == {"role": "user", "content": "Xin chao"}
     assert call["trusted"].subject == "user-1"
     assert call["title"].startswith("Thử hỏi bot ")
 
