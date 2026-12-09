@@ -27,7 +27,7 @@ from .accounting_context import (
     accounting_enabled,
     inference_accounting,
 )
-from .channel_platforms import group_platform_ids, platform_ids
+from .channel_platforms import get_platform, group_platform_ids, platform_ids
 from .llm_router_support import LLM_ROUTER_DEFAULT_MODEL, LLMRouterAPIError
 
 _LOGGER = logging.getLogger(__name__)
@@ -261,9 +261,7 @@ def install_gateway_group_approval() -> None:
             profile_home = _profile_home_for(runner, source)
             platform = _source_platform(source)
             group_id = _group_id(source)
-            if profile_home is not None and _group_is_approved(
-                profile_home, platform, group_id
-            ):
+            if profile_home is not None and _group_is_approved(profile_home, platform, group_id):
                 return True
             if profile_home is not None and group_id:
                 _report_group_seen(runner, source, profile_home, group_id)
@@ -414,6 +412,78 @@ def _platform_extra_model(config, platform):
     if not isinstance(extra, Mapping):
         return ""
     return str(extra.get("model") or "").strip()
+
+
+def _gateway_platform_secret(name: str) -> str | None:
+    """Read one channel credential through Hermes' profile secret scope."""
+    try:
+        from gateway.config import _getenv
+    except Exception:
+        return os.environ.get(name)
+    try:
+        return _getenv(name)
+    except Exception:
+        return os.environ.get(name)
+
+
+def _required_platform_credentials(platform):
+    """Return the required credential descriptors for one gateway platform."""
+    entry = get_platform(getattr(platform, "value", platform))
+    if entry is None:
+        return ()
+    return entry.required_credentials
+
+
+def apply_gateway_platform_credential_gate(config, secret=None):
+    """Treat enabled platforms with missing required credentials as unconfigured.
+
+    Only this process's in-memory gateway config changes. The persisted channel
+    config keeps ``enabled: true`` so the API/UI can keep reporting the channel
+    as enabled with a ``needs_token`` state and the operator can restore it.
+    """
+    lookup = secret or _gateway_platform_secret
+    platforms = getattr(config, "platforms", None)
+    if not isinstance(platforms, Mapping):
+        return config
+    skipped: list[str] = []
+    for platform, platform_config in platforms.items():
+        if not getattr(platform_config, "enabled", False):
+            continue
+        required = _required_platform_credentials(platform)
+        if not required:
+            continue
+        if any(not str(lookup(item.env) or "").strip() for item in required):
+            platform_config.enabled = False
+            skipped.append(str(getattr(platform, "value", platform)))
+    if skipped:
+        _LOGGER.info(
+            "Gateway skips channel platform(s) without required credentials: %s",
+            ", ".join(sorted(skipped)),
+        )
+    return config
+
+
+def install_gateway_platform_credential_gate() -> None:
+    """Gate every loaded gateway config, including multiplexed profile reloads."""
+    from gateway import config as gateway_config
+    from gateway import run as gateway_run
+
+    current = gateway_config.load_gateway_config
+    if getattr(current, "_xnobrain_platform_credential_gate", False):
+        return
+
+    def guarded_load_gateway_config(*args, **kwargs):
+        config = current(*args, **kwargs)
+        try:
+            return apply_gateway_platform_credential_gate(config)
+        except Exception:
+            _LOGGER.warning("Gateway channel credential gate failed", exc_info=True)
+            return config
+
+    guarded_load_gateway_config._xnobrain_platform_credential_gate = True
+    gateway_config.load_gateway_config = guarded_load_gateway_config
+    if getattr(gateway_run, "load_gateway_config", None) is current:
+        gateway_run.load_gateway_config = guarded_load_gateway_config
 
 
 def _channel_model_override(config, platform):
@@ -668,9 +738,7 @@ def install_gateway_discord_access() -> None:
         )
         if allowed:
             return True
-        return _discord_wrapper_allows(
-            self, is_dm=bool(is_dm), channel_ids=channel_ids
-        )
+        return _discord_wrapper_allows(self, is_dm=bool(is_dm), channel_ids=channel_ids)
 
     DiscordAdapter._is_allowed_user = is_allowed_user
     DiscordAdapter._xnobrain_access_wrapper = True
@@ -713,9 +781,7 @@ def _group_intake_policy(adapter) -> str:
     return str(policy or "").strip().lower()
 
 
-def _install_adapter_group_wrapper(
-    adapter_class, method_name: str = "_is_group_allowed"
-) -> None:
+def _install_adapter_group_wrapper(adapter_class, method_name: str = "_is_group_allowed") -> None:
     """Admit groups the adapter would drop before Runtime group approval.
 
     The wrapper keeps ``group_policy: disabled`` exactly disabled. Every other
@@ -968,9 +1034,7 @@ async def _post_group_seen(_runner, source, profile_home: Path, group_id: str) -
         }
         if group_name:
             payload["group_name"] = group_name
-        sender_name = " ".join(
-            str(getattr(source, "user_name", "") or "").split()
-        )[:100]
+        sender_name = " ".join(str(getattr(source, "user_name", "") or "").split())[:100]
         if sender_name:
             payload["sender_name"] = sender_name
         import httpx
@@ -1003,9 +1067,7 @@ def _report_group_seen(runner, source, profile_home: Path, group_id: str) -> Non
     loop.create_task(_post_group_seen(runner, source, profile_home, group_id))
 
 
-def _group_limit_notice(
-    profile_home: Path, platform: str, group_id: str, sender_id: str
-) -> str:
+def _group_limit_notice(profile_home: Path, platform: str, group_id: str, sender_id: str) -> str:
     """Return the bilingual limit notice, at most once per sender per window."""
     key = (str(profile_home), platform, group_id, sender_id)
     now = time.monotonic()
@@ -1302,6 +1364,7 @@ def main():
         # Applied before config load so the gateway's own startup scope and
         # every multiplexed per-turn scope see the workspace Router key.
         install_workspace_router_key_scope()
+        install_gateway_platform_credential_gate()
         install_gateway_log_redaction()
         install_gateway_pairing_messages()
         install_gateway_group_approval()
