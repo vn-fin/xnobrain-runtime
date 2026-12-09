@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -14,7 +17,7 @@ from typing import Any, Mapping
 
 import httpx
 
-from ..integrations import control_channel_credentials
+from ..integrations import control_channel_credentials, zalo_channels
 from ..integrations.channel_platforms import get_platform
 from ..repositories.channels import DEFAULT_GROUP_DAILY_LIMIT, MAX_GROUP_DAILY_LIMIT
 from .base import ServiceError, iso
@@ -29,8 +32,14 @@ except Exception:  # pragma: no cover - fixed-offset fallback
 
 _LOGGER = logging.getLogger(__name__)
 BOT_FILE = "channel_bot.json"
-V2_CHANNELS = {"Telegram": "telegram", "Zalo": "zalo_bot"}
+V2_CHANNELS = {
+    "Telegram": "telegram",
+    "Zalo": "zalo_bot",
+    "ZaloCN": "zalo",
+    "Slack": "slack",
+}
 SUPPORTED_CHANNELS = frozenset(V2_CHANNELS.values())
+_V2_BY_INTERNAL = {internal: name for name, internal in V2_CHANNELS.items()}
 BOT_STATUSES = frozenset({"draft", "active", "paused"})
 _DEFAULT_TONE = "Thân thiện, chuyên nghiệp"
 _MAX_PROMPT_CHARS = 19_000
@@ -40,7 +49,13 @@ _MAX_ACTIVITY_TEXT = 280
 _ACTIVITY_PAGE = 50
 _TELEGRAM_GET_ME = "https://api.telegram.org/bot{}/getMe"
 _ZALO_BOT_GET_ME = "https://bot-api.zaloplatforms.com/bot{}/getMe"
+_SLACK_AUTH_TEST = "https://slack.com/api/auth.test"
 _HTTP_TIMEOUT_SECONDS = 5.0
+# A personal Zalo login runs through the channel bridge; the dashboard session
+# only tracks the QR shown on screen.
+_ZALO_QR_TTL_SECONDS = 120.0
+_ZALO_QR_START_SECONDS = 20.0
+_ZALO_QR_POLL_SECONDS = 0.5
 _LIMIT_NOTICE_MARKERS = ("lượt hỏi hôm nay", "quay lại vào ngày mai", "bot turns for today")
 _TOOL_LABELS = {
     "browser": "Trình duyệt web",
@@ -63,7 +78,7 @@ _TOOL_LABELS = {
 
 
 def _v2_channel(internal: object) -> str:
-    return "Telegram" if str(internal or "") == "telegram" else "Zalo"
+    return _V2_BY_INTERNAL.get(str(internal or ""), "")
 
 
 def _internal_channel(value: object) -> str | None:
@@ -276,6 +291,10 @@ class ChannelBotsService:
         self.platform = platform
         self.channels = platform.channels
         self.repository = platform.repository
+        # Personal Zalo QR login sessions created by this process, keyed by an
+        # unguessable token and bound to exactly one bot profile.
+        self._zalo_qr_sessions: dict[str, dict[str, Any]] = {}
+        self._zalo_qr_active: dict[str, str] = {}
 
     # -- storage ----------------------------------------------------------
 
@@ -488,6 +507,29 @@ class ChannelBotsService:
                 return True, control_channel_credentials.mask_secret(value) or ""
         return False, ""
 
+    def _zalo_connected(self, bot_id: str) -> bool:
+        """A personal Zalo bot is connected while its bridge reports so."""
+        try:
+            health = self.channels.zalo_bridge_health(bot_id) or {}
+        except Exception:
+            return False
+        return zalo_channels.bridge_status(health.get("status")) == "connected"
+
+    def _zalo_account(self, bot_id: str) -> dict[str, str] | None:
+        """Read the signed-in Zalo account, never failing the caller."""
+        try:
+            result = self.channels.call_zalo_bridge(bot_id, "/me")
+        except Exception:
+            return None
+        data = result.get("data") if isinstance(result, Mapping) else None
+        if not isinstance(data, Mapping):
+            return None
+        name = _text(data.get("displayName") or data.get("name"), 120)
+        avatar = str(data.get("avatar") or "").strip()[:500]
+        if not name and not avatar:
+            return None
+        return {"name": name, "avatar": avatar}
+
     # -- DTO --------------------------------------------------------------
 
     def _groups(self, profile: Path, channel: str) -> list[dict[str, Any]]:
@@ -536,20 +578,29 @@ class ChannelBotsService:
         )
         gateway_connected = False
         try:
-            gateway_connected = (
-                str(
-                    self.channels._bot_channel_state(
-                        profile,
-                        self.channels.repository.config(profile),
-                        self.channels._gateway_state(),
-                        channel,
-                    ).get("status")
-                    or ""
+            if channel == "zalo":
+                gateway_connected = self._zalo_connected(bot_id)
+            else:
+                gateway_connected = (
+                    str(
+                        self.channels._bot_channel_state(
+                            profile,
+                            self.channels.repository.config(profile),
+                            self.channels._gateway_state(),
+                            channel,
+                        ).get("status")
+                        or ""
+                    )
+                    == "connected"
                 )
-                == "connected"
-            )
         except Exception:
             gateway_connected = False
+        if channel == "zalo":
+            # A personal Zalo account has no token: its signed-in bridge is
+            # the credential, and a previous token test never applies.
+            present = gateway_connected
+            key_masked = ""
+            failed = False
         connected = bool(present and not failed and (gateway_connected or get_me_ok))
         if not present:
             connection = {"state": "needs_token", "error": None}
@@ -792,9 +843,12 @@ class ChannelBotsService:
 
     def _readiness(self, profile: Path, record: Mapping[str, Any], channel: str) -> dict:
         present, _ = self._credential_masked(profile, channel)
+        channel_ready = bool(present)
+        if channel == "zalo" and not channel_ready:
+            channel_ready = self._zalo_connected(Path(profile).name)
         config = _normalized_config(record.get("config"))
         return {
-            "channel": bool(present),
+            "channel": channel_ready,
             "prompt": bool(str(config.get("prompt") or "").strip()),
             "filters": bool(
                 config["filters"]["scope"] and config["filters"]["block"]
@@ -804,6 +858,12 @@ class ChannelBotsService:
     def delete_bot(self, bot_id: str) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
+        if channel == "zalo":
+            # Deleting the bot also ends the personal Zalo session.
+            try:
+                self.channels.logout_channel(bot_id)
+            except Exception:
+                pass
         self.channels.delete_platform_credentials(bot_id, channel)
         self._apply_access(bot_id, channel, record, enabled=False)
         self.platform.delete_agent(bot_id)
@@ -812,28 +872,49 @@ class ChannelBotsService:
     async def put_credential(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
-        key = str(body.get("key") or "").strip()
-        if not key:
+        if channel == "zalo":
             raise ServiceError(
-                "credential key is required",
+                "Zalo Cá Nhân connects with a QR login",
                 status=422,
-                code="invalid_credential_key",
+                code="unsupported_credential",
             )
-        self.channels.store_platform_credentials(
-            bot_id, channel, {"bot_token": key}
-        )
+        # ``bot_token`` is the v2 field; ``key`` stays for older dashboards.
+        token = str(body.get("bot_token") or body.get("key") or "").strip()
+        if channel == "slack":
+            app_token = str(body.get("app_token") or "").strip()
+            if not token or not app_token:
+                raise ServiceError(
+                    "Slack needs both a bot token and an app token",
+                    status=422,
+                    code="invalid_credential",
+                )
+            self.channels.store_platform_credentials(
+                bot_id,
+                channel,
+                {"bot_token": token, "app_token": app_token},
+            )
+        else:
+            if not token:
+                raise ServiceError(
+                    "credential key is required",
+                    status=422,
+                    code="invalid_credential_key",
+                )
+            self.channels.store_platform_credentials(
+                bot_id, channel, {"bot_token": token}
+            )
         entry = get_platform(channel)
         env_name = (
             entry.secret_credentials[0].env
             if entry is not None and entry.secret_credentials
             else ""
         )
-        token = (
+        stored = (
             str(self.channels._read_bot_token(profile, channel, env_name) or "")
             if env_name
-            else key
-        ) or key
-        ok, username, _message, reason = await self._get_me(channel, token)
+            else token
+        ) or token
+        ok, _username, _message, reason = await self._get_me(channel, stored)
         record["last_test"] = {
             "checked_at": time.time(),
             "get_me": {"ok": ok, "error": reason},
@@ -847,6 +928,12 @@ class ChannelBotsService:
     def delete_credential(self, bot_id: str) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
+        if channel == "zalo":
+            # The personal account's credential is its bridge session.
+            try:
+                self.channels.logout_channel(bot_id)
+            except Exception:
+                pass
         self.channels.delete_platform_credentials(bot_id, channel)
         if self._status_of(record) == "active":
             record["status"] = "paused"
@@ -992,6 +1079,26 @@ class ChannelBotsService:
     async def test_bot(self, bot_id: str) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
+        if channel == "zalo":
+            # A personal account authenticates with a QR login, not a token.
+            connected = self._zalo_connected(bot_id)
+            record["last_test"] = {"checked_at": time.time(), "get_me": None}
+            record["updated_at"] = time.time()
+            self._write_bot(profile, record)
+            return {
+                "ok": connected,
+                "checks": [
+                    {
+                        "id": "session",
+                        "ok": connected,
+                        "message": (
+                            "Zalo account is connected"
+                            if connected
+                            else "Zalo account is not connected"
+                        ),
+                    }
+                ],
+            }
         entry = get_platform(channel)
         token = ""
         if entry is not None and entry.secret_credentials:
@@ -1008,6 +1115,29 @@ class ChannelBotsService:
                 "message": "Bot token is configured" if token else "Bot token is missing",
             }
         ]
+        if channel == "slack" and token:
+            # Socket Mode needs both tokens; both are required credentials.
+            app_env = (
+                entry.secret_credentials[1].env
+                if entry is not None and len(entry.secret_credentials) > 1
+                else ""
+            )
+            app_token = (
+                str(self.channels._read_bot_token(profile, channel, app_env) or "")
+                if app_env
+                else ""
+            )
+            checks.append(
+                {
+                    "id": "app_token",
+                    "ok": bool(app_token),
+                    "message": (
+                        "App token is configured"
+                        if app_token
+                        else "App token is missing"
+                    ),
+                }
+            )
         username = None
         get_me_result: dict[str, Any] | None = None
         if token:
@@ -1027,7 +1157,11 @@ class ChannelBotsService:
 
     @staticmethod
     async def _get_me(channel: str, token: str) -> tuple[bool, str | None, str, str]:
-        """Call the platform getMe endpoint without logging the tokenized URL."""
+        """Verify one bot token without logging the tokenized URL."""
+        if channel == "slack":
+            return await ChannelBotsService._slack_auth_test(token)
+        if channel == "zalo":
+            return False, None, "Zalo Cá Nhân connects with a QR login", "unsupported"
         base = _TELEGRAM_GET_ME if channel == "telegram" else _ZALO_BOT_GET_ME
         url = base.format(token)
         try:
@@ -1051,3 +1185,136 @@ class ChannelBotsService:
         result = result if isinstance(result, dict) else {}
         username = str(result.get("username") or result.get("name") or "").strip()
         return True, (username[:64] or None), "Bot identity verified", ""
+
+    @staticmethod
+    async def _slack_auth_test(token: str) -> tuple[bool, str | None, str, str]:
+        """Call Slack ``auth.test`` with the bot token in a bearer header."""
+        try:
+            async with httpx.AsyncClient(
+                timeout=_HTTP_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                response = await client.post(
+                    _SLACK_AUTH_TEST, headers={"Authorization": f"Bearer {token}"}
+                )
+        except Exception:
+            return False, None, "Platform did not answer", "platform_unreachable"
+        if response.status_code != 200:
+            return False, None, "Platform rejected the token", "token_rejected"
+        try:
+            body = response.json()
+        except (ValueError, TypeError):
+            return False, None, "Platform returned an invalid response", "platform_unreachable"
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            return False, None, "Platform rejected the token", "token_rejected"
+        username = str(
+            body.get("user") or body.get("user_id") or body.get("team") or ""
+        ).strip()
+        return True, (username[:64] or None), "Bot identity verified", ""
+
+    # -- personal Zalo QR login -------------------------------------------
+
+    def _prune_zalo_qr_sessions(self) -> None:
+        cutoff = time.time() - _ZALO_QR_TTL_SECONDS * 2
+        stale = [
+            session_id
+            for session_id, session in self._zalo_qr_sessions.items()
+            if float(session.get("created_at") or 0) < cutoff
+        ]
+        for session_id in stale:
+            session = self._zalo_qr_sessions.pop(session_id, None)
+            if session and self._zalo_qr_active.get(session["bot_id"]) == session_id:
+                self._zalo_qr_active.pop(session["bot_id"], None)
+
+    async def start_zalo_qr(self, bot_id: str) -> dict[str, Any]:
+        """Start the bridge QR login and return the image the dashboard shows."""
+        profile, record = self._require_bot(bot_id)
+        channel = self._channel_of(record)
+        if channel != "zalo":
+            raise ServiceError(
+                "channel does not support QR login",
+                status=422,
+                code="unsupported_channel",
+            )
+        config = self.channels.repository.config(profile)
+        if not bool(self.channels._zalo_config(config).get("enabled")):
+            # The gateway only runs the personal bridge for an enabled channel.
+            self.channels.set_platform_channel_enabled(bot_id, True, None, "zalo")
+        deadline = time.monotonic() + _ZALO_QR_START_SECONDS
+        result: dict[str, Any] = {}
+        while True:
+            result = await self.channels.channel_qr(bot_id)
+            if result.get("status") == "connected":
+                raise ServiceError(
+                    "Zalo account is already connected",
+                    status=409,
+                    code="channel_already_connected",
+                )
+            image = str(result.get("image_base64") or "")
+            if result.get("status") == "qr" and image:
+                break
+            if time.monotonic() >= deadline:
+                raise ServiceError(
+                    "Zalo QR is not available",
+                    status=503,
+                    code="channel_not_ready",
+                )
+            await asyncio.sleep(_ZALO_QR_POLL_SECONDS)
+        self._prune_zalo_qr_sessions()
+        previous = self._zalo_qr_active.get(bot_id)
+        if previous:
+            self._zalo_qr_sessions.pop(previous, None)
+        session_id = secrets.token_urlsafe(24)
+        now = time.time()
+        expires_at = now + _ZALO_QR_TTL_SECONDS
+        self._zalo_qr_sessions[session_id] = {
+            "bot_id": bot_id,
+            "created_at": now,
+            "expires_at": expires_at,
+        }
+        self._zalo_qr_active[bot_id] = session_id
+        return {
+            "session_id": session_id,
+            "image": f"data:image/png;base64,{image}",
+            "expires_at": iso(datetime.fromtimestamp(expires_at, tz=timezone.utc)),
+        }
+
+    def zalo_qr_status(self, bot_id: str, session_id: str) -> dict[str, Any]:
+        """Report whether this bot's QR session logged in or expired."""
+        _profile, record = self._require_bot(bot_id)
+        if self._channel_of(record) != "zalo":
+            raise ServiceError(
+                "channel does not support QR login",
+                status=422,
+                code="unsupported_channel",
+            )
+        session = self._zalo_qr_sessions.get(str(session_id or ""))
+        if not session or session.get("bot_id") != bot_id:
+            raise ServiceError("QR session not found", status=404, code="not_found")
+        if self._zalo_connected(bot_id):
+            account = self._zalo_account(bot_id) or session.get("account")
+            if isinstance(account, Mapping):
+                session["account"] = dict(account)
+            return {"status": "connected", "account": account or None}
+        if time.time() > float(session.get("expires_at") or 0):
+            return {"status": "expired", "account": None}
+        # Scanned/declined are not observable through the bridge health probe.
+        return {"status": "wait", "account": None}
+
+    def cancel_zalo_qr(self, bot_id: str, session_id: str) -> dict[str, Any]:
+        """Forget one QR session; the bridge offers no login-cancel endpoint."""
+        _profile, record = self._require_bot(bot_id)
+        if self._channel_of(record) != "zalo":
+            raise ServiceError(
+                "channel does not support QR login",
+                status=422,
+                code="unsupported_channel",
+            )
+        session = self._zalo_qr_sessions.get(str(session_id or ""))
+        if not session or session.get("bot_id") != bot_id:
+            raise ServiceError("QR session not found", status=404, code="not_found")
+        self._zalo_qr_sessions.pop(session_id, None)
+        if self._zalo_qr_active.get(bot_id) == session_id:
+            self._zalo_qr_active.pop(bot_id, None)
+        return {"status": "cancelled"}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..repositories.channels import MAX_GROUP_DAILY_LIMIT
 
@@ -162,17 +162,28 @@ class ChannelBotPatch(BaseModel):
 
 
 class ChannelBotCredentialPut(BaseModel):
+    """One token for most channels; Slack needs both a bot and an app token."""
+
     model_config = ConfigDict(extra="forbid")
 
-    key: str = Field(min_length=1, max_length=4096)
+    # ``key`` is the original dashboard field for a single bot token.
+    key: str | None = Field(default=None, max_length=4096)
+    bot_token: str | None = Field(default=None, max_length=4096)
+    app_token: str | None = Field(default=None, max_length=4096)
 
-    @field_validator("key")
+    @field_validator("key", "bot_token", "app_token")
     @classmethod
-    def _key(cls, value: str) -> str:
+    def _text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         text = str(value or "").strip()
-        if not text:
-            raise ValueError("key is required")
-        return text
+        return text or None
+
+    @model_validator(mode="after")
+    def _present(self):
+        if not (self.key or self.bot_token or self.app_token):
+            raise ValueError("a credential is required")
+        return self
 
 
 class ChannelBotChat(BaseModel):

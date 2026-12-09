@@ -53,6 +53,21 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "channel bot tested successfully",
             200,
         ),
+        "channel_bots_zalo_qr_start": (
+            lambda: service.start_zalo_qr(bot_id),
+            "channel bot Zalo QR created successfully",
+            200,
+        ),
+        "channel_bots_zalo_qr_status": (
+            lambda: service.zalo_qr_status(bot_id, path.get("session_id", "")),
+            "channel bot Zalo QR status retrieved successfully",
+            200,
+        ),
+        "channel_bots_zalo_qr_cancel": (
+            lambda: service.cancel_zalo_qr(bot_id, path.get("session_id", "")),
+            "channel bot Zalo QR cancelled successfully",
+            200,
+        ),
         "channel_bots_activity": (
             lambda: service.activity(bot_id, query.get("cursor", "")),
             "channel bot activity retrieved successfully",

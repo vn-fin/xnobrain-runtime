@@ -174,6 +174,27 @@ ROUTES = (
     ),
     route(
         "POST",
+        "/channel-bots/{bot_id}/zalo-qr",
+        "channel_bots_zalo_qr_start",
+        tags=("Channel Bots",),
+        dependencies=(_ORG_ADMIN,),
+    ),
+    route(
+        "GET",
+        "/channel-bots/{bot_id}/zalo-qr/{session_id}",
+        "channel_bots_zalo_qr_status",
+        tags=("Channel Bots",),
+        dependencies=(_ORG_ADMIN,),
+    ),
+    route(
+        "DELETE",
+        "/channel-bots/{bot_id}/zalo-qr/{session_id}",
+        "channel_bots_zalo_qr_cancel",
+        tags=("Channel Bots",),
+        dependencies=(_ORG_ADMIN,),
+    ),
+    route(
+        "POST",
         "/channel-bots/{bot_id}/chat",
         "channel_bots_chat",
         ChannelBotChat,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import re
@@ -25,7 +26,11 @@ from xnobrain.routes.channel_bots import org_admin_signature
 from xnobrain.routes.definition import API_PREFIX
 from xnobrain.routes.setup import setup_routes
 from xnobrain.services.base import ServiceError
-from xnobrain.services.channel_bots import ChannelBotsService
+from xnobrain.services.channel_bots import (
+    V2_CHANNELS,
+    ChannelBotsService,
+    _v2_channel,
+)
 from xnobrain.services.channels import ChannelsService
 from xnobrain.services.constants import SAFE_TOOLSETS
 
@@ -34,6 +39,9 @@ TENANT = "organization-org_1"
 ORGANIZATION = "org_1"
 USER = "user-1"
 BOT_TOKEN = "123456:abcdefghijklmnop"
+SLACK_BOT_TOKEN = "xoxb-1234567890-abcdefghij"
+SLACK_APP_TOKEN = "xapp-1-A0123456789-abcdefghij"
+ZALO_QR_PNG = b"\x89PNG\r\n\x1a\nchannel-bot-qr"
 
 
 def _slug(name: str) -> str:
@@ -334,11 +342,305 @@ def test_create_numbers_a_taken_name(service):
 
 
 def test_unsupported_channels_are_422(service):
-    for channel in ("ZaloOA", "ZaloCN", "Messenger", "Teams", "Slack", "zalo_bot"):
+    for channel in ("ZaloOA", "Messenger", "Teams", "zalo_bot", "zalo", "slack"):
         with pytest.raises(ServiceError) as raised:
             service.create_bot({"name": f"Bot {channel}", "channel": channel})
         assert raised.value.status == 422
         assert raised.value.code == "unsupported_channel"
+
+
+def test_v2_channels_round_trip():
+    assert V2_CHANNELS == {
+        "Telegram": "telegram",
+        "Zalo": "zalo_bot",
+        "ZaloCN": "zalo",
+        "Slack": "slack",
+    }
+    for name, internal in V2_CHANNELS.items():
+        assert _v2_channel(internal) == name
+
+
+def test_new_channels_create_and_keep_their_name(service):
+    for name in ("ZaloCN", "Slack"):
+        bot = service.create_bot({"name": f"Bot {name}", "channel": name})
+        assert bot["channel"] == name
+        assert bot["connection"]["state"] == "needs_token"
+        assert service.get_bot(bot["id"])["channel"] == name
+        unchanged = service.patch_bot(bot["id"], {"channel": name})
+        assert unchanged["channel"] == name
+        with pytest.raises(ServiceError) as raised:
+            service.patch_bot(bot["id"], {"channel": "Telegram"})
+        assert raised.value.code == "invalid_channel"
+
+
+def test_telegram_credential_accepts_bot_token_field(service, monkeypatch):
+    bot = _create(service, channel="Telegram")
+    _patch_control(monkeypatch, _FakeControl())
+    _patch_get_me(monkeypatch)
+    connected = asyncio.run(service.put_credential(bot["id"], {"bot_token": BOT_TOKEN}))
+    assert connected["connected"] is True
+    assert connected["key_masked"] == "\u2026mnop"
+
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    zalo = _create(service, name="Bot Zalo Credential", channel="ZaloCN")
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.put_credential(zalo["id"], {"key": BOT_TOKEN}))
+    assert raised.value.status == 422
+    assert raised.value.code == "unsupported_credential"
+
+
+def test_slack_credential_needs_both_tokens(service, monkeypatch):
+    bot = _create(service, name="Bot Slack", channel="Slack")
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    _patch_get_me(monkeypatch)
+
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.put_credential(bot["id"], {"bot_token": SLACK_BOT_TOKEN}))
+    assert raised.value.status == 422
+    assert raised.value.code == "invalid_credential"
+    assert SLACK_BOT_TOKEN not in str(raised.value)
+
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.put_credential(bot["id"], {"app_token": SLACK_APP_TOKEN}))
+    assert raised.value.status == 422
+    assert raised.value.code == "invalid_credential"
+
+    connected = asyncio.run(
+        service.put_credential(
+            bot["id"],
+            {"bot_token": SLACK_BOT_TOKEN, "app_token": SLACK_APP_TOKEN},
+        )
+    )
+    assert connected["connected"] is True
+    assert connected["key_masked"] == "\u2026ghij"
+    assert "bot-slack:slack" in control.values
+    assert control.values["bot-slack:slack"] == {
+        "SLACK_BOT_TOKEN": SLACK_BOT_TOKEN,
+        "SLACK_APP_TOKEN": SLACK_APP_TOKEN,
+    }
+
+
+def test_slack_test_bot_calls_auth_test_without_leaking_the_token(service, monkeypatch):
+    bot = _create(service, name="Bot Slack Test", channel="Slack")
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+
+    calls: list[tuple[str, dict]] = []
+
+    class _Response:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True, "user": "slackbot", "team": "Acme"}
+
+    class _Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, url, **kwargs):
+            calls.append((url, kwargs))
+            return _Response()
+
+    monkeypatch.setattr(
+        "xnobrain.services.channel_bots.httpx.AsyncClient", _Client
+    )
+    asyncio.run(
+        service.put_credential(
+            bot["id"],
+            {"bot_token": SLACK_BOT_TOKEN, "app_token": SLACK_APP_TOKEN},
+        )
+    )
+    result = asyncio.run(service.test_bot(bot["id"]))
+    assert result["ok"] is True
+    assert result["bot_username"] == "slackbot"
+    assert calls and all(url == "https://slack.com/api/auth.test" for url, _ in calls)
+    # The token travels in the bearer header, never the URL or the result.
+    assert all(SLACK_BOT_TOKEN not in url for url, _ in calls)
+    assert "headers" in calls[-1][1]
+    assert SLACK_BOT_TOKEN not in repr(result)
+
+
+def test_slack_test_bot_reports_auth_failure(service, monkeypatch):
+    bot = _create(service, name="Bot Slack Bad", channel="Slack")
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+
+    class _Response:
+        status_code = 200
+
+        def json(self):
+            return {"ok": False, "error": "invalid_auth"}
+
+    class _Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, _url, **_kwargs):
+            return _Response()
+
+    monkeypatch.setattr(
+        "xnobrain.services.channel_bots.httpx.AsyncClient", _Client
+    )
+    asyncio.run(
+        service.put_credential(
+            bot["id"],
+            {"bot_token": SLACK_BOT_TOKEN, "app_token": SLACK_APP_TOKEN},
+        )
+    )
+    result = asyncio.run(service.test_bot(bot["id"]))
+    assert result["ok"] is False
+    checks = {item["id"]: item for item in result["checks"]}
+    assert checks["get_me"]["ok"] is False
+    assert SLACK_BOT_TOKEN not in json.dumps(result)
+
+
+def _mock_zalo_qr(service, monkeypatch, image=ZALO_QR_PNG):
+    enabled: list[tuple] = []
+    monkeypatch.setattr(
+        service.channels,
+        "set_platform_channel_enabled",
+        lambda agent_id, on, trusted, platform: (
+            enabled.append((agent_id, on, platform)) or {}
+        ),
+    )
+
+    async def channel_qr(_agent_id):
+        return {
+            "status": "qr",
+            "image_base64": base64.b64encode(image).decode("ascii"),
+        }
+
+    monkeypatch.setattr(service.channels, "channel_qr", channel_qr)
+    return enabled
+
+
+def test_zalo_qr_start_poll_and_cancel(service, monkeypatch):
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    bot = _create(service, name="Bot Zalo CN", channel="ZaloCN")
+    enabled = _mock_zalo_qr(service, monkeypatch)
+
+    started = asyncio.run(service.start_zalo_qr(bot["id"]))
+    assert enabled == [(bot["id"], True, "zalo")]
+    assert started["image"] == (
+        "data:image/png;base64," + base64.b64encode(ZALO_QR_PNG).decode("ascii")
+    )
+    assert started["expires_at"]
+    session_id = started["session_id"]
+
+    health = {"status": "qr"}
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: dict(health)
+    )
+    assert service.zalo_qr_status(bot["id"], session_id) == {
+        "status": "wait",
+        "account": None,
+    }
+
+    health["status"] = "connected"
+    monkeypatch.setattr(
+        service.channels,
+        "call_zalo_bridge",
+        lambda _agent_id, _path: {
+            "ok": True,
+            "data": {"displayName": "Minh", "avatar": "https://a/avatar.png"},
+        },
+    )
+    assert service.zalo_qr_status(bot["id"], session_id) == {
+        "status": "connected",
+        "account": {"name": "Minh", "avatar": "https://a/avatar.png"},
+    }
+
+    assert service.cancel_zalo_qr(bot["id"], session_id) == {"status": "cancelled"}
+    with pytest.raises(ServiceError) as raised:
+        service.zalo_qr_status(bot["id"], session_id)
+    assert raised.value.status == 404
+
+
+def test_zalo_qr_expires_and_foreign_session_is_404(service, monkeypatch):
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    first = _create(service, name="Bot Zalo A", channel="ZaloCN")
+    second = _create(service, name="Bot Zalo B", channel="ZaloCN")
+    _mock_zalo_qr(service, monkeypatch)
+    started = asyncio.run(service.start_zalo_qr(first["id"]))
+    session_id = started["session_id"]
+
+    for operation in (service.zalo_qr_status, service.cancel_zalo_qr):
+        with pytest.raises(ServiceError) as raised:
+            operation(second["id"], session_id)
+        assert raised.value.status == 404
+    with pytest.raises(ServiceError) as raised:
+        service.zalo_qr_status(first["id"], "unknown-session")
+    assert raised.value.status == 404
+
+    service._zalo_qr_sessions[session_id]["expires_at"] = time.time() - 1
+    assert service.zalo_qr_status(first["id"], session_id) == {
+        "status": "expired",
+        "account": None,
+    }
+
+
+def test_zalo_qr_rejects_other_channels(service, monkeypatch):
+    bot = _create(service, name="Bot Telegram QR", channel="Telegram")
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.start_zalo_qr(bot["id"]))
+    assert raised.value.status == 422
+    assert raised.value.code == "unsupported_channel"
+
+
+def test_zalo_connected_state_and_credential_delete(service, monkeypatch):
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    bot = _create(service, name="Bot Zalo Live", channel="ZaloCN")
+    assert bot["connected"] is False
+    assert bot["connection"]["state"] == "needs_token"
+
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "connected"}
+    )
+    monkeypatch.setattr(
+        service.channels,
+        "call_zalo_bridge",
+        lambda _agent_id, _path: {"ok": True, "data": {"displayName": "Minh"}},
+    )
+    connected = service.get_bot(bot["id"])
+    assert connected["connected"] is True
+    assert connected["key_masked"] == ""
+    assert connected["ready"]["channel"] is True
+
+    _patch_control(monkeypatch, _FakeControl())
+    profile = service.repository.profile_path(bot["id"])
+    session = profile / "zalo" / "session.json"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    session.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(service.channels, "set_platform_channel_enabled", lambda *a, **k: {})
+    monkeypatch.setattr(service.channels, "patch_platform_channel", lambda *a, **k: {})
+    # Logging out drops the bridge session, so the next read is unconnected.
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    cleared = service.delete_credential(bot["id"])
+    assert not session.exists()
+    assert cleared["connected"] is False
 
 
 def test_activation_requires_credential_and_prompt(service, monkeypatch):
@@ -433,8 +735,7 @@ def test_options_lists_skills_and_safe_tools(service):
     labels = {item["id"]: item["label"] for item in tools}
     assert labels["browser"] == "Trình duyệt web"
     assert labels["session_search"] == "Tìm trong hội thoại cũ"
-    # Unknown ids fall back to the id itself.
-    assert labels["web"] == "web"
+    assert labels["web"] == "Tìm trên web"
     for item in tools:
         assert set(item) == {"id", "label"}
 
@@ -791,5 +1092,48 @@ def test_routes_not_ready(app, service, monkeypatch):
             )
             assert active.status_code == 200
             assert active.json()["data"]["group"] is None
+
+    asyncio.run(scenario())
+
+
+def test_routes_zalo_qr_are_signed_and_forward(app, service, monkeypatch):
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    bot = _create(service, name="Bot Zalo Route", channel="ZaloCN")
+    _mock_zalo_qr(service, monkeypatch)
+    base = f"{API_PREFIX}/channel-bots/{bot['id']}/zalo-qr"
+
+    async def scenario():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            unsigned = await client.post(base, json={})
+            assert unsigned.status_code == 401
+            assert unsigned.json()["error"]["code"] == "org_admin_signature_required"
+
+            started = await client.post(base, json={}, headers=_sign("POST", base))
+            assert started.status_code == 200
+            data = started.json()["data"]
+            assert data["image"].startswith("data:image/png;base64,")
+            session_id = data["session_id"]
+            poll_path = f"{base}/{session_id}"
+
+            monkeypatch.setattr(
+                service.channels,
+                "zalo_bridge_health",
+                lambda _agent_id: {"status": "qr"},
+            )
+            polled = await client.get(poll_path, headers=_sign("GET", poll_path))
+            assert polled.status_code == 200
+            assert polled.json()["data"] == {"status": "wait", "account": None}
+
+            unsigned_cancel = await client.delete(poll_path)
+            assert unsigned_cancel.status_code == 401
+            cancelled = await client.delete(
+                poll_path, headers=_sign("DELETE", poll_path)
+            )
+            assert cancelled.status_code == 200
+            assert cancelled.json()["data"] == {"status": "cancelled"}
 
     asyncio.run(scenario())
