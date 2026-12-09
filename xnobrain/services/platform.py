@@ -167,6 +167,7 @@ class PlatformService(
         from .channel_bots import ChannelBotsService
 
         self.channel_bots = ChannelBotsService(self)
+        self.agents.channel_bots_service = self.channel_bots
         from .source_owner import SourceOwnerService
 
         self.source_owner = SourceOwnerService(self)

@@ -984,6 +984,11 @@ class ConversationRunnerMixin:
             and bool(connect_principal or connect_host)
             and not getattr(connect_principal or connect_host, "organization_id", "")
         )
+        from .channel_bot_tools import allowed_for_run as channel_bots_allowed
+
+        channel_bots = channel_bots_allowed(
+            connect_principal, name=name, organization_connect=organization_connect
+        )
         workspace_dir = Path(prepared["workspace_dir"]).resolve()
         conversation_id = str(prepared["conversation_id"])
         manager = self
@@ -1577,6 +1582,10 @@ class ConversationRunnerMixin:
                     from .integration_connect_tools import install_tools as install_connect_tools
 
                     install_connect_tools(agent, conversation_id, profile_dir)
+                if channel_bots:
+                    from .channel_bot_tools import install_tools as install_channel_bot_tools
+
+                    install_channel_bot_tools(agent, conversation_id, profile_dir)
                 from .xno_data_tools import install_tools as install_xno_data_tools
 
                 install_xno_data_tools(agent, conversation_id)
@@ -1750,6 +1759,16 @@ class ConversationRunnerMixin:
                     mcp_grant=prepared.get("_mcp_grant") or "",
                 )
             )
+        if channel_bots and getattr(manager, "channel_bots_service", None):
+            from .channel_bot_tools import bind_run as bind_channel_bots_run
+
+            page_scope.enter_context(
+                bind_channel_bots_run(
+                    manager.channel_bots_service,
+                    conversation_id,
+                    connect_principal,
+                )
+            )
         profile_token = _api_request_profile.set(str(prepared["name"]))
         register_gateway_notify(run_id, approval_notify_callback)
         try:
@@ -1826,6 +1845,12 @@ class ConversationRunnerMixin:
 
                 connect_guidance = (
                     ORGANIZATION_CONNECT_GUIDANCE if organization_connect else CONNECT_GUIDANCE
+                )
+            if channel_bots:
+                from .channel_bot_tools import CHANNEL_BOTS_GUIDANCE
+
+                connect_guidance = "\n\n".join(
+                    filter(None, (connect_guidance, CHANNEL_BOTS_GUIDANCE))
                 )
             if not room_isolated:
                 feature_prompt = "\n\n".join(
