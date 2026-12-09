@@ -151,6 +151,13 @@ ROUTES = (
         dependencies=(_ORG_ADMIN,),
     ),
     route(
+        "POST",
+        "/channel-bots/{bot_id}/groups/{group_id}/leave",
+        "channel_bots_leave_group",
+        tags=("Channel Bots",),
+        dependencies=(_ORG_ADMIN,),
+    ),
+    route(
         "PUT",
         "/channel-bots/{bot_id}/credential",
         "channel_bots_credential_put",

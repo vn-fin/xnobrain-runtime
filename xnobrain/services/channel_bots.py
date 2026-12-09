@@ -48,8 +48,13 @@ _MAX_NAME_ATTEMPTS = 20
 _MAX_ACTIVITY_TEXT = 280
 _ACTIVITY_PAGE = 50
 _TELEGRAM_GET_ME = "https://api.telegram.org/bot{}/getMe"
+_TELEGRAM_LEAVE_CHAT = "https://api.telegram.org/bot{}/leaveChat"
 _ZALO_BOT_GET_ME = "https://bot-api.zaloplatforms.com/bot{}/getMe"
 _SLACK_AUTH_TEST = "https://slack.com/api/auth.test"
+_SLACK_CONVERSATIONS_LEAVE = "https://slack.com/api/conversations.leave"
+# Only these platform APIs expose a bot-initiated leave-group call today. The
+# Zalo Bot API and the personal Zalo bridge have no such endpoint.
+_LEAVE_SUPPORTED_CHANNELS = frozenset({"telegram", "slack"})
 _HTTP_TIMEOUT_SECONDS = 5.0
 # A personal Zalo login runs through the channel bridge; the dashboard session
 # only tracks the QR shown on screen.
@@ -636,6 +641,7 @@ class ChannelBotsService:
             "connected": connected,
             "group": groups[0] if groups else None,
             "groups": groups,
+            "can_leave_groups": channel in _LEAVE_SUPPORTED_CHANNELS,
             "key_masked": key_masked,
             "webhook_url": "",
             "checked_at": checked_at,
@@ -949,6 +955,56 @@ class ChannelBotsService:
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
 
+    async def leave_group(self, bot_id: str, group_id: str) -> dict[str, Any]:
+        """Make the bot leave one of its known groups, then forget it here."""
+        profile, record = self._require_bot(bot_id)
+        channel = self._channel_of(record)
+        known = {item["id"] for item in self._groups(profile, channel)}
+        if str(group_id) not in known:
+            raise ServiceError(
+                "channel group not found", status=404, code="not_found"
+            )
+        if channel not in _LEAVE_SUPPORTED_CHANNELS:
+            raise ServiceError(
+                "channel does not support leaving groups",
+                status=422,
+                code="leave_unsupported",
+            )
+        entry = get_platform(channel)
+        env = (
+            entry.secret_credentials[0].env
+            if entry is not None and entry.secret_credentials
+            else ""
+        )
+        token = (
+            str(self.channels._read_bot_token(profile, channel, env) or "")
+            if env
+            else ""
+        )
+        if not token:
+            raise ServiceError(
+                "channel bot is not connected",
+                status=409,
+                code="channel_not_ready",
+            )
+        if channel == "telegram":
+            await self._telegram_leave_chat(token, str(group_id))
+        else:
+            await self._slack_leave_channel(token, str(group_id))
+        self._forget_group(profile, channel, str(group_id))
+        return self._bot_dto(profile, record)
+
+    def _forget_group(self, profile: Path, channel: str, group_id: str) -> None:
+        """Drop a left group from the channel groups store (atomic rewrite)."""
+        state = self.channels.repository.groups(profile)
+        platforms = state.get("platforms")
+        record = platforms.get(channel) if isinstance(platforms, Mapping) else None
+        groups = record.get("groups") if isinstance(record, Mapping) else None
+        if not isinstance(groups, Mapping) or group_id not in groups:
+            return
+        groups.pop(group_id)
+        self.channels.repository.write_groups(profile, state)
+
     def activity(self, bot_id: str, cursor: str | None = None) -> dict[str, Any]:
         """Return today's newest-first channel history events (never 500)."""
         profile, record = self._require_bot(bot_id)
@@ -1219,6 +1275,75 @@ class ChannelBotsService:
             body.get("user") or body.get("user_id") or body.get("team") or ""
         ).strip()
         return True, (username[:64] or None), "Bot identity verified", ""
+
+    @staticmethod
+    async def _telegram_leave_chat(token: str, group_id: str) -> None:
+        """Call Telegram ``leaveChat`` without logging the tokenized URL."""
+        url = _TELEGRAM_LEAVE_CHAT.format(token)
+        try:
+            async with httpx.AsyncClient(
+                timeout=_HTTP_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                response = await client.post(url, json={"chat_id": group_id})
+        except Exception:
+            raise ServiceError(
+                "platform did not answer", status=502, code="leave_failed"
+            ) from None
+        if response.status_code != 200:
+            raise ServiceError(
+                "platform rejected the leave request",
+                status=502,
+                code="leave_failed",
+            )
+        try:
+            body = response.json()
+        except (ValueError, TypeError):
+            body = None
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            raise ServiceError(
+                "platform rejected the leave request",
+                status=502,
+                code="leave_failed",
+            )
+
+    @staticmethod
+    async def _slack_leave_channel(token: str, group_id: str) -> None:
+        """Call Slack ``conversations.leave`` with the bot token."""
+        try:
+            async with httpx.AsyncClient(
+                timeout=_HTTP_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                response = await client.post(
+                    _SLACK_CONVERSATIONS_LEAVE,
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"channel": group_id},
+                )
+        except Exception:
+            raise ServiceError(
+                "platform did not answer", status=502, code="leave_failed"
+            ) from None
+        if response.status_code != 200:
+            raise ServiceError(
+                "platform rejected the leave request",
+                status=502,
+                code="leave_failed",
+            )
+        try:
+            body = response.json()
+        except (ValueError, TypeError):
+            body = None
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            reason = body.get("error") if isinstance(body, dict) else ""
+            detail = _text(reason, 80)
+            raise ServiceError(
+                f"Slack could not leave the channel: {detail or 'unknown_error'}",
+                status=502,
+                code="leave_failed",
+            )
 
     # -- personal Zalo QR login -------------------------------------------
 

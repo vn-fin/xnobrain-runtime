@@ -38,6 +38,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "channel bot deleted successfully",
             204,
         ),
+        "channel_bots_leave_group": (
+            lambda: service.leave_group(bot_id, path.get("group_id", "")),
+            "channel bot left the group successfully",
+            200,
+        ),
         "channel_bots_credential_put": (
             lambda: service.put_credential(bot_id, body),
             "channel bot credential saved successfully",

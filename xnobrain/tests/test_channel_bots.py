@@ -1137,3 +1137,186 @@ def test_routes_zalo_qr_are_signed_and_forward(app, service, monkeypatch):
             assert cancelled.json()["data"] == {"status": "cancelled"}
 
     asyncio.run(scenario())
+
+
+# -- leave group ----------------------------------------------------------
+
+
+def _write_groups(platform, bot_id: str, channel: str, groups: dict) -> None:
+    profile = platform.repository.profile_path(bot_id)
+    path = profile / "zalo" / "groups.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "platforms": {
+                    channel: {
+                        "daily_limit": 20,
+                        "group_access": "open",
+                        "groups": groups,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _mock_leave_http(monkeypatch, payload, status_code=200):
+    calls: list[tuple[str, dict]] = []
+
+    class _Response:
+        def __init__(self, code):
+            self.status_code = code
+
+        def json(self):
+            return payload
+
+    class _Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, url, **kwargs):
+            calls.append((url, kwargs))
+            return _Response(status_code)
+
+    monkeypatch.setattr("xnobrain.services.channel_bots.httpx.AsyncClient", _Client)
+    return calls
+
+
+def _stored_groups(platform, bot_id: str, channel: str) -> dict:
+    profile = platform.repository.profile_path(bot_id)
+    state = platform.channels.repository.groups(profile)
+    return state["platforms"][channel]["groups"]
+
+
+def test_leave_group_telegram_success_removes_group(service, platform, monkeypatch):
+    bot = _create(service)
+    _activate(service, bot["id"], monkeypatch)
+    _write_groups(
+        platform,
+        bot["id"],
+        "telegram",
+        {"-1001": {"status": "approved", "name": "Nhóm A", "last_seen": time.time()}},
+    )
+    calls = _mock_leave_http(monkeypatch, {"ok": True, "result": True})
+
+    result = asyncio.run(service.leave_group(bot["id"], "-1001"))
+
+    assert result["id"] == bot["id"]
+    assert result["groups"] == []
+    assert result["group"] is None
+    assert result["can_leave_groups"] is True
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/leaveChat")
+    assert calls[0][0].startswith("https://api.telegram.org/bot")
+    assert calls[0][1] == {"json": {"chat_id": "-1001"}}
+    assert _stored_groups(platform, bot["id"], "telegram") == {}
+    assert BOT_TOKEN not in json.dumps(result)
+
+
+def test_leave_group_unknown_group_is_404(service, platform):
+    bot = _create(service)
+    _write_groups(
+        platform,
+        bot["id"],
+        "telegram",
+        {"-1001": {"status": "approved", "name": "Nhóm A", "last_seen": time.time()}},
+    )
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.leave_group(bot["id"], "-9999"))
+    assert raised.value.status == 404
+    assert raised.value.code == "not_found"
+    assert _stored_groups(platform, bot["id"], "telegram") != {}
+
+
+@pytest.mark.parametrize("channel", ["Zalo", "ZaloCN"])
+def test_leave_group_unsupported_channels(service, platform, monkeypatch, channel):
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+    bot = _create(service, name=f"Bot {channel}", channel=channel)
+    internal = V2_CHANNELS[channel]
+    assert service.get_bot(bot["id"])["can_leave_groups"] is False
+    _write_groups(
+        platform,
+        bot["id"],
+        internal,
+        {"g1": {"status": "approved", "name": "Nhóm Zalo", "last_seen": time.time()}},
+    )
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.leave_group(bot["id"], "g1"))
+    assert raised.value.status == 422
+    assert raised.value.code == "leave_unsupported"
+    assert "g1" in _stored_groups(platform, bot["id"], internal)
+
+
+def test_leave_group_slack_failure_is_502_without_token(service, platform, monkeypatch):
+    bot = _create(service, name="Bot Slack Leave", channel="Slack")
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    _patch_get_me(monkeypatch)
+    asyncio.run(
+        service.put_credential(
+            bot["id"],
+            {"bot_token": SLACK_BOT_TOKEN, "app_token": SLACK_APP_TOKEN},
+        )
+    )
+    _write_groups(
+        platform,
+        bot["id"],
+        "slack",
+        {"C123": {"status": "approved", "name": "Kenh", "last_seen": time.time()}},
+    )
+    calls = _mock_leave_http(monkeypatch, {"ok": False, "error": "not_in_channel"})
+
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.leave_group(bot["id"], "C123"))
+    assert raised.value.status == 502
+    assert raised.value.code == "leave_failed"
+    assert "not_in_channel" in str(raised.value)
+    assert SLACK_BOT_TOKEN not in str(raised.value)
+    assert len(calls) == 1
+    assert calls[0][0] == "https://slack.com/api/conversations.leave"
+    assert calls[0][1]["headers"] == {
+        "Authorization": f"Bearer {SLACK_BOT_TOKEN}"
+    }
+    assert calls[0][1]["json"] == {"channel": "C123"}
+    assert "C123" in _stored_groups(platform, bot["id"], "slack")
+
+
+def test_routes_leave_group_is_signed_and_forwards(app, service, platform, monkeypatch):
+    bot = _create(service)
+    _activate(service, bot["id"], monkeypatch)
+    _write_groups(
+        platform,
+        bot["id"],
+        "telegram",
+        {"-1001": {"status": "approved", "name": "Nhóm A", "last_seen": time.time()}},
+    )
+    _mock_leave_http(monkeypatch, {"ok": True, "result": True})
+    path = f"{API_PREFIX}/channel-bots/{bot['id']}/groups/-1001/leave"
+
+    async def scenario():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            unsigned = await client.post(path, json={})
+            assert unsigned.status_code == 401
+            assert unsigned.json()["error"]["code"] == "org_admin_signature_required"
+
+            signed = await client.post(path, json={}, headers=_sign("POST", path))
+            assert signed.status_code == 200
+            data = signed.json()["data"]
+            assert data["groups"] == []
+            assert data["can_leave_groups"] is True
+            assert BOT_TOKEN not in json.dumps(data)
+
+    asyncio.run(scenario())
