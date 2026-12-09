@@ -157,7 +157,13 @@ class _Platform:
             config.setdefault("agent", {})["system_prompt"] = body["system_prompt"]
             self.prompts[agent_id] = body["system_prompt"]
         if isinstance(body.get("config"), dict):
-            config.update(body["config"])
+            # Mirror the real writer's deep merge so nested keys such as
+            # platform_toolsets keep other entries.
+            for key, value in body["config"].items():
+                if isinstance(value, dict) and isinstance(config.get(key), dict):
+                    config[key].update(value)
+                else:
+                    config[key] = value
         path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
         return config
 
@@ -267,6 +273,11 @@ def _activate(service, bot_id, monkeypatch, token=BOT_TOKEN):
     _patch_get_me(monkeypatch)
     asyncio.run(service.put_credential(bot_id, {"key": token}))
     return service.patch_bot(bot_id, {"status": "active"})
+
+
+def _profile_config(platform, bot_id):
+    profile = platform.repository.profile_path(bot_id)
+    return yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
 
 
 def test_v2_shape_create_patch_and_delete(service, platform):
@@ -747,6 +758,80 @@ def test_channel_bot_rejects_risky_toolsets(service):
         with pytest.raises(ServiceError) as caught:
             service.patch_bot("bot-uu-viet", {"tools": [tool]})
         assert caught.value.code == "tool_not_allowed"
+
+
+def test_create_writes_platform_toolsets(service, platform):
+    _create(service)
+    config = _profile_config(platform, "bot-uu-viet")
+    # Selected tools plus "skills" because the bot has a selected skill.
+    assert set(config["platform_toolsets"]["telegram"]) == {"web", "skills"}
+    # The legacy key that other readers of the profile may still use.
+    assert config["toolsets"] == ["web"]
+
+
+def test_create_maps_each_channel_to_its_platform_key(service, platform):
+    zalo_bot = _create(service, name="Bot Zalo Bot", channel="Zalo")
+    zalo = _create(service, name="Bot Zalo", channel="ZaloCN")
+    slack = _create(service, name="Bot Slack", channel="Slack")
+    assert set(_profile_config(platform, zalo_bot["id"])["platform_toolsets"]) == {
+        "zalo_bot"
+    }
+    assert set(_profile_config(platform, zalo["id"])["platform_toolsets"]) == {"zalo"}
+    assert set(_profile_config(platform, slack["id"])["platform_toolsets"]) == {"slack"}
+
+
+def test_patch_tools_and_skills_rewrite_platform_toolsets(service, platform):
+    _create(service)
+    service.patch_bot("bot-uu-viet", {"tools": [], "skills": []})
+    assert _profile_config(platform, "bot-uu-viet")["platform_toolsets"]["telegram"] == []
+
+    service.patch_bot("bot-uu-viet", {"tools": ["web", "browser"]})
+    assert set(
+        _profile_config(platform, "bot-uu-viet")["platform_toolsets"]["telegram"]
+    ) == {"web", "browser"}
+
+    service.patch_bot("bot-uu-viet", {"skills": ["skill-a"]})
+    assert set(
+        _profile_config(platform, "bot-uu-viet")["platform_toolsets"]["telegram"]
+    ) == {"web", "browser", "skills"}
+
+    service.patch_bot("bot-uu-viet", {"skills": []})
+    assert set(
+        _profile_config(platform, "bot-uu-viet")["platform_toolsets"]["telegram"]
+    ) == {"web", "browser"}
+
+
+def test_activation_writes_platform_toolsets_for_older_bots(
+    service, platform, monkeypatch
+):
+    _create(service)
+    profile = platform.repository.profile_path("bot-uu-viet")
+    path = profile / "config.yaml"
+    stale = yaml.safe_load(path.read_text(encoding="utf-8"))
+    stale.pop("platform_toolsets", None)
+    path.write_text(yaml.safe_dump(stale, sort_keys=False), encoding="utf-8")
+    regular = platform.create_agent({"display_name": "Agent Thuong"})
+    assert "platform_toolsets" not in _profile_config(platform, regular["id"])
+
+    _activate(service, "bot-uu-viet", monkeypatch)
+    assert set(
+        _profile_config(platform, "bot-uu-viet")["platform_toolsets"]["telegram"]
+    ) == {"web", "skills"}
+    # Activation of a channel bot never touches another agent's profile.
+    assert "platform_toolsets" not in _profile_config(platform, regular["id"])
+
+
+def test_blocked_toolsets_are_never_written(service, platform):
+    _create(
+        service,
+        tools=["web", "terminal", "code_execution", "computer_use"],
+        skills=[],
+    )
+    config = _profile_config(platform, "bot-uu-viet")
+    assert config["platform_toolsets"]["telegram"] == ["web"]
+    assert not {"terminal", "code_execution", "computer_use"}.intersection(
+        config["platform_toolsets"]["telegram"]
+    )
 
 
 def test_patch_disables_removed_skills(service, platform):

@@ -402,6 +402,36 @@ class ChannelBotsService:
                     code="tool_not_allowed",
                 )
 
+    def _write_toolsets(self, bot_id: str, record: Mapping[str, Any]) -> None:
+        """Write the tool selection where the Hermes messaging gateway reads it.
+
+        The gateway resolves a messaging platform's tools from
+        ``platform_toolsets.<platform>``; when that key is absent it falls
+        back to the platform default toolset (terminal, code execution, file,
+        ...). An empty selection is therefore written as an explicit ``[]``.
+        The legacy top-level ``toolsets`` key stays for older readers.
+        """
+        config = _normalized_config(record.get("config"))
+        legacy = list(config.get("tools") or [])
+        selected: list[str] = []
+        for tool in legacy:
+            tool = str(tool)
+            if tool in _CHANNEL_BOT_BLOCKED_TOOLSETS or tool in selected:
+                continue
+            selected.append(tool)
+        if config.get("skills") and "skills" not in selected:
+            # The "skills" toolset is what lets the agent load its skills.
+            selected.append("skills")
+        self.platform.update_agent_config(
+            bot_id,
+            {
+                "config": {
+                    "toolsets": legacy,
+                    "platform_toolsets": {self._channel_of(record): selected},
+                }
+            },
+        )
+
     def _apply_skills(
         self, bot_id: str, skills: list[str], previous: list[str] | None = None
     ) -> None:
@@ -735,6 +765,9 @@ class ChannelBotsService:
         }
         self._write_bot(profile, record)
         self._write_prompt(bot_id, record)
+        # Give a new bot its explicit platform tool list right away, so the
+        # gateway never falls back to the platform default toolset.
+        self._write_toolsets(bot_id, record)
         return self._bot_dto(profile, record)
 
     def get_bot(self, bot_id: str) -> dict[str, Any]:
@@ -830,10 +863,8 @@ class ChannelBotsService:
                 self._apply_skills(
                     bot_id, list(config.get("skills") or []), previous_skills
                 )
-            if "tools" in body:
-                self.platform.update_agent_config(
-                    bot_id, {"config": {"toolsets": list(config.get("tools") or [])}}
-                )
+            if "tools" in body or "skills" in body:
+                self._write_toolsets(bot_id, record)
             self._write_prompt(bot_id, record)
         if "daily_limit" in body and self._status_of(record) == "active":
             self.channels.update_group_control(
@@ -857,6 +888,9 @@ class ChannelBotsService:
                         status=409,
                         code="channel_bot_not_ready",
                     )
+                # Bots created before this fix get their explicit platform
+                # tool list the next time they are activated.
+                self._write_toolsets(bot_id, record)
             record["status"] = status
             self._apply_access(bot_id, channel, record, enabled=status == "active")
         record["updated_at"] = time.time()
