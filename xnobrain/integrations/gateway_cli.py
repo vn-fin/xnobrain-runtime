@@ -946,6 +946,33 @@ def _wrap_zalo_bot_open_access(adapter_class) -> None:
         return _adapter_dm_policy(self, "ZALO_BOT_DM_POLICY") == "open"
 
     adapter_class._passes_allowlist = passes_allowlist
+
+    # Bot history (the source of a channel bot's Activity) is stored only for
+    # paired DMs and listed groups. Under open access nobody pairs and groups
+    # are not listed, so treat open DMs and open groups as in scope.
+    original_history = getattr(adapter_class, "_dm_history_allowed", None)
+    if callable(original_history):
+
+        def dm_history_allowed(self, user_id):
+            if original_history(self, user_id):
+                return True
+            return _adapter_dm_policy(self, "ZALO_BOT_DM_POLICY") == "open"
+
+        adapter_class._dm_history_allowed = dm_history_allowed
+
+    original_group = getattr(adapter_class, "_group_is_approved", None)
+    if callable(original_group):
+
+        def group_is_approved(self, chat_id):
+            if original_group(self, chat_id):
+                return True
+            try:
+                home = self._resolve_state_home()
+            except Exception:
+                home = None
+            return home is not None and _group_is_approved(Path(home), "zalo_bot", str(chat_id or ""))
+
+        adapter_class._group_is_approved = group_is_approved
     adapter_class._xnobrain_open_access_wrapper = True
 
 
