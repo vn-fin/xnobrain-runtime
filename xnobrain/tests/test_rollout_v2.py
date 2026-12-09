@@ -215,5 +215,21 @@ class RolloutV2SoftDrainTests(unittest.IsolatedAsyncioTestCase):
                 service.require_dispatch(storage_growth=False)
 
 
+class RolloutV2ImageContractTests(unittest.TestCase):
+    def test_incus_dockerfile_includes_messaging_gateway_and_uid_contract(self) -> None:
+        dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile.incus-container"
+        content = dockerfile.read_text(encoding="utf-8")
+        for expected in (
+            "COPY runtime/gateway-entrypoint.sh /usr/local/bin/xnobrain-gateway-entrypoint",
+            "COPY runtime/xnobrain-gateway.service /etc/systemd/system/xnobrain-gateway.service",
+            "/etc/systemd/system/multi-user.target.wants/xnobrain-gateway.service",
+            "COPY runtime/patch-whatsapp-bridge.sh /tmp/patch-whatsapp-bridge.sh",
+            "COPY runtime/hermes-plugins/platforms/zalo /usr/local/lib/hermes-agent/plugins/platforms/zalo",
+            "test \"$(id -u xnobrain)\" = \"1001\"",
+            "test \"$(id -g xnobrain)\" = \"1002\"",
+        ):
+            self.assertIn(expected, content)
+
+
 if __name__ == "__main__":
     unittest.main()

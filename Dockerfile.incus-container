@@ -82,8 +82,39 @@ RUN --mount=type=cache,target=/root/.npm \
     && test "$(git -C /usr/local/lib/hermes-agent rev-parse HEAD)" = "${HERMES_COMMIT}" \
     && uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python \
       'edge-tts==7.2.7' \
+      'python-telegram-bot[webhooks]==22.8' \
+      'discord.py[voice]==2.7.1' \
+      'brotlicffi==1.2.0.1' \
+      'slack-bolt==1.30.0' \
+      'slack-sdk==3.43.0' \
+      'mautrix[encryption]==0.21.1' \
+      'aiosqlite==0.22.1' \
+      'asyncpg==0.31.0' \
+      'aiohttp-socks==0.11.0' \
+      'aiohttp==3.14.3' \
+      'lark-oapi==1.6.8' \
+      'dingtalk-stream==0.24.3' \
+      'alibabacloud-dingtalk==2.2.42' \
+      'qrcode==7.4.2' \
+      'google-cloud-pubsub==2.39.0' \
+      'google-api-python-client==2.194.0' \
+      'google-auth==2.55.1' \
+      'google-auth-oauthlib==1.3.1' \
+      'google-auth-httplib2==0.32.0' \
+      'httplib2==0.32.0' \
+      'pyasn1==0.6.4' \
     && rm -f /tmp/hermes-install.sh \
     && rm -rf /opt/hermes-build-home
+
+# Bundled Hermes platform plugins and messaging bridges.
+COPY runtime/hermes-plugins/platforms/zalo /usr/local/lib/hermes-agent/plugins/platforms/zalo
+COPY runtime/hermes-plugins/platforms/zalo_bot /usr/local/lib/hermes-agent/plugins/platforms/zalo_bot
+RUN --mount=type=cache,target=/root/.npm \
+    cd /usr/local/lib/hermes-agent/plugins/platforms/zalo/bridge \
+    && npm ci --omit=dev --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm \
+    cd /usr/local/lib/hermes-agent/scripts/whatsapp-bridge \
+    && npm ci --omit=dev --no-audit --no-fund
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m venv /opt/hermes-office-tools \
@@ -110,6 +141,9 @@ COPY requirements.txt /tmp/requirements.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
+
+COPY runtime/patch-whatsapp-bridge.sh /tmp/patch-whatsapp-bridge.sh
+RUN sh /tmp/patch-whatsapp-bridge.sh && rm -f /tmp/patch-whatsapp-bridge.sh
 
 # ---------------------------------------------------------------------------
 # Stage 2: Compile xnobrain Python package into a Nuitka binary module (.so)
@@ -158,6 +192,8 @@ RUN if ! getent group xnobrain >/dev/null; then \
     && if ! getent passwd xnobrain >/dev/null; then \
       useradd --uid 1001 --gid 1002 --no-create-home --home-dir /opt/data/home --shell /bin/bash xnobrain; \
     fi \
+    && test "$(id -u xnobrain)" = "1001" \
+    && test "$(id -g xnobrain)" = "1002" \
     && usermod -G '' xnobrain \
     && usermod -L xnobrain \
     && install -d -m 0755 /etc/xnobrain /opt/xnobrain /opt/xnobrain-app /opt/data \
@@ -178,9 +214,11 @@ COPY runtime/container-entrypoint.sh /usr/local/bin/xnobrain-runtime
 COPY runtime/agent-cli.sh /usr/local/bin/agent
 COPY runtime/link-native-profiles.sh /usr/local/bin/xnobrain-link-native-profiles
 COPY runtime/systemd-entrypoint.sh /usr/local/bin/xnobrain-systemd-entrypoint
+COPY runtime/gateway-entrypoint.sh /usr/local/bin/xnobrain-gateway-entrypoint
 COPY runtime/prepare-container.py /usr/local/libexec/xnobrain-prepare-container.py
 COPY runtime/xnobrain-runtime-prepare.service /etc/systemd/system/xnobrain-runtime-prepare.service
 COPY runtime/xnobrain-runtime.service /etc/systemd/system/xnobrain-runtime.service
+COPY runtime/xnobrain-gateway.service /etc/systemd/system/xnobrain-gateway.service
 COPY runtime/10-incus-eth0.network /etc/systemd/network/10-incus-eth0.network
 COPY runtime/prepare-resolv-conf.sh /usr/local/bin/xnobrain-prepare-resolv-conf
 COPY runtime/xnobrain-resolv-conf.service /etc/systemd/system/xnobrain-resolv-conf.service
@@ -197,6 +235,7 @@ RUN install -d -o root -g root -m 0755 /etc/systemd/system/xnobrain-runtime.serv
       /usr/local/bin/agent \
       /usr/local/bin/xnobrain-link-native-profiles \
       /usr/local/bin/xnobrain-systemd-entrypoint \
+      /usr/local/bin/xnobrain-gateway-entrypoint \
       /usr/local/libexec/xnobrain-prepare-container.py \
       /usr/local/bin/xnobrain-prepare-resolv-conf \
       /usr/local/bin/xnobrain-apply-profile-templates \
@@ -206,6 +245,8 @@ RUN install -d -o root -g root -m 0755 /etc/systemd/system/xnobrain-runtime.serv
     && chmod -R go-w /etc/xnobrain \
     && ln -sfn /etc/systemd/system/xnobrain-runtime.service \
       /etc/systemd/system/multi-user.target.wants/xnobrain-runtime.service \
+    && ln -sfn /etc/systemd/system/xnobrain-gateway.service \
+      /etc/systemd/system/multi-user.target.wants/xnobrain-gateway.service \
     && ln -sfn /usr/lib/systemd/system/systemd-networkd.service \
       /etc/systemd/system/multi-user.target.wants/systemd-networkd.service \
     && ln -sfn /usr/lib/systemd/system/systemd-resolved.service \

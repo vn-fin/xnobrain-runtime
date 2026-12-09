@@ -70,10 +70,16 @@ else
     "$repo_root"
 fi
 
-echo "[export-incus-image] Verifying zero leaked Python source inside compiled image..."
+echo "[export-incus-image] Verifying zero leaked Python source and systemd services inside compiled image..."
 leaked="$(
   docker run --rm --entrypoint /bin/sh "$image_tag" -c \
-    "find /opt/xnobrain-app/xnobrain -path '*/assets' -prune -o -name '*.py' ! -path '*/integrations/runtime_data_volume.py' -print | head -n 1"
+    "set -e
+    test \"\$(id -u xnobrain)\" = 1001
+    test \"\$(id -g xnobrain)\" = 1002
+    test -x /usr/local/bin/xnobrain-gateway-entrypoint
+    test -L /etc/systemd/system/multi-user.target.wants/xnobrain-gateway.service
+    test -L /etc/systemd/system/multi-user.target.wants/xnobrain-runtime.service
+    find /opt/xnobrain-app/xnobrain -path '*/assets' -prune -o -name '*.py' ! -path '*/integrations/runtime_data_volume.py' -print | head -n 1"
 )"
 if [[ -n "$leaked" ]]; then
   echo "[export-incus-image] ERROR: unexpected Python source file in compiled rootfs: $leaked" >&2
