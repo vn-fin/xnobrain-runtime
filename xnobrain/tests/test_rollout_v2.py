@@ -225,10 +225,12 @@ class RolloutV2ImageContractTests(unittest.TestCase):
             "/etc/systemd/system/multi-user.target.wants/xnobrain-gateway.service",
             "COPY runtime/patch-whatsapp-bridge.sh /tmp/patch-whatsapp-bridge.sh",
             "COPY runtime/hermes-plugins/platforms/zalo /usr/local/lib/hermes-agent/plugins/platforms/zalo",
+            "'google-auth-httplib2==0.3.1'",
             "test \"$(id -u xnobrain)\" = \"1001\"",
             "test \"$(id -g xnobrain)\" = \"1002\"",
         ):
             self.assertIn(expected, content)
+        self.assertNotIn("google-auth-httplib2==0.32.0", content)
 
 
 if __name__ == "__main__":
