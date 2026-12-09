@@ -132,7 +132,7 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as src, \
 
     for member in src:
         clean = member.name.removeprefix("./").lstrip("/")
-        if not clean or clean == ".dockerenv":
+        if clean in ("", ".", ".dockerenv"):
             continue
         out = copy.copy(member)
         out.pax_headers = {

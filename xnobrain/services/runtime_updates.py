@@ -491,16 +491,18 @@ class RuntimeUpdateService:
                 if not checkpoint:
                     self._conflict("approved Runtime update checkpoint was not found")
                 self._validate_checkpoint(request, checkpoint)
+                target = self._effective_target(request)
                 try:
                     verification = await self._durable_io(
-                        self.storage.verify,
+                        self.storage.verify_source
+                        if target.get("kind") == "runtime_source_v1"
+                        else self.storage.verify,
                         checkpoint["manifest"],
                         accepted_paths(self.repository, checkpoint),
                     )
                 except RuntimeUpdateStorageError as error:
                     self._storage_error(error)
                 preserved = verification["preserved"]
-                target = self._effective_target(request)
                 if target.get("kind") in {"incus_image", "runtime_source_v1"}:
                     installed = self._target_identity(target)
                     identity_matches = installed == target
@@ -597,7 +599,9 @@ class RuntimeUpdateService:
         checkpoint = self.repository.checkpoint(checkpoint_id)
         self._validate_checkpoint(request, checkpoint)
         try:
-            verification = await self._durable_io(self.storage.verify, checkpoint["manifest"])
+            verification = await self._durable_io(
+                self.storage.verify_source, checkpoint["manifest"]
+            )
         except RuntimeUpdateStorageError as error:
             self._storage_error(error)
         if not verification["preserved"]:
@@ -899,6 +903,8 @@ class RuntimeUpdateService:
         return counts
 
     async def _cancel_active(self) -> None:
+        if getattr(self.platform, "team_rooms", None) is not None:
+            await self.platform.team_rooms.shutdown()
         await self.platform.conversation_runs.shutdown()
         if getattr(self.platform, "organization_team_executions", None) is not None:
             await self.platform.organization_team_executions.shutdown()
