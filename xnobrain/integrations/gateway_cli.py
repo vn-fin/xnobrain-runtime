@@ -13,6 +13,7 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -275,6 +276,11 @@ def install_gateway_group_approval() -> None:
             platform = _source_platform(source)
             group_id = _group_id(source)
             if profile_home is not None and _group_is_approved(profile_home, platform, group_id):
+                # Open group access admits every group without writing it, so
+                # remember the ones actually seen for the dashboard.
+                _record_open_group_seen(
+                    profile_home, platform, group_id, _seen_group_name(source)
+                )
                 return True
             if profile_home is not None and group_id:
                 _report_group_seen(runner, source, profile_home, group_id)
@@ -1251,6 +1257,96 @@ def _group_is_approved(profile_home: Path, platform: str, group_id: str) -> bool
         return False
     approved, _, access = _read_group_state(profile_home, platform)
     return access == "open" or group_id in approved
+
+
+_GROUP_OPEN_RECORD_STATE: dict[tuple[str, str, str], float] = {}
+
+
+def _seen_group_name(source) -> str:
+    """Return the group title an event source carries, when it carries one."""
+    platform = _source_platform(source)
+    if platform == "zalo":
+        return " ".join(str(getattr(source, "chat_name", "") or "").split())[:100]
+    if platform == "discord":
+        server = str(getattr(source, "chat_name", "") or "").split(" / ", 1)[0]
+        return " ".join(server.split())[:100]
+    return ""
+
+
+def _record_open_group_seen(
+    profile_home: Path, platform: str, group_id: str, group_name: str = ""
+) -> None:
+    """Store a group admitted by open access so the dashboard can list it.
+
+    Best effort: a read, parse, or write failure leaves the message flow alone.
+    """
+    try:
+        if not group_id:
+            return
+        key = (str(profile_home), platform, group_id)
+        now = time.monotonic()
+        with _GROUP_SEEN_LOCK:
+            previous = _GROUP_OPEN_RECORD_STATE.get(key)
+            if previous is not None and now - previous < _GROUP_SEEN_REPORT_SECONDS:
+                return
+            _GROUP_OPEN_RECORD_STATE[key] = now
+        path = _group_state_path(profile_home)
+        if path.is_symlink():
+            return
+        try:
+            with path.open("r", encoding="utf-8") as file:
+                value = json.load(file)
+        except (OSError, ValueError):
+            value = {}
+        platforms = value.get("platforms") if isinstance(value, dict) else None
+        if not isinstance(platforms, dict):
+            platforms = {}
+            value = {"schema_version": 1, "platforms": platforms}
+        record = platforms.get(platform)
+        if not isinstance(record, dict):
+            record = {
+                "daily_limit": _GROUP_DEFAULT_LIMIT,
+                "group_access": "open",
+                "groups": {},
+            }
+            platforms[platform] = record
+        if str(record.get("group_access") or "approval").strip().lower() != "open":
+            return
+        groups = record.get("groups")
+        if not isinstance(groups, dict):
+            groups = {}
+            record["groups"] = groups
+        timestamp = time.time()
+        entry = groups.get(group_id)
+        if isinstance(entry, dict):
+            entry["last_seen"] = timestamp
+            if group_name:
+                entry["name"] = group_name
+        else:
+            groups[group_id] = {
+                "status": "approved",
+                "name": group_name,
+                "last_sender_name": "",
+                "first_seen": timestamp,
+                "last_seen": timestamp,
+                "approved_at": timestamp,
+            }
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor, temporary = tempfile.mkstemp(
+            dir=str(path.parent), prefix=".groups-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                json.dump(value, file, ensure_ascii=False, sort_keys=True)
+                file.flush()
+                os.fsync(file.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        except Exception:
+            with suppress(OSError):
+                os.unlink(temporary)
+    except Exception as error:
+        _LOGGER.debug("group record unavailable: %s", type(error).__name__)
 
 
 def _source_chat_type(source) -> str:

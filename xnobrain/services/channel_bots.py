@@ -42,6 +42,22 @@ _TELEGRAM_GET_ME = "https://api.telegram.org/bot{}/getMe"
 _ZALO_BOT_GET_ME = "https://bot-api.zaloplatforms.com/bot{}/getMe"
 _HTTP_TIMEOUT_SECONDS = 5.0
 _LIMIT_NOTICE_MARKERS = ("lượt hỏi hôm nay", "quay lại vào ngày mai", "bot turns for today")
+_TOOL_LABELS = {
+    "browser": "Trình duyệt web",
+    "file": "Đọc/ghi tệp",
+    "vision": "Xem ảnh",
+    "session_search": "Tìm trong hội thoại cũ",
+    "skills": "Kỹ năng",
+    "terminal": "Dòng lệnh",
+    "code_execution": "Chạy mã",
+    "image_gen": "Tạo ảnh",
+    "todo": "Danh sách việc",
+    "tts": "Đọc thành tiếng",
+    "video": "Xem video",
+    "video_gen": "Tạo video",
+    "computer_use": "Điều khiển máy",
+    "context_engine": "Bộ nhớ ngữ cảnh",
+}
 
 
 def _v2_channel(internal: object) -> str:
@@ -344,9 +360,27 @@ class ChannelBotsService:
                     "unknown Hermes toolset", status=422, code="unknown_tool"
                 )
 
-    def _apply_skills(self, bot_id: str, skills: list[str]) -> None:
+    def _apply_skills(
+        self, bot_id: str, skills: list[str], previous: list[str] | None = None
+    ) -> None:
+        """Enable the selected skills and disable ones dropped from config."""
         for skill in skills:
-            self.platform.set_skill_enabled(bot_id, str(skill), {"enabled": True})
+            try:
+                self.platform.set_skill_enabled(
+                    bot_id, str(skill), {"enabled": True}
+                )
+            except Exception as error:
+                # A skill can disappear between validation and applying it.
+                _LOGGER.debug("skill enable skipped: %s", type(error).__name__)
+        for skill in previous or []:
+            if skill in skills:
+                continue
+            try:
+                self.platform.set_skill_enabled(
+                    bot_id, str(skill), {"enabled": False}
+                )
+            except Exception as error:
+                _LOGGER.debug("skill disable skipped: %s", type(error).__name__)
 
     def _compose_prompt(self, record: Mapping[str, Any]) -> str:
         config = _normalized_config(record.get("config"))
@@ -454,6 +488,31 @@ class ChannelBotsService:
 
     # -- DTO --------------------------------------------------------------
 
+    def _groups(self, profile: Path, channel: str) -> list[dict[str, Any]]:
+        """Return the groups seen or approved for this bot's channel."""
+        try:
+            state = self.channels.repository.groups(profile)
+        except Exception:
+            return []
+        platforms = state.get("platforms") if isinstance(state, Mapping) else None
+        record = platforms.get(channel) if isinstance(platforms, Mapping) else None
+        entries = record.get("groups") if isinstance(record, Mapping) else None
+        if not isinstance(entries, Mapping):
+            return []
+        groups: list[dict[str, Any]] = []
+        for group_id, entry in entries.items():
+            if not isinstance(entry, Mapping):
+                continue
+            groups.append(
+                {
+                    "id": str(group_id),
+                    "name": str(entry.get("name") or ""),
+                    "last_seen": _timestamp(entry.get("last_seen")),
+                }
+            )
+        groups.sort(key=lambda item: item["last_seen"], reverse=True)
+        return groups
+
     def _bot_dto(self, profile: Path, record: Mapping[str, Any]) -> dict[str, Any]:
         channel = self._channel_of(record)
         bot_id = Path(profile).name
@@ -508,13 +567,15 @@ class ChannelBotsService:
                 config["filters"]["scope"] and config["filters"]["block"]
             ),
         }
+        groups = self._groups(profile, channel)
         return {
             "id": bot_id,
             "name": str(record.get("name") or bot_id),
             "channel": _v2_channel(channel),
             "status": self._status_of(record),
             "connected": connected,
-            "group": None,
+            "group": groups[0] if groups else None,
+            "groups": groups,
             "key_masked": key_masked,
             "webhook_url": "",
             "checked_at": checked_at,
@@ -605,6 +666,34 @@ class ChannelBotsService:
         profile, record = self._require_bot(bot_id)
         return self._bot_dto(profile, record)
 
+    def options(self, bot_id: str) -> dict[str, Any]:
+        """List the bot's installed skills and every safe toolset."""
+        self._require_bot(bot_id)
+        skills: list[dict[str, Any]] = []
+        try:
+            for item in self.platform.list_skills(bot_id) or []:
+                if not isinstance(item, Mapping):
+                    continue
+                skill_id = str(item.get("skill_id") or "").strip()
+                if not skill_id:
+                    continue
+                skills.append(
+                    {
+                        "id": skill_id,
+                        "name": str(item.get("name") or skill_id),
+                        "description": str(item.get("description") or ""),
+                        "enabled": bool(item.get("enabled", True)),
+                    }
+                )
+        except Exception as error:
+            _LOGGER.debug("channel bot skills unavailable: %s", type(error).__name__)
+            skills = []
+        tools = [
+            {"id": tool, "label": _TOOL_LABELS.get(tool, tool)}
+            for tool in sorted(SAFE_TOOLSETS)
+        ]
+        return {"skills": skills, "tools": tools}
+
     def patch_bot(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
@@ -626,6 +715,7 @@ class ChannelBotsService:
         if "team_id" in body and body.get("team_id") is not None:
             record["team_id"] = str(body.get("team_id")).strip()
         config = _normalized_config(record.get("config"))
+        previous_skills = list(config.get("skills") or [])
         for key in (
             "prompt",
             "tone",
@@ -662,7 +752,9 @@ class ChannelBotsService:
             self._validate_tools(list(config.get("tools") or []))
             record["config"] = config
             if "skills" in body:
-                self._apply_skills(bot_id, list(config.get("skills") or []))
+                self._apply_skills(
+                    bot_id, list(config.get("skills") or []), previous_skills
+                )
             if "tools" in body:
                 self.platform.update_agent_config(
                     bot_id, {"config": {"toolsets": list(config.get("tools") or [])}}

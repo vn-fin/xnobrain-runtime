@@ -58,6 +58,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "channel bot activity retrieved successfully",
             200,
         ),
+        "channel_bots_options": (
+            lambda: service.options(bot_id),
+            "channel bot options retrieved successfully",
+            200,
+        ),
         "channel_bots_chat": (
             lambda: service.chat(bot_id, body, user_id),
             "channel bot test turn completed successfully",

@@ -27,6 +27,7 @@ from xnobrain.routes.setup import setup_routes
 from xnobrain.services.base import ServiceError
 from xnobrain.services.channel_bots import ChannelBotsService
 from xnobrain.services.channels import ChannelsService
+from xnobrain.services.constants import SAFE_TOOLSETS
 
 TOKEN = "internal-test-token"
 TENANT = "organization-org_1"
@@ -153,7 +154,20 @@ class _Platform:
         return config
 
     def list_skills(self, agent_id):
-        return [{"skill_id": "skill-a", "name": "Skill A"}]
+        return [
+            {
+                "skill_id": "skill-a",
+                "name": "Skill A",
+                "description": "Mo ta A",
+                "enabled": True,
+            },
+            {
+                "skill_id": "skill-b",
+                "name": "Skill B",
+                "description": "Mo ta B",
+                "enabled": True,
+            },
+        ]
 
     def set_skill_enabled(self, agent_id, skill_id, body):
         self.skills[skill_id] = bool(body.get("enabled"))
@@ -256,6 +270,7 @@ def test_v2_shape_create_patch_and_delete(service, platform):
         "status",
         "connected",
         "group",
+        "groups",
         "key_masked",
         "webhook_url",
         "checked_at",
@@ -401,6 +416,76 @@ def test_active_patch_daily_limit_updates_group_control(service, platform, monke
     profile = platform.repository.profile_path("bot-uu-viet")
     groups = platform.channels.repository.groups(profile)["platforms"]["telegram"]
     assert groups["daily_limit"] == 7
+
+
+def test_options_lists_skills_and_safe_tools(service):
+    _create(service)
+    options = service.options("bot-uu-viet")
+    assert [item["id"] for item in options["skills"]] == ["skill-a", "skill-b"]
+    assert options["skills"][0] == {
+        "id": "skill-a",
+        "name": "Skill A",
+        "description": "Mo ta A",
+        "enabled": True,
+    }
+    tools = options["tools"]
+    assert [item["id"] for item in tools] == sorted(SAFE_TOOLSETS)
+    labels = {item["id"]: item["label"] for item in tools}
+    assert labels["browser"] == "Trình duyệt web"
+    assert labels["session_search"] == "Tìm trong hội thoại cũ"
+    # Unknown ids fall back to the id itself.
+    assert labels["web"] == "web"
+    for item in tools:
+        assert set(item) == {"id", "label"}
+
+
+def test_patch_disables_removed_skills(service, platform):
+    _create(service, skills=["skill-a", "skill-b"])
+    assert platform.skills == {}
+    service.patch_bot("bot-uu-viet", {"skills": ["skill-a"]})
+    assert platform.skills == {"skill-a": True, "skill-b": False}
+
+
+def test_groups_read_from_channel_store(service, platform):
+    _create(service)
+    profile = platform.repository.profile_path("bot-uu-viet")
+    path = profile / "zalo" / "groups.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "platforms": {
+                    "telegram": {
+                        "daily_limit": 20,
+                        "group_access": "open",
+                        "groups": {
+                            "-1001": {
+                                "status": "approved",
+                                "name": "Nhóm A",
+                                "last_seen": 1_700_000_000.0,
+                            }
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bot = service.get_bot("bot-uu-viet")
+    assert bot["groups"] == [
+        {
+            "id": "-1001",
+            "name": "Nhóm A",
+            "last_seen": bot["groups"][0]["last_seen"],
+        }
+    ]
+    assert bot["groups"][0]["last_seen"]
+    assert bot["group"] == bot["groups"][0]
+
+    other = service.create_bot({"name": "Bot Khong Nhom", "channel": "Telegram"})
+    assert other["groups"] == []
+    assert other["group"] is None
 
 
 def test_paused_and_delete_credential(service, platform, monkeypatch):
@@ -655,6 +740,15 @@ def test_routes_credential_activity_chat(app, service, platform, monkeypatch):
             )
             assert activity.status_code == 200
             assert activity.json()["data"] == {"items": [], "next_cursor": ""}
+
+            options = await client.get(
+                f"{path}/options", headers=_sign("GET", f"{path}/options")
+            )
+            assert options.status_code == 200
+            options_data = options.json()["data"]
+            assert set(options_data) == {"skills", "tools"}
+            assert options_data["skills"][0]["id"] == "skill-a"
+            assert options_data["tools"][0]["id"] == sorted(SAFE_TOOLSETS)[0]
 
             chat = await client.post(
                 f"{path}/chat",

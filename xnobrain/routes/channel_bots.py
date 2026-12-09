@@ -187,4 +187,11 @@ ROUTES = (
         tags=("Channel Bots",),
         dependencies=(_ORG_ADMIN,),
     ),
+    route(
+        "GET",
+        "/channel-bots/{bot_id}/options",
+        "channel_bots_options",
+        tags=("Channel Bots",),
+        dependencies=(_ORG_ADMIN,),
+    ),
 )
