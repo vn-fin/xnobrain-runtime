@@ -296,6 +296,14 @@ def test_v2_shape_create_patch_and_delete(service, platform):
     assert not platform.repository.profile_path("bot-uu-viet").exists()
 
 
+def test_create_numbers_a_taken_name(service):
+    first = service.create_bot({"name": "Bot mới", "channel": "Zalo"})
+    second = service.create_bot({"name": "Bot mới", "channel": "Zalo"})
+    assert first["name"] == "Bot mới"
+    assert second["name"] == "Bot mới 2"
+    assert second["id"] != first["id"]
+
+
 def test_unsupported_channels_are_422(service):
     for channel in ("ZaloOA", "ZaloCN", "Messenger", "Teams", "Slack", "zalo_bot"):
         with pytest.raises(ServiceError) as raised:

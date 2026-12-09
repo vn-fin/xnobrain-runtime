@@ -32,6 +32,7 @@ BOT_STATUSES = frozenset({"draft", "active", "paused"})
 _DEFAULT_TONE = "Thân thiện, chuyên nghiệp"
 _MAX_PROMPT_CHARS = 19_000
 _MAX_ACTIVITY_ITEMS = 200
+_MAX_NAME_ATTEMPTS = 20
 _MAX_ACTIVITY_TEXT = 280
 _ACTIVITY_PAGE = 50
 _TELEGRAM_GET_ME = "https://api.telegram.org/bot{}/getMe"
@@ -483,7 +484,19 @@ class ChannelBotsService:
         if not name:
             raise ServiceError("name is required", status=422, code="invalid_agent_name")
         config = _normalized_config(body)
-        created = self.platform.create_agent({"display_name": name})
+        # Agent names are unique per workspace and the dashboard drafts every
+        # bot as "Bot mới"; number a taken name instead of failing the save.
+        created: Mapping[str, Any] = {}
+        for attempt in range(1, _MAX_NAME_ATTEMPTS + 1):
+            candidate = name if attempt == 1 else f"{name} {attempt}"
+            try:
+                created = self.platform.create_agent({"display_name": candidate})
+            except Exception as exc:
+                if getattr(exc, "code", "") == "agent_exists" and attempt < _MAX_NAME_ATTEMPTS:
+                    continue
+                raise
+            name = candidate
+            break
         bot_id = str(created.get("id") or "")
         if not bot_id:
             raise ServiceError(
