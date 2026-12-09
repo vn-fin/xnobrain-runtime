@@ -372,6 +372,34 @@ def test_paused_and_delete_credential(service, platform, monkeypatch):
     assert final["platforms"]["telegram"]["enabled"] is False
 
 
+def _write_sessions(path, sessions):
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    database = sqlite3.connect(path)
+    database.execute(
+        "CREATE TABLE sessions (id TEXT, source TEXT, session_key TEXT, display_name TEXT,"
+        " user_id TEXT, last_activity_at REAL, started_at REAL)"
+    )
+    database.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT,"
+        " content TEXT, timestamp REAL, display_metadata TEXT)"
+    )
+    for session_id, key, name, messages in sessions:
+        database.execute(
+            "INSERT INTO sessions VALUES (?, 'zalo_bot', ?, ?, 'u', ?, ?)",
+            (session_id, key, name, messages[-1][2], messages[0][2]),
+        )
+        for role, content, moment in messages:
+            database.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp, display_metadata)"
+                " VALUES (?, ?, ?, ?, NULL)",
+                (session_id, role, content, moment),
+            )
+    database.commit()
+    database.close()
+
+
 def test_activity_empty_and_basic(service, platform, monkeypatch):
     _create(service, channel="Zalo")
     assert service.activity("bot-uu-viet") == {"items": [], "next_cursor": ""}
@@ -424,6 +452,22 @@ def test_activity_empty_and_basic(service, platform, monkeypatch):
     ]
     (history / "chat1.jsonl").write_text(
         "\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
+    )
+    # Replies come from the agent sessions; a multiplexed gateway stores them
+    # in the root state.db under the bot's session key.
+    _write_sessions(
+        platform.repository.root_profile / "state.db",
+        [
+            ("s1", "agent:bot-uu-viet:zalo_bot:group:g1", "Chi Lan", [
+                ("user", "Xin chao", now - 20),
+                ("assistant", "", now - 19),
+                ("assistant", "Xin chao, toi co the giup gi?", now - 10),
+            ]),
+            ("s2", "agent:other-bot:zalo_bot:dm:u9", "Nguoi khac", [
+                ("user", "Bot khac", now - 8),
+                ("assistant", "Khong thuoc bot nay", now - 7),
+            ]),
+        ],
     )
     activity = service.activity("bot-uu-viet")
     assert [item["kind"] for item in activity["items"]] == ["blocked", "reply"]

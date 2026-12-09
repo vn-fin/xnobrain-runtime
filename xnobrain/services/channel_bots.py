@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -171,6 +172,79 @@ def _message_text(value: Any) -> str:
                 parts.append(str(item or ""))
         return " ".join(parts)
     return str(value or "")
+
+
+def _session_replies(state_path: Path, channel: str, owner: str, seen: set[str]):
+    """Yield (actor, asked_at, reply) for each answered user turn in a state.db.
+
+    ``owner`` limits a shared (root) database to one bot's sessions by their
+    ``agent:<owner>:`` session key. Read-only; any error yields nothing.
+    """
+    if not state_path.is_file() or state_path.is_symlink():
+        return
+    try:
+        database = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return
+    try:
+        query = (
+            "SELECT id, display_name, user_id FROM sessions WHERE source = ?"
+        )
+        params: list[Any] = [channel]
+        if owner:
+            escaped = owner.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            query += " AND session_key LIKE ? ESCAPE '\\'"
+            params.append(f"agent:{escaped}:%")
+        query += " ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 200"
+        sessions = database.execute(query, params).fetchall()
+        for session_id, display_name, user_id in sessions:
+            if not session_id or session_id in seen:
+                continue
+            seen.add(session_id)
+            fallback = str(display_name or user_id or "")
+            rows = database.execute(
+                "SELECT role, content, timestamp, display_metadata FROM messages"
+                " WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY id",
+                (session_id,),
+            ).fetchall()
+            pending: tuple[str, float] | None = None
+            for role, content, timestamp, metadata in rows:
+                if role == "user":
+                    try:
+                        moment = float(timestamp)
+                    except (TypeError, ValueError):
+                        pending = None
+                        continue
+                    actor = fallback
+                    try:
+                        meta = json.loads(metadata) if metadata else {}
+                    except (TypeError, ValueError):
+                        meta = {}
+                    if isinstance(meta, Mapping):
+                        actor = str(
+                            meta.get("sender_name") or meta.get("user_name") or actor
+                        )
+                    pending = (actor, moment)
+                    continue
+                if pending is None:
+                    continue
+                text = content
+                if isinstance(text, str) and text.startswith("["):
+                    try:
+                        text = json.loads(text)
+                    except ValueError:
+                        pass
+                text = _message_text(text).strip()
+                # Tool-call steps have no text; wait for the final answer.
+                if not text:
+                    continue
+                if text != "NO_REPLY":
+                    yield pending[0], pending[1], text
+                pending = None
+    except sqlite3.Error:
+        return
+    finally:
+        database.close()
 
 
 class ChannelBotsService:
@@ -717,6 +791,23 @@ class ChannelBotsService:
                 )
             )
 
+        # Replies come from the agent sessions. A multiplexed gateway writes a
+        # bot's sessions to the root state.db (session_key "agent:<bot>:..."),
+        # so read the bot's own state.db and its slice of the root one.
+        sources: list[tuple[Path, str]] = [(Path(profile) / "state.db", "")]
+        root = getattr(self.repository, "root_profile", None)
+        if root is not None and Path(root).resolve() != Path(profile).resolve():
+            sources.append((Path(root) / "state.db", Path(profile).name))
+        seen: set[str] = set()
+        for state_path, owner in sources:
+            for actor, moment, text in _session_replies(state_path, channel, owner, seen):
+                if _is_limit_notice(text):
+                    add(moment, actor, "blocked", "")
+                else:
+                    add(moment, actor, "reply", text)
+
+        # The daily-limit notice is sent without an agent turn, so it is only
+        # in the Zalo Bot history.
         if channel == "zalo_bot":
             try:
                 chats = self.channels.repository.bot_history_chats(profile)
@@ -737,74 +828,19 @@ class ChannelBotsService:
                         continue
                     if direction != "out" or pending is None:
                         continue
-                    try:
-                        moment = float(pending.get("ts"))
-                    except (TypeError, ValueError):
-                        pending = None
-                        continue
-                    actor = str(
-                        pending.get("sender_name") or pending.get("sender_id") or ""
-                    )
-                    text = str(record.get("text") or "")
-                    if _is_limit_notice(text):
-                        add(moment, actor, "blocked", "")
-                    elif text and text.strip() != "NO_REPLY":
-                        add(moment, actor, "reply", text)
-                    pending = None
-        else:
-            database = None
-            sessions: list[dict[str, Any]] = []
-            state_path = Path(profile) / "state.db"
-            if state_path.is_file() and not state_path.is_symlink():
-                try:
-                    from hermes_state import SessionDB
-
-                    database = SessionDB(db_path=state_path)
-                    sessions = database.list_sessions_rich(
-                        source=channel,
-                        limit=50,
-                        order_by_last_active=True,
-                        include_archived=True,
-                    )
-                except Exception:
-                    sessions = []
-                    database = None
-            if database is not None:
-                for session in sessions:
-                    try:
-                        messages = database.get_messages(
-                            str(session.get("id") or ""), limit=500, latest=True
-                        )
-                    except Exception:
-                        continue
-                    pending = None
-                    for message in messages:
-                        role = str(message.get("role") or "")
-                        if role == "user":
-                            pending = message
-                            continue
-                        if role != "assistant" or pending is None:
-                            continue
+                    if _is_limit_notice(str(record.get("text") or "")):
                         try:
-                            moment = float(pending.get("timestamp"))
+                            moment = float(pending.get("ts"))
                         except (TypeError, ValueError):
-                            pending = None
-                            continue
-                        metadata = pending.get("display_metadata")
-                        metadata = metadata if isinstance(metadata, Mapping) else {}
-                        actor = str(
-                            metadata.get("sender_name")
-                            or metadata.get("user_name")
-                            or metadata.get("sender_id")
-                            or metadata.get("user_id")
-                            or ""
-                        )
-                        text = _message_text(message.get("content"))
-                        if _is_limit_notice(text):
-                            add(moment, actor, "blocked", "")
-                        elif text and text.strip() != "NO_REPLY":
-                            add(moment, actor, "reply", text)
-                        pending = None
+                            moment = None
+                        if moment is not None:
+                            add(
+                                moment,
+                                str(pending.get("sender_name") or pending.get("sender_id") or ""),
+                                "blocked",
+                                "",
+                            )
+                    pending = None
         events.sort(key=lambda item: item[0], reverse=True)
         return [item[1] for item in events[:_MAX_ACTIVITY_ITEMS]]
 
