@@ -1,6 +1,7 @@
 """Shared versioned route primitives for the XNOBrain public API."""
 
 from dataclasses import dataclass
+from typing import Any
 
 API_NAMESPACE = "/xnobrain/api/runtime"
 API_VERSION = "v1"
@@ -17,6 +18,7 @@ class Route:
     tags: tuple[str, ...] = ("XNOBrain",)
     include_in_schema: bool = True
     response_data: type | None = None
+    dependencies: tuple[Any, ...] = ()
 
 
 def route(
@@ -28,6 +30,7 @@ def route(
     tags: tuple[str, ...] = ("XNOBrain",),
     include_in_schema: bool = True,
     response_data: type | None = None,
+    dependencies: tuple[Any, ...] = (),
 ) -> Route:
     """Declare a route relative to the current public API version."""
     suffix = f"/{path.lstrip('/')}" if path else ""
@@ -40,4 +43,5 @@ def route(
         tags,
         include_in_schema,
         response_data,
+        dependencies,
     )

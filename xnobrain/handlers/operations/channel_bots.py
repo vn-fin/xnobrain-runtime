@@ -1,0 +1,63 @@
+"""Channel bot HTTP-to-service translation."""
+
+from typing import Any, Callable
+
+Operation = tuple[Callable[[], Any], str, int]
+
+
+def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Operation]:
+    service = handler.service.channel_bots
+    path = getattr(request, "path_params", {}) or {}
+    bot_id = path.get("bot_id", "")
+    return {
+        "channel_bots_list": (
+            service.list_bots,
+            "channel bots retrieved successfully",
+            200,
+        ),
+        "channel_bots_create": (
+            lambda: service.create_bot(body),
+            "channel bot created successfully",
+            201,
+        ),
+        "channel_bots_get": (
+            lambda: service.get_bot(bot_id),
+            "channel bot retrieved successfully",
+            200,
+        ),
+        "channel_bots_patch": (
+            lambda: service.patch_bot(bot_id, body),
+            "channel bot updated successfully",
+            200,
+        ),
+        "channel_bots_delete": (
+            lambda: service.delete_bot(bot_id),
+            "channel bot deleted successfully",
+            204,
+        ),
+        "channel_bots_credential_put": (
+            lambda: service.put_credential(bot_id, body),
+            "channel bot credential saved successfully",
+            200,
+        ),
+        "channel_bots_credential_delete": (
+            lambda: service.delete_credential(bot_id),
+            "channel bot credential removed successfully",
+            200,
+        ),
+        "channel_bots_test": (
+            lambda: service.test_bot(bot_id),
+            "channel bot tested successfully",
+            200,
+        ),
+        "channel_bots_group": (
+            lambda: service.bind_group(bot_id, body),
+            "channel bot group bound successfully",
+            200,
+        ),
+        "channel_bots_leave": (
+            lambda: service.leave_group(bot_id),
+            "channel bot left the group",
+            200,
+        ),
+    }

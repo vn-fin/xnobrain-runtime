@@ -155,6 +155,16 @@ def _credential_value_set(profile: Path | None, *, secret_only: bool) -> tuple[s
         value = str(stored.get(key) or "").strip()
         if len(value) >= _MIN_REDACTABLE_LENGTH:
             values.add(value)
+    # Channel credentials now live in Control and this process's memory only.
+    try:
+        from .control_channel_credentials import values_for_profile
+
+        for key, value in values_for_profile(Path(profile).name).items():
+            text = str(value or "").strip()
+            if key in keys and len(text) >= _MIN_REDACTABLE_LENGTH:
+                values.add(text)
+    except Exception:
+        pass
     # A single-profile deployment may inject credentials through the process
     # environment instead of the profile ``.env``.
     try:
@@ -202,6 +212,11 @@ def redact_for_agent(text: str, agent_id: Any) -> str:
     return redact_for_profile(text, _agent_profile(agent_id))
 
 
+def profile_directories() -> list[Path]:
+    """Every profile directory whose credentials this process holds."""
+    return _profile_directories()
+
+
 def _active_values() -> tuple[str, ...]:
     """Cache secret values across all profiles for log/transcript redaction."""
     global _value_cache
@@ -213,10 +228,23 @@ def _active_values() -> tuple[str, ...]:
     values: set[str] = set()
     for profile in _profile_directories():
         values.update(_credential_value_set(profile, secret_only=True))
+    try:
+        from .control_channel_credentials import all_values
+
+        values.update(all_values())
+    except Exception:
+        pass
     result = tuple(sorted(values, key=len, reverse=True))
     with _REDACTION_LOCK:
         _value_cache = (now, result)
     return result
+
+
+def invalidate_value_cache() -> None:
+    """Drop the cross-profile redaction cache after new values arrive."""
+    global _value_cache
+    with _REDACTION_LOCK:
+        _value_cache = (0.0, ())
 
 
 def redact_known_values(text: str) -> str:

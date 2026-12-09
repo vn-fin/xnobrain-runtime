@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -427,7 +428,17 @@ def _platform_extra_model(config, platform):
 
 
 def _gateway_platform_secret(name: str) -> str | None:
-    """Read one channel credential through Hermes' profile secret scope."""
+    """Read one channel credential from memory, then Hermes' profile scope."""
+    from .control_channel_credentials import value
+
+    try:
+        profile = _current_profile()
+    except Exception:
+        profile = None
+    if profile is not None:
+        found = value(Path(profile).name, name)
+        if found:
+            return found
     try:
         from gateway.config import _getenv
     except Exception:
@@ -473,6 +484,63 @@ def apply_gateway_platform_credential_gate(config, secret=None):
             ", ".join(sorted(skipped)),
         )
     return config
+
+
+def _refresh_channel_credentials(*, migrate: bool = False) -> None:
+    """Reload Control-held channel credentials into this process's memory."""
+    try:
+        from .control_channel_credentials import sync_channel_credentials
+
+        sync_channel_credentials(migrate=migrate)
+    except Exception:
+        # No URL, identity, body, or secret is ever logged.
+        _LOGGER.warning("Channel credential refresh failed", exc_info=False)
+
+
+def _refresh_channel_credentials_soon(*, migrate: bool = False) -> None:
+    worker = threading.Thread(
+        target=_refresh_channel_credentials,
+        kwargs={"migrate": migrate},
+        name="xnobrain-channel-credentials",
+        daemon=True,
+    )
+    worker.start()
+
+
+def install_channel_credential_refresh() -> None:
+    """Fetch Control credentials at gateway start and on SIGUSR1 reload."""
+    _refresh_channel_credentials_soon(migrate=True)
+
+    if hasattr(signal, "SIGUSR1"):
+        previous = signal.getsignal(signal.SIGUSR1)
+
+        def refresh_on_signal(signum, frame):
+            _refresh_channel_credentials_soon()
+            if callable(previous):
+                previous(signum, frame)
+
+        try:
+            signal.signal(signal.SIGUSR1, refresh_on_signal)
+        except (OSError, ValueError):
+            pass
+
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:
+        return
+    original = GatewayRunner.request_restart
+    if getattr(original, "_xnobrain_channel_credentials", False):
+        return
+
+    def request_restart(self, *args, **kwargs):
+        # Practical SIGUSR1 hook: the pinned handler funnels through here, and
+        # the process also re-fetches at the next start.
+        _refresh_channel_credentials_soon()
+        return original(self, *args, **kwargs)
+
+    request_restart._xnobrain_channel_credentials = True
+    request_restart._xnobrain_original = original
+    GatewayRunner.request_restart = request_restart
 
 
 def install_gateway_platform_credential_gate() -> None:
@@ -1377,6 +1445,7 @@ def main():
         # every multiplexed per-turn scope see the workspace Router key.
         install_workspace_router_key_scope()
         install_credential_guard()
+        install_channel_credential_refresh()
         install_gateway_platform_credential_gate()
         install_gateway_log_redaction()
         install_gateway_pairing_messages()
