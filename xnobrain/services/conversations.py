@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..integrations import AgentAPIError
 from ..integrations.accounting_context import accounting_enabled
 from ..integrations.router_accounting import AccountingUnavailable
 from ..models.conversations import ConversationOwnershipContext
@@ -170,6 +171,7 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         context: Mapping[str, Any],
         trusted_context: Any = None,
         host_authority: HostAuthority | None = None,
+        team_id: str | None = None,
     ) -> dict[str, Any]:
         profile = self._conversation_profile(agent_id)
         actor = str(getattr(trusted_context, "subject", "") or "")
@@ -187,15 +189,45 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             "created_at": iso(),
             "legacy_backfill": False,
         }
+        if team_id:
+            record["team_id"] = team_id
         if host_authority is not None:
             record["channel_platform"] = host_authority.platform
         return self._public_context(self.repository.create_conversation_context(profile, record))
 
-    def authorize_conversation(self, agent_id, conversation_id, trusted_context, *, active=False):
-        from ..integrations.team_room_isolation import SESSION_PREFIX
+    def _stored_team_id(self, agent_id: str, conversation_id: str) -> str | None:
+        profile = self._conversation_profile(agent_id)
+        stored = self.repository.get_conversation_context(profile, conversation_id)
+        if isinstance(stored, Mapping):
+            value = str(stored.get("team_id") or "").strip()
+            return value or None
+        return None
+
+    def authorize_conversation(
+        self,
+        agent_id,
+        conversation_id,
+        trusted_context,
+        *,
+        active=False,
+        team_id: str | None = None,
+    ):
+        from ..integrations.team_room_isolation import is_isolated_session
         from .conversation_authority import require_binding
 
-        if str(conversation_id).startswith(SESSION_PREFIX):
+        if is_isolated_session(conversation_id):
+            raise ServiceError(
+                "Conversation unavailable", status=404, code="conversation_not_found"
+            )
+        bound_team_id = self._stored_team_id(agent_id, conversation_id)
+        if bound_team_id:
+            requested_team = str(team_id or "").strip()
+            if requested_team != bound_team_id:
+                raise ServiceError(
+                    "Conversation unavailable", status=404, code="conversation_not_found"
+                )
+            self.get_team(bound_team_id)
+        elif team_id:
             raise ServiceError(
                 "Conversation unavailable", status=404, code="conversation_not_found"
             )
@@ -206,10 +238,19 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         return None
 
     def list_conversations(
-        self, agent_id: str, *, page: int = 1, limit: int = 50, trusted_context=None
+        self,
+        agent_id: str,
+        *,
+        page: int = 1,
+        limit: int = 50,
+        trusted_context=None,
+        team_id: str | None = None,
     ) -> dict[str, Any]:
         bounded_page = max(1, int(page))
         bounded_limit = max(1, min(int(limit), 1000))
+        requested_team = str(team_id or "").strip() or None
+        if requested_team is not None:
+            self.get_team(requested_team)
         payload = self.agents.list_conversations(
             agent_id,
             {
@@ -217,21 +258,30 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
                 "limit": bounded_limit,
             },
         )
-        from ..integrations.team_room_isolation import SESSION_PREFIX
+        from ..integrations.team_room_isolation import is_isolated_session
 
-        conversations = [
-            item
-            for item in payload["conversations"]
-            if not str(item.get("id") or item.get("session_id") or "").startswith(SESSION_PREFIX)
-        ]
+        conversations = []
+        for item in payload["conversations"]:
+            identifier = str(item.get("id") or item.get("session_id") or "")
+            if is_isolated_session(identifier):
+                continue
+            bound_team = self._stored_team_id(agent_id, identifier)
+            if requested_team is None:
+                if bound_team:
+                    continue
+            elif bound_team != requested_team:
+                continue
+            conversations.append(item)
         if getattr(trusted_context, "subject", ""):
             visible = []
             for item in conversations:
                 identifier = str(item.get("id") or item.get("session_id") or "")
                 try:
-                    self.authorize_conversation(agent_id, identifier, trusted_context)
+                    self.authorize_conversation(
+                        agent_id, identifier, trusted_context, team_id=requested_team
+                    )
                 except ServiceError as error:
-                    if error.code != "conversation_owner_forbidden":
+                    if error.code not in {"conversation_owner_forbidden", "conversation_not_found"}:
                         raise
                 else:
                     visible.append(item)
@@ -257,6 +307,9 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
     ) -> dict[str, Any]:
         from ..integrations.team_room_isolation import SESSION_PREFIX
 
+        requested_team = str(body.get("team_id") or "").strip() or None
+        if requested_team is not None:
+            self.get_team(requested_team)
         context = self._normalize_context(body, trusted_context)
         if host_authority is not None and host_authority.organization_id:
             organization_id = host_authority.organization_id
@@ -289,6 +342,7 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             context,
             trusted_context,
             host_authority,
+            team_id=requested_team,
         )
         try:
             payload = self.agents.create_conversation(
@@ -307,6 +361,7 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             agent_id,
             payload["conversation"],
             ownership_context=bound,
+            team_id=requested_team,
         )
 
     def get_conversation(self, agent_id: str, conversation_id: str) -> dict[str, Any]:
@@ -834,15 +889,165 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             }
         return result
 
+    def _conversation_attachment_store(self, conversation_id: str):
+        from ..repositories.team_room_workspace import TeamRoomWorkspace
+
+        clean_conv = self.repository._id(conversation_id, "conversation id")
+        return TeamRoomWorkspace(
+            self.repository.data_dir.resolve(),
+            f"conversation-attachments/{clean_conv}",
+        )
+
+    def _conversation_attachment_manifest_path(self, conversation_id: str) -> Path:
+        clean_conv = self.repository._id(conversation_id, "conversation id")
+        return self.repository.data_dir / "conversation-attachments" / clean_conv / "manifest.json"
+
+    def _read_conversation_attachments(self, conversation_id: str) -> dict[str, dict[str, Any]]:
+        import json
+
+        path = self._conversation_attachment_manifest_path(conversation_id)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return {}
+        items = data.get("attachments") if isinstance(data, dict) else {}
+        return items if isinstance(items, dict) else {}
+
+    def upload_conversation_attachment(
+        self,
+        agent_id: str,
+        conversation_id: str,
+        *,
+        file_name: str,
+        media_type: str,
+        content: bytes,
+        trusted_context: Any = None,
+        team_id: str | None = None,
+    ) -> dict[str, Any]:
+        import hashlib
+        import mimetypes
+
+        from ..repositories.team_room_workspace import room_path
+        from .storage_budget import require_storage_growth
+
+        self.authorize_conversation(
+            agent_id, conversation_id, trusted_context, active=True, team_id=team_id
+        )
+        self.agents.get_conversation(agent_id, conversation_id)
+        require_storage_growth()
+        safe_name = room_path(str(file_name or "").strip())
+        if "/" in safe_name:
+            raise ServiceError("Invalid attachment filename", status=400, code="invalid_request")
+        if len(content) > 20 * 1024 * 1024:
+            raise ServiceError(
+                "Attachment exceeds the 20 MiB limit",
+                status=413,
+                code="conversation_attachment_too_large",
+            )
+        attachment_id = "catt_" + uuid.uuid4().hex[:24]
+        digest = hashlib.sha256(content).hexdigest()
+        resolved_media = (
+            str(media_type or "").strip()
+            or mimetypes.guess_type(safe_name)[0]
+            or "application/octet-stream"
+        )
+        store = self._conversation_attachment_store(conversation_id)
+        store.write(f"{attachment_id}/{safe_name}", lambda out: out.write(content), create_only=True)
+        now = iso()
+        entry = {
+            "id": attachment_id,
+            "name": safe_name,
+            "media_type": resolved_media,
+            "size_bytes": len(content),
+            "sha256": digest,
+            "created_at": now,
+            "sent": False,
+        }
+        with self.repository._lock:
+            attachments = self._read_conversation_attachments(conversation_id)
+            attachments[attachment_id] = entry
+            self.repository.atomic_json(
+                self._conversation_attachment_manifest_path(conversation_id),
+                {"conversation_id": conversation_id, "attachments": attachments},
+            )
+        return {
+            "id": entry["id"],
+            "name": entry["name"],
+            "media_type": entry["media_type"],
+            "size_bytes": entry["size_bytes"],
+            "created_at": entry["created_at"],
+        }
+
+    def open_conversation_attachment(
+        self,
+        agent_id: str,
+        conversation_id: str,
+        attachment_id: str,
+        *,
+        trusted_context: Any = None,
+        team_id: str | None = None,
+    ):
+        self.authorize_conversation(
+            agent_id, conversation_id, trusted_context, active=False, team_id=team_id
+        )
+        attachments = self._read_conversation_attachments(conversation_id)
+        meta = attachments.get(attachment_id)
+        if not isinstance(meta, dict):
+            raise ServiceError(
+                "Attachment is unavailable in this conversation",
+                status=403,
+                code="conversation_attachment_unavailable",
+            )
+        store = self._conversation_attachment_store(conversation_id)
+        source, size = store.open_file(f"{meta['id']}/{meta['name']}")
+        return source, size, meta
+
+    def resolve_conversation_attachments_for_run(
+        self,
+        conversation_id: str,
+        requested_ids: list[str] | None,
+    ) -> list[dict[str, Any]]:
+        """Validate requested IDs belong to this conversation and return all sent attachments."""
+        with self.repository._lock:
+            attachments = self._read_conversation_attachments(conversation_id)
+            changed = False
+            for att_id in requested_ids or []:
+                meta = attachments.get(att_id)
+                if not isinstance(meta, dict):
+                    raise ServiceError(
+                        "Attachment is unavailable in this conversation",
+                        status=403,
+                        code="conversation_attachment_unavailable",
+                    )
+                if not meta.get("sent"):
+                    meta["sent"] = True
+                    changed = True
+            if changed:
+                self.repository.atomic_json(
+                    self._conversation_attachment_manifest_path(conversation_id),
+                    {"conversation_id": conversation_id, "attachments": attachments},
+                )
+            sent = [
+                dict(meta)
+                for meta in attachments.values()
+                if isinstance(meta, dict) and meta.get("sent")
+            ]
+        sent.sort(key=lambda row: (row.get("created_at") or "", row.get("id") or ""))
+        return sent
+
     def _conversation_dto(
         self,
         agent_id: str,
         item: Mapping[str, Any],
         *,
         ownership_context: Mapping[str, Any] | None = None,
+        team_id: str | None = None,
     ) -> dict[str, Any]:
         conversation_id = str(item.get("id") or item.get("session_id") or "")
-        return {
+        bound_team = team_id if team_id is not None else self._stored_team_id(agent_id, conversation_id)
+        dto = {
             "id": conversation_id,
             "agent_id": agent_id,
             "title": str(item.get("title") or item.get("name") or "New Session"),
@@ -860,3 +1065,6 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             if ownership_context is not None
             else self._stored_context(agent_id, conversation_id),
         }
+        if bound_team:
+            dto["team_id"] = bound_team
+        return dto
