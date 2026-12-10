@@ -52,6 +52,11 @@ INSTRUCTION = (
     "A connect card is shown in the web chat. Ask the user to finish there. "
     "Never ask for credentials in chat."
 )
+ORGANIZATION_CONNECT_GUIDANCE = (
+    "When an organization administrator asks to connect a messaging channel, "
+    "call xnobrain_integration_connect with kind='channel' and the requested platform. "
+    "The card configures this agent. Never ask for tokens or QR callback values in chat."
+)
 
 
 class IntegrationConnectArguments(BaseModel):
@@ -60,7 +65,7 @@ class IntegrationConnectArguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["catalog_mcp", "plugin_mcp", "custom_mcp", "channel"]
-    agent_id: str | None = Field(default=BIG_BROTHER_AGENT_ID)
+    agent_id: str | None = None
     platform: ChannelPlatformId | None = None
     catalog_id: str | None = None
     plugin_id: str | None = None
@@ -143,7 +148,11 @@ def _connect_request(
     host_authority,
     mcp_grant: str = "",
 ) -> dict:
-    target = str(request.agent_id or BIG_BROTHER_AGENT_ID).strip()
+    organization_id = str(getattr(trusted, "organization_id", "") or "")
+    managed_agent_id = getattr(trusted, "channel_manage_agent_id", "")
+    if organization_id and request.kind != CHANNEL_KIND:
+        raise _ConnectError("integration_connect_authority_required")
+    target = str(request.agent_id or managed_agent_id or BIG_BROTHER_AGENT_ID).strip()
     if not target:
         raise _ConnectError("agent_not_found")
     if request.kind != CHANNEL_KIND and not (
@@ -165,6 +174,8 @@ def _connect_request(
                 raise _ConnectError("agent_not_found") from error
             raise
         payload = _channel_request(request, target)
+        if organization_id:
+            payload["organization_id"] = organization_id
     else:
         try:
             service.connect_target(target, trusted)

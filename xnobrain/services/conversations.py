@@ -311,6 +311,15 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         if requested_team is not None:
             self.get_team(requested_team)
         context = self._normalize_context(body, trusted_context)
+        if host_authority is not None and host_authority.organization_id:
+            organization_id = host_authority.organization_id
+            context = {
+                **self._personal_context(),
+                "id": organization_id,
+                "organization_id": organization_id,
+                "owner_kind": "organization",
+                "payer_kind": "organization",
+            }
         if context["state"] != "active":
             raise ServiceError(
                 "conversation context is inactive", status=403, code="conversation_context_revoked"

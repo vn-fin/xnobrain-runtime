@@ -68,7 +68,10 @@ class APIHandlers(
             result = operation()
             if inspect.isawaitable(result):
                 result = await result
-            response = self.success(result, message, status)
+            if status == 204:
+                response = Response(status_code=204)
+            else:
+                response = self.success(result, message, status)
         except EXPECTED_ERRORS as error:
             response = self.failure(error, room=room)
         except (ValueError, KeyError, TypeError) as error:

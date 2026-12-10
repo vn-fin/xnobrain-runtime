@@ -776,23 +776,43 @@ class ConversationStreamMixin:
         if not room_isolated:
             yield self._sse_data(started_event())
         deadline = time.monotonic() + timeout_seconds
+        pending: tuple[str, Any] | None = None
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise asyncio.TimeoutError
-                try:
-                    kind, payload = await asyncio.wait_for(
-                        queue.get(),
-                        timeout=min(15.0, remaining),
-                    )
-                except asyncio.TimeoutError:
-                    if time.monotonic() < deadline:
-                        yield b": keepalive\n\n"
-                        continue
-                    raise
+                if pending is not None:
+                    kind, payload = pending
+                    pending = None
+                else:
+                    try:
+                        kind, payload = await asyncio.wait_for(
+                            queue.get(),
+                            timeout=min(15.0, remaining),
+                        )
+                    except asyncio.TimeoutError:
+                        if time.monotonic() < deadline:
+                            yield b": keepalive\n\n"
+                            continue
+                        raise
                 if kind == "delta":
-                    text = str(payload)
+                    # Durable consumers persist each frame before reading the
+                    # next one, so per-token frames back-pressure the stream and
+                    # let queued deltas pile up. Coalesce everything already
+                    # available into one frame while preserving event order.
+                    texts = [str(payload)]
+                    while True:
+                        try:
+                            next_kind, next_payload = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if next_kind == "delta":
+                            texts.append(str(next_payload))
+                        else:
+                            pending = (next_kind, next_payload)
+                            break
+                    text = "".join(texts)
                     output_chunks.append(text)
                     yield self._sse_data(
                         {

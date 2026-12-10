@@ -12,7 +12,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     path = getattr(request, "path_params", {}) or {}
     token = request.headers.get("x-xnobrain-internal-token")
     trusted = from_request(request)
-    return {
+    result = {
         "channels_list": (
             lambda: service.list_channels(path["agent_id"]),
             "channels retrieved successfully",
@@ -386,6 +386,13 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "channel group settings updated",
             200,
         ),
+        "channels_home_target_set": (
+            lambda: service.set_home_target(
+                path["agent_id"], path["platform"], body.get("target_id"), trusted
+            ),
+            "channel home target updated",
+            200,
+        ),
         "channels_internal_groups_seen": (
             lambda: service.record_group_seen(body, token),
             "channel group seen recorded",
@@ -402,3 +409,14 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
     }
+    if "agent_id" in path:
+        # Resolve authority only when the selected operation runs. Internal ingress
+        # uses a private route without an agent ID in the path and its own token.
+        for name, (operation, message, status) in result.items():
+
+            def checked(operation=operation):
+                service.authorize_channel_management(path["agent_id"], trusted)
+                return operation()
+
+            result[name] = (checked, message, status)
+    return result
