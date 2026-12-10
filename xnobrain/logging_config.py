@@ -68,11 +68,17 @@ class StructuredJsonFormatter(logging.Formatter):
     """
 
     def format(self, record: logging.LogRecord) -> str:
+        try:
+            from .integrations.credential_guard import redact_known_values
+
+            message = redact_known_values(record.getMessage())
+        except Exception:
+            message = record.getMessage()
         line: dict[str, Any] = {
             "time": datetime.datetime.fromtimestamp(record.created).isoformat(),
             "logger": record.name,
             "level": _LEVEL_NAMES.get(record.levelno, "info"),
-            "message": record.getMessage(),
+            "message": message,
             "development_environment": os.getenv(
                 "DEVELOPMENT_ENVIRONMENT",
                 DEVELOPMENT_ENVIRONMENT,

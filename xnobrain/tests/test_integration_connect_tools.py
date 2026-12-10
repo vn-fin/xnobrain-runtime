@@ -331,6 +331,31 @@ class IntegrationConnectToolTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "channel_owner_mismatch")
 
+    def test_organization_channel_manager_targets_the_signed_agent(self):
+        self.trusted = TrustedRequestContext(
+            subject="admin",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id="agent-one",
+        )
+        result = self._call({"kind": "channel", "platform": "zalo"})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["connect_request"]["agent_id"], "agent-one")
+        self.assertEqual(result["connect_request"]["organization_id"], "org-1")
+        self.assertEqual(self.channels.calls[0][0], "agent-one")
+        self.assertEqual(self.channels.calls[0][1], self.trusted)
+
+    def test_organization_manager_cannot_use_non_channel_connects(self):
+        self.trusted = TrustedRequestContext(
+            subject="admin",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id="agent-one",
+        )
+        result = self._call({"kind": "catalog_mcp", "catalog_id": "notion"})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "integration_connect_authority_required")
+
     def test_host_authority_allows_channel_only_and_not_mcp(self):
         authority = HostAuthority(
             subject="person-1",

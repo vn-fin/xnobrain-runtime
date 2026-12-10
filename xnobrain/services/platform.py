@@ -164,6 +164,10 @@ class PlatformService(
         self.time_control = TimeControlService(self)
         self.channels = ChannelsService(self)
         self.agents.channels_service = self.channels
+        from .channel_bots import ChannelBotsService
+
+        self.channel_bots = ChannelBotsService(self)
+        self.agents.channel_bots_service = self.channel_bots
         from .source_owner import SourceOwnerService
 
         self.source_owner = SourceOwnerService(self)

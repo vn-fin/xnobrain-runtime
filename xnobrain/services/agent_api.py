@@ -90,6 +90,7 @@ class AgentAPIService:
         agent_id: str,
         body: Mapping[str, Any],
         trusted_context: Any,
+        title: str = "API request",
     ) -> tuple[str, dict[str, Any]]:
         model = str(body.get("model") or "").strip()
         if model != agent_id:
@@ -102,7 +103,7 @@ class AgentAPIService:
         prompt = self._input(body)
         conversation = self.platform.create_conversation(
             agent_id,
-            {"title": "API request"},
+            {"title": title},
             trusted_context,
         )
         conversation_id = str(conversation["id"])
@@ -126,8 +127,11 @@ class AgentAPIService:
         agent_id: str,
         body: Mapping[str, Any],
         trusted_context: Any,
+        title: str = "API request",
     ) -> dict[str, Any]:
-        conversation_id, run = await self._start(agent_id, body, trusted_context)
+        conversation_id, run = await self._start(
+            agent_id, body, trusted_context, title
+        )
         output: list[str] = []
         terminal: dict[str, Any] = {}
         async for event in self.platform.conversation_runs.events(

@@ -298,7 +298,13 @@ if ! "$project_python" -c 'import hermes_cli' >/dev/null 2>&1; then
 fi
 "$project_python" -m pip install --upgrade pip setuptools wheel
 "$project_python" -m pip install -r "$project_dir/requirements.txt"
-"$project_python" -m pip install 'edge-tts==7.2.7'
+# The gateway imports these packages from the same venv as an unprivileged
+# user, so keep everything the install writes world-readable even when the
+# image build runs with a restrictive umask.
+platform_umask="$(umask)"
+umask 022
+"$project_python" -m pip install -r "$project_dir/requirements-platforms.txt"
+umask "$platform_umask"
 
 if [[ "$skip_office_tools" == false ]]; then
   if [[ ! -x "$office_python_dir/bin/python" ]]; then

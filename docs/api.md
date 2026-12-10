@@ -679,6 +679,19 @@ Control-proxied user identity as other `/agents/{agent_id}/…` routes; `agent_i
 selects a resource and never authorizes access. A disabled runtime answers `404`
 `feature_disabled`.
 
+In an organization workspace, an active owner or administrator can manage
+channels for an agent registered to that workspace. Control checks the current
+role and agent before signing the management request. This authorization covers
+settings, login or QR, group approvals, pairing and disconnect. Organization
+channel ownership is stored by tenant, organization and agent. The administrator
+who configures the channel does not become its owner.
+
+Incoming organization channel turns use the organization workspace's Router
+budget and a fresh, platform-only Control MCP grant. Control checks that the
+workspace and registered agent are still active before issuing the grant. An
+authorized administrator can open the resulting thread in the agent's sessions.
+Personal agents keep their existing user-bound ownership and channel behavior.
+
 | Method and path | Body | Result |
 |---|---|---|
 | `GET /xnobrain/api/runtime/v1/agents/{agent_id}/channels` | — | `{channels: [ChannelState], gateway: {running, pid, pending_restart}, social_tools: bool}` |

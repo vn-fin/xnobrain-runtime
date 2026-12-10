@@ -24,6 +24,7 @@ from . import (
     agents,
     analytics,
     automation,
+    channel_bots,
     channels,
     checkpoints,
     conversations,
@@ -103,7 +104,7 @@ def route_groups() -> tuple[tuple[Route, ...], ...]:
     if feature_enabled(FEATURE_AGENT_EXTENSIONS):
         optional += (extensions.ROUTES,)
     if feature_enabled(FEATURE_AGENT_CHANNELS):
-        optional += (channels.ROUTES,)
+        optional += (channels.ROUTES, channel_bots.ROUTES)
     if feature_enabled(FEATURE_TEAM_ROOM_CONVERSATIONS):
         optional += (team_rooms.ROUTES, team_room_workspace.ROUTES)
     groups = optional + BASE_ROUTE_GROUPS
@@ -284,6 +285,8 @@ def setup_routes(app: Any, handlers: Any) -> None:
 
     install_extension_validation_handler(app)
     routes = tuple(route for group in route_groups() for route in group)
+    if any(item.operation.startswith("channel_bots_") for item in routes):
+        channel_bots.install_error_handler(app)
     for route in routes:
         raw_response = route.special in {
             "stream",
@@ -319,6 +322,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             tags=list(route.tags),
             include_in_schema=route.include_in_schema,
             response_model=None if raw_response else response_model,
+            dependencies=list(route.dependencies),
         )
 
     # Hermes CLI serves its bundled SPA from a catch-all route. Compatibility

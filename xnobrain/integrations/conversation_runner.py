@@ -15,6 +15,7 @@ from xnobrain.models.conversations import ChatRequest
 from xnobrain.runtime_limits import max_parallel_agents, session_timeout_seconds
 
 from ..feature_flags import (
+    FEATURE_AGENT_CHANNELS,
     FEATURE_AGENT_CUSTOM_PAGE,
     FEATURE_UI_CUSTOMIZATION,
 )
@@ -385,6 +386,7 @@ class ConversationRunnerMixin:
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
+            "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
@@ -967,6 +969,26 @@ class ConversationRunnerMixin:
 
         profile_dir = Path(prepared["profile_dir"])
         name = str(prepared["name"])
+        connect_principal = prepared.get("_channel_connect_principal") or prepared.get(
+            "_agent_maker_principal"
+        )
+        connect_host = prepared.get("_channel_host_authority")
+        organization_connect = bool(
+            not room_isolated
+            and feature_enabled(FEATURE_AGENT_CHANNELS)
+            and getattr(connect_principal, "organization_id", "")
+            and getattr(connect_principal, "channel_manage_agent_id", "") == name
+        )
+        integration_connect = organization_connect or (
+            name == BIG_BROTHER_AGENT_ID
+            and bool(connect_principal or connect_host)
+            and not getattr(connect_principal or connect_host, "organization_id", "")
+        )
+        from .channel_bot_tools import allowed_for_run as channel_bots_allowed
+
+        channel_bots = channel_bots_allowed(
+            connect_principal, name=name, organization_connect=organization_connect
+        )
         workspace_dir = Path(prepared["workspace_dir"]).resolve()
         conversation_id = str(prepared["conversation_id"])
         manager = self
@@ -1556,13 +1578,14 @@ class ConversationRunnerMixin:
                 from .agent_maker_tools import install_tools as install_maker_tools
 
                 install_maker_tools(agent, conversation_id)
-                if name == BIG_BROTHER_AGENT_ID and (
-                    prepared.get("_agent_maker_principal")
-                    or prepared.get("_channel_host_authority")
-                ):
+                if integration_connect:
                     from .integration_connect_tools import install_tools as install_connect_tools
 
                     install_connect_tools(agent, conversation_id, profile_dir)
+                if channel_bots:
+                    from .channel_bot_tools import install_tools as install_channel_bot_tools
+
+                    install_channel_bot_tools(agent, conversation_id, profile_dir)
                 from .xno_data_tools import install_tools as install_xno_data_tools
 
                 install_xno_data_tools(agent, conversation_id)
@@ -1723,21 +1746,27 @@ class ConversationRunnerMixin:
                     prepared["_agent_maker_principal"],
                 )
             )
-        if (
-            (prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority"))
-            and str(prepared["name"]) == BIG_BROTHER_AGENT_ID
-            and getattr(manager, "extensions", None)
-        ):
+        if integration_connect and getattr(manager, "extensions", None):
             from .integration_connect_tools import bind_run as bind_connect_run
 
             page_scope.enter_context(
                 bind_connect_run(
                     manager.extensions,
                     conversation_id,
-                    prepared.get("_agent_maker_principal"),
+                    connect_principal,
                     channels_service=getattr(manager, "channels_service", None),
-                    host_authority=prepared.get("_channel_host_authority"),
+                    host_authority=connect_host,
                     mcp_grant=prepared.get("_mcp_grant") or "",
+                )
+            )
+        if channel_bots and getattr(manager, "channel_bots_service", None):
+            from .channel_bot_tools import bind_run as bind_channel_bots_run
+
+            page_scope.enter_context(
+                bind_channel_bots_run(
+                    manager.channel_bots_service,
+                    conversation_id,
+                    connect_principal,
                 )
             )
         profile_token = _api_request_profile.set(str(prepared["name"]))
@@ -1808,10 +1837,21 @@ class ConversationRunnerMixin:
                 "A loaded image is only inspected after you actually examine its pixels."
             )
             connect_guidance = None
-            if name == BIG_BROTHER_AGENT_ID and (
-                prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority")
-            ):
-                from .integration_connect_tools import CONNECT_GUIDANCE as connect_guidance
+            if integration_connect:
+                from .integration_connect_tools import (
+                    CONNECT_GUIDANCE,
+                    ORGANIZATION_CONNECT_GUIDANCE,
+                )
+
+                connect_guidance = (
+                    ORGANIZATION_CONNECT_GUIDANCE if organization_connect else CONNECT_GUIDANCE
+                )
+            if channel_bots:
+                from .channel_bot_tools import CHANNEL_BOTS_GUIDANCE
+
+                connect_guidance = "\n\n".join(
+                    filter(None, (connect_guidance, CHANNEL_BOTS_GUIDANCE))
+                )
             if not room_isolated:
                 feature_prompt = "\n\n".join(
                     filter(None, (feature_prompt, image_guidance, connect_guidance))

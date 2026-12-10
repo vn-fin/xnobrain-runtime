@@ -18,6 +18,8 @@ from xnobrain.common.v1 import http_stream_pb2 as http_pb2
 from xnobrain.runtime.v1 import runtime_gateway_pb2 as gateway_pb2
 from xnobrain.runtime.v1 import runtime_gateway_pb2_grpc as gateway_grpc
 from xnobrain.trusted_context import (
+    CHANNEL_MANAGE_AGENT_HEADER,
+    CHANNEL_MANAGE_SIGNATURE_HEADER,
     SNAPSHOT_OPERATION_HEADER,
     SNAPSHOT_SHA_HEADER,
     SNAPSHOT_SIGNATURE_HEADER,
@@ -39,6 +41,7 @@ from xnobrain.trusted_context import (
     principal_signature,
     snapshot_intent,
     snapshot_signature,
+    verify_channel_manager,
 )
 from xnobrain.upload_timing import UploadTiming, relay_trace_headers
 
@@ -241,6 +244,25 @@ def _verified_native_provider_intent_headers(
         (TRUSTED_NATIVE_PROVIDER_INTENT_HEADER, encoded_intent),
         (TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER, signature),
     ]
+
+
+def _verified_channel_manager_headers(
+    values, token: str, method: str, path: str, subject: str, tenant_id: str, organization_id: str
+) -> list[tuple[str, str]]:
+    captured = {CHANNEL_MANAGE_AGENT_HEADER: [], CHANNEL_MANAGE_SIGNATURE_HEADER: []}
+    for header in values:
+        name = str(header.name or "").strip().lower()
+        if name in captured:
+            captured[name].extend(bytes(value).decode("latin-1").strip() for value in header.values)
+    agents = captured[CHANNEL_MANAGE_AGENT_HEADER]
+    signatures = captured[CHANNEL_MANAGE_SIGNATURE_HEADER]
+    if len(agents) != 1 or len(signatures) != 1:
+        return []
+    if not verify_channel_manager(
+        token, method, path, subject, tenant_id, organization_id, agents[0], signatures[0]
+    ):
+        return []
+    return [(CHANNEL_MANAGE_AGENT_HEADER, agents[0]), (CHANNEL_MANAGE_SIGNATURE_HEADER, signatures[0])]
 
 
 def _verified_snapshot_headers(
@@ -521,6 +543,11 @@ class RuntimeGatewayService(
                 subject,
                 tenant_id,
                 organization_id,
+            )
+        )
+        relay_headers.extend(
+            _verified_channel_manager_headers(
+                head.headers, self._token, method, path, subject, tenant_id, organization_id
             )
         )
         relay_headers.extend(
