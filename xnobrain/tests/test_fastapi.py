@@ -168,6 +168,10 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             encoding="utf-8",
         )
 
+        # Existing workspaces pick up the current product name at startup.
+        (self.root / "agent.json").write_text(
+            '{"display_name":"Big Brother","title":"Big Brother"}', encoding="utf-8"
+        )
         async with self.app.router.lifespan_context(self.app):
             first = self.composition.service.get_agent(BIG_BROTHER_AGENT_ID)
         required = self.root / "plugins" / "xnobrain-runtime-updates" / "plugin.yaml"
@@ -200,7 +204,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         third = await self.composition.service.ensure_default_agent()
 
         self.assertEqual(first["id"], BIG_BROTHER_AGENT_ID)
-        self.assertEqual(second["display_name"], "Big Brother")
+        self.assertEqual(second["display_name"], "Brain")
         self.assertEqual(third["config"]["approval_mode"], "on")
         self.assertEqual(third["config"]["model"], "user-selected-model")
         agents = self.composition.service.list_agents()
@@ -229,7 +233,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             {item["skill_id"] for item in self.composition.service.list_default_skills()},
         )
         self.assertFalse((self.profiles / BIG_BROTHER_AGENT_ID).exists())
-        self.assertEqual(first["metadata"]["display_name"], "Big Brother")
+        self.assertEqual(first["metadata"]["display_name"], "Brain")
         self.assertEqual(
             self.composition.service.agents.describe_agent("default")["name"],
             BIG_BROTHER_AGENT_ID,

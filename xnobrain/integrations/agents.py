@@ -135,7 +135,7 @@ class AgentOperationsMixin:
             if not existed:
                 self._seed_bundled_skills(profile_dir)
                 # Restore points are always an explicit per-profile choice and
-                # must never be inherited from the root/Big Brother profile.
+                # must never be inherited from the root/Brain profile.
                 seeded_config = self._read_config(profile_dir)
                 checkpoints = seeded_config.get("checkpoints")
                 if isinstance(checkpoints, Mapping):
@@ -511,7 +511,7 @@ class AgentOperationsMixin:
         name = self._agent_name(raw_name)
         if name == BIG_BROTHER_AGENT_ID:
             raise AgentAPIError(
-                "Big Brother is the protected default XNOBrain profile",
+                "Brain is the protected default XNOBrain profile",
                 code="protected_agent",
                 status=409,
             )

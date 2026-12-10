@@ -135,7 +135,7 @@ class RuntimeRolloutPostVerify(RuntimeUpdatePostVerify):
 
 
 class ReleaseSelector(BaseModel):
-    """Narrow Big Brother selector; arbitrary remotes and commits are impossible."""
+    """Narrow Brain selector; arbitrary remotes and commits are impossible."""
 
     model_config = ConfigDict(extra="forbid")
 

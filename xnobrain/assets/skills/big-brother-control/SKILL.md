@@ -3,7 +3,7 @@ name: big-brother-control
 description: Operate and summarize the local XNOBrain platform through native XNOBrain CLI, terminal, files, web extraction, Python, SQLite, skills, and Kanban. Use for cross-agent oversight, agent/profile administration, skill installation, operational database inspection, or platform maintenance.
 ---
 
-# Big Brother Control
+# Brain Control
 
 Use XNOBrain's native tools as the control plane. Prefer an existing XNOBrain CLI
 command over editing internal files. Use Python or SQLite when the CLI does not
@@ -11,8 +11,8 @@ provide the required read operation.
 
 ## Runtime Scope
 
-Terminal subprocesses inherit Big Brother's profile scope. Therefore commands
-without `-p` act on Big Brother:
+Terminal subprocesses inherit Brain's profile scope. Therefore commands
+without `-p` act on Brain:
 
 ```bash
 agent skills list
@@ -42,8 +42,8 @@ Newly installed skills are placed in the `custom` category and start disabled.
 
 Use `agent profile list`, `show`, `create`, `describe`, `rename`, `export`,
 and `import` for profile administration. Check the subcommand's `--help`
-before mutation. Big Brother is the default XNOBrain profile, exposed through
-the aliases `big-brother`, `default`, and `Big Brother`; do not delete it.
+before mutation. Brain is the default XNOBrain profile, exposed through
+the identifiers `big-brother` and `default`; do not delete it.
 
 ### Create agents where Runtime discovers them
 
@@ -89,7 +89,7 @@ available in that configuration.
 For managed workspaces, use the platform's configured model/router setup through
 the supported creation flow. Do not tell the user to run `<agent> setup` or enter
 separate provider API keys merely because the native CLI prints those generic
-next steps. Do not copy Big Brother's credential files into the new profile.
+next steps. Do not copy Brain's credential files into the new profile.
 
 For user-requested Agent Maker creation, use `agent_maker_inspect`,
 `agent_maker_prepare`, and `agent_maker_build`. Blueprint acceptance and activation
@@ -101,7 +101,7 @@ not be bypassed with CLI creation, file copying, or aliases.
 
 ## Full XNOBrain Administration
 
-Big Brother is initialized with approvals disabled, so native tool and
+Brain is initialized with approvals disabled, so native tool and
 terminal operations do not pause for Allow/Always allow prompts. The user may
 turn approvals back on later; do not switch them off again unless asked.
 

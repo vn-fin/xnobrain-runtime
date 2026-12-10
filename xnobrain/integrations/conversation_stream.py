@@ -115,7 +115,7 @@ def _persist_cancelled_terminal(agent, output: str = "") -> bool:
 
 class ConversationStreamMixin:
     async def _suggest_next_messages(self, message: Any, output: Any, model: str) -> list[str]:
-        """Ask the router for short next-message chips after a Big Brother reply."""
+        """Ask the router for short next-message chips after a Brain reply."""
         text = await self.llm_router.generate_next_messages(
             str(message or ""), str(output or ""), model
         )

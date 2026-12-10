@@ -1864,7 +1864,7 @@ class PortabilityService:
         metadata["name"] = target_id
         metadata["profile_name"] = target_id
         if source_id == BIG_BROTHER_AGENT_ID:
-            metadata["display_name"] = "Big Brother (Imported)"
+            metadata["display_name"] = "Brain (Imported)"
             metadata["title"] = metadata["display_name"]
         metadata["updated_at"] = datetime.now(timezone.utc).isoformat()
         self.repository.atomic_json(metadata_path, metadata)
@@ -2147,7 +2147,7 @@ class PortabilityService:
                 if not self.repository.profile_path(candidate).exists():
                     return candidate
             raise StoreError(
-                "could not allocate an imported Big Brother profile id",
+                "could not allocate an imported Brain profile id",
                 status=409,
                 code="collision",
             )

@@ -144,7 +144,7 @@ class TeamRoomTests(_TeamRunBase):
             for index, (text, options) in enumerate(
                 [
                     ("@BigBrother hi", {}),
-                    ("@Big Brother hi", {}),
+                    ("@Brain hi", {}),
                     ("@big-brother hi", {}),
                     ("Hi", {"mention_agent_id": "big-brother"}),
                 ]
@@ -178,7 +178,7 @@ class TeamRoomTests(_TeamRunBase):
                     },
                 )
             )
-            accepted = await self.data(await self.send(client, room, "native", "@Big Brother hi"))
+            accepted = await self.data(await self.send(client, room, "native", "@Brain hi"))
             snapshot, turn = await self.wait_for_turn(
                 client, room, accepted["turns"][-1]["id"], "completed"
             )

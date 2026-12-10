@@ -262,7 +262,7 @@ class AgentProfilesMixin:
     def _ensure_agent_workspace(self, name: str, profile_dir: Path) -> Path:
         """Use the file API's workspace as every session's default directory.
 
-        Big Brother retains its administrative scope and saved configuration;
+        Brain retains its administrative scope and saved configuration;
         its per-turn CWD is selected by the runner, like other profiles.
         """
         workspace_dir = self._workspace_dir_for_profile(name, profile_dir)

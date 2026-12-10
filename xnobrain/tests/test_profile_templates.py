@@ -78,7 +78,7 @@ class ProfileTemplateInstallerTests(unittest.TestCase):
                 self.assertFalse((named / "skills" / retired).exists())
 
             (root / "SOUL.md").write_text(
-                "Big Brother changed this after install\n",
+                "Brain changed this after install\n",
                 encoding="utf-8",
             )
             self.assertNotEqual(
@@ -97,9 +97,9 @@ class ProfileTemplateInstallerTests(unittest.TestCase):
             self.assertEqual((root / "HERMES.md").read_text(encoding="utf-8"), hermes)
             self.assertEqual((named / "HERMES.md").read_text(encoding="utf-8"), hermes)
             self.assertEqual((template / "HERMES.md").read_text(encoding="utf-8"), hermes)
-            (root / "workspace" / "AGENTS.md").write_text("Big Brother edit\n")
-            (root / "AGENTS.md").write_text("Big Brother home edit\n")
-            (root / "HERMES.md").write_text("Big Brother home edit\n")
+            (root / "workspace" / "AGENTS.md").write_text("Brain edit\n")
+            (root / "AGENTS.md").write_text("Brain home edit\n")
+            (root / "HERMES.md").write_text("Brain home edit\n")
             (root / "workspace" / "HERMES.md").write_text("Leftover overlay\n")
             (named / "workspace" / "AGENTS.md").write_text("Named edit\n")
             (named / "workspace" / "HERMES.md").write_text("Named leftover\n")

@@ -87,7 +87,7 @@ files are discarded, approvals reset to manual, and cron jobs are paused.
 Community full-profile snapshots differ from legacy filtered definitions and
 private portability bundles. Newly created named agents bind their verified
 Control principal, tenant and organization in a local nonportable owner marker;
-unbound legacy profiles and Big Brother cannot be publicly snapshotted. A clone
+unbound legacy profiles and Brain cannot be publicly snapshotted. A clone
 receives its own owner marker at atomic install, while publisher sidecars,
 credentials and execution grants are never transported.
 
@@ -217,22 +217,22 @@ an explicit future integration rather than automatic consent.
 The installer seeds `workspace/AGENTS.md` (durable product instructions,
 unchanged marketplace/UI/blueprint contract). Profile working rules live in
 the packaged `HERMES.md` template and the profile-root copy beside
-`config.yaml`, not in the user workspace. Big Brother's profile-root copy
+`config.yaml`, not in the user workspace. Brain's profile-root copy
 refreshes with snapshots on installation; named-profile copies are backfilled
 only when missing. Leftover `workspace/HERMES.md` files are removed on apply.
-The independent `profile-template` never inherits Big Brother edits.
+The independent `profile-template` never inherits Brain edits.
 
 Upstream context discovery selects HERMES before AGENTS, rather than merging.
 The Runtime conversation prompt adapter injects workspace `AGENTS.md` plus the
 internal HERMES overlay for new/cached and resumed prompts, including Big
 Brother, without changing the upstream loader. Working rules are authored only
-in HERMES. Big Brother starts each turn in the same resolved workspace used by
+in HERMES. Brain starts each turn in the same resolved workspace used by
 the file API, while retaining its administrative scope. The per-turn terminal
 override does not rewrite its saved terminal configuration. New, cached and
 resumed prompts include the actual profile, workspace and blueprint paths;
 display names and earlier assistant messages are not path authority.
 
-Native VMs use `/srv/xnobrain-data/root` for Big Brother and
+Native VMs use `/srv/xnobrain-data/root` for Brain and
 `/srv/xnobrain-data/profiles/<agent-id>` for named profiles. Each profile owns
 its `workspace/` and `skills/`. Agent data can also use the layout selected by
 `RUNTIME_AGENT_DATA_ROOT`: `<root>/big-brother` for the root profile and

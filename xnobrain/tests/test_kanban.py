@@ -486,7 +486,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
             created = await client.post(
                 base,
                 json={
-                    "title": "Big Brother task",
+                    "title": "Brain task",
                     "description": "Execute an ordinary task without platform coordination.",
                     "status": "backlog",
                     "assignee": "big-brother",

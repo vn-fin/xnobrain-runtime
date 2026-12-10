@@ -1,4 +1,4 @@
-"""Read-only Big Brother tool that requests an integration connect card."""
+"""Read-only Brain tool that requests an integration connect card."""
 
 import copy
 import ipaddress

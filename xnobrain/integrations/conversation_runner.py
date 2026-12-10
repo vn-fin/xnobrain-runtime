@@ -83,7 +83,7 @@ def _bind_social_channel_tools(
         return
     from ..repositories.channels import social_tools_enabled
 
-    # Big Brother starts with social tools on; every other agent starts off.
+    # Brain starts with social tools on; every other agent starts off.
     if not social_tools_enabled(profile_dir, default=str(prepared["name"]) == BIG_BROTHER_AGENT_ID):
         return
     from .channel_tools import bind_run as bind_channel_run
@@ -1615,7 +1615,7 @@ class ConversationRunnerMixin:
 
                 artifact_roots = [profile_dir / "cache"]
                 if name == BIG_BROTHER_AGENT_ID:
-                    # Big Brother already owns the root profile's tool artifacts.
+                    # Brain already owns the root profile's tool artifacts.
                     artifact_roots.append(profile_dir)
                 install_image_tools(agent, prepared["workspace_dir"], artifact_roots)
                 from .agent_maker_tools import install_tools as install_maker_tools

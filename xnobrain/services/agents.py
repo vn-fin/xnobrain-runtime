@@ -129,7 +129,7 @@ class AgentsServiceMixin:
         }
 
     async def ensure_default_agent(self) -> dict[str, Any]:
-        """Expose and repair the root Hermes profile as Big Brother."""
+        """Expose and repair the root Hermes profile as Brain."""
         profile = self.config.root_profile
         profile.mkdir(parents=True, exist_ok=True)
         workspace = profile / "workspace"
@@ -234,7 +234,7 @@ class AgentsServiceMixin:
             config = {}
         except (OSError, yaml.YAMLError) as exc:
             raise ServiceError(
-                "Big Brother profile config is unreadable",
+                "Brain profile config is unreadable",
                 status=500,
                 code="invalid_system_profile",
             ) from exc
@@ -444,7 +444,7 @@ class AgentsServiceMixin:
     ) -> dict[str, Any]:
         if self._is_big_brother(agent_id):
             raise ServiceError(
-                "Big Brother is a protected system profile",
+                "Brain is a protected system profile",
                 status=409,
                 code="protected_agent",
             )
@@ -570,7 +570,7 @@ class AgentsServiceMixin:
     def _reject_control_skill(skill_id: str) -> None:
         if str(skill_id).strip() == BIG_BROTHER_SKILL_ID:
             raise ServiceError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 status=403,
                 code="protected_skill",
             )

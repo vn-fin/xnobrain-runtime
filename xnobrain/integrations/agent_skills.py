@@ -271,7 +271,7 @@ class AgentSkillsMixin:
         requested_id = str(body.get("skill_id") or body.get("name") or "").strip()
         if requested_id == BIG_BROTHER_SKILL_ID:
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -332,7 +332,7 @@ class AgentSkillsMixin:
         skill_id = self._skill_id(raw_skill_id)
         if skill_id == BIG_BROTHER_SKILL_ID:
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -389,7 +389,7 @@ class AgentSkillsMixin:
         skill_id = self._skill_id(raw_skill_id)
         if skill_id == BIG_BROTHER_SKILL_ID:
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )

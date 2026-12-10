@@ -1350,10 +1350,10 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 "model:\n  default: big-brother-model\n",
                 encoding="utf-8",
             )
-            (root_profile / "SOUL.md").write_text("Mutable Big Brother\n", encoding="utf-8")
-            (root_profile / "AGENTS.md").write_text("Mutable Big Brother rules\n", encoding="utf-8")
+            (root_profile / "SOUL.md").write_text("Mutable Brain\n", encoding="utf-8")
+            (root_profile / "AGENTS.md").write_text("Mutable Brain rules\n", encoding="utf-8")
             (root_profile / "memories" / "MEMORY.md").write_text(
-                "Big Brother private memory\n",
+                "Brain private memory\n",
                 encoding="utf-8",
             )
             (root_profile / "plugins" / "calendar" / "config.yaml").write_text(
