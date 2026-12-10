@@ -10,7 +10,6 @@ from contextlib import suppress
 from urllib.parse import quote
 
 from xnobrain.defaults import BIG_BROTHER_AGENT_ID
-from xnobrain.integrations.run_admission import managed
 from xnobrain.integrations.team_room_isolation import available as room_isolation_available
 from xnobrain.models.team_rooms import (
     RoomAttachmentRef,
@@ -138,6 +137,9 @@ class TeamRoomService:
 
     @staticmethod
     def authorize(principal):
+        # Imported lazily: run_admission imports services, which imports this module.
+        from xnobrain.integrations.run_admission import managed
+
         context = principal.ownership_context or {}
         if (
             principal.organization_id

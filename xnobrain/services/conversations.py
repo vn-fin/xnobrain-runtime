@@ -926,7 +926,7 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         self.authorize_conversation(
             agent_id, conversation_id, trusted_context, active=True, team_id=team_id
         )
-        self._require_conversation(agent_id, conversation_id)
+        self.agents.get_conversation(agent_id, conversation_id)
         require_storage_growth()
         safe_name = room_path(str(file_name or "").strip())
         if "/" in safe_name:
