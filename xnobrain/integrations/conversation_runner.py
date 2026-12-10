@@ -35,6 +35,7 @@ from .hermes_support import (
     route_llm_model,
     time,
 )
+from .kanban_workers import WORKER_CLI_ARGV
 
 
 async def _run_goal_call(profile_dir: Path, callback):
@@ -199,8 +200,7 @@ class ConversationRunnerMixin:
                         name,
                         [
                             sys.executable,
-                            "-m",
-                            "xnobrain.integrations.worker_cli",
+                            *WORKER_CLI_ARGV,
                             *prepared["command"][1:-2],
                             "--xnobrain-input-stdin",
                         ],

@@ -185,8 +185,13 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
         ):
             await manager.chat("a", {"parent_run_id": "team"})
         call = manager._run_profile_command.call_args
+        argv = call.args[1]
+        self.assertEqual(argv[:3], [sys.executable, *WORKER_CLI_ARGV])
+        self.assertEqual(argv[1], "-c")
+        self.assertIn("run()", argv[2])
+        self.assertNotIn("-m", argv)
         self.assertNotIn("sensitive", str(call.args))
-        self.assertIn("--xnobrain-input-stdin", call.args[1])
+        self.assertIn("--xnobrain-input-stdin", argv)
         self.assertEqual(call.kwargs["input_bytes"], prepared["message"].encode())
         self.assertEqual(len(contexts), 2)
         self.assertEqual(contexts[0], contexts[1])
