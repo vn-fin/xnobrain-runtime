@@ -1266,11 +1266,13 @@ class ExtensionsService:
             json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
-    def disconnect_catalog(self, agent_id: str, catalog_id: str, trusted: Any) -> dict[str, Any]:
+    def disconnect_catalog(
+        self, agent_id: str, catalog_id: str, trusted: Any, *, remove: bool = False
+    ) -> dict[str, Any]:
         profile, _owner = self._profile(agent_id, trusted)
         with self._lifecycle(agent_id):
-            self._detach_catalog(agent_id, profile, catalog_id, remove=False)
-        return {"agent_id": agent_id, "catalog_id": catalog_id, "enabled": False}
+            self._detach_catalog(agent_id, profile, catalog_id, remove=remove)
+        return {"agent_id": agent_id, "catalog_id": catalog_id, "enabled": False, "removed": remove}
 
     def _detach_catalog(
         self, agent_id: str, profile: Path, catalog_id: str, *, remove: bool
