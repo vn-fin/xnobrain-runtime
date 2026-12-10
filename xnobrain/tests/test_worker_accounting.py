@@ -236,6 +236,23 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("-z", argv)
         self.assertNotIn("secret", argv)
 
+    async def test_repeated_agent_calls_in_one_run_get_distinct_session_titles(self):
+        from xnobrain.integrations.hermes import AgentManager
+
+        class Stop(Exception):
+            pass
+
+        manager = object.__new__(AgentManager)
+        manager.create_conversation = Mock()
+        manager._prepare_chat_command = Mock(side_effect=Stop)
+        for _ in range(2):
+            with self.assertRaises(Stop):
+                await manager.chat("big-brother", {"message": "m", "parent_run_id": "tr_1"})
+        titles = [call.args[1]["title"] for call in manager.create_conversation.call_args_list]
+        self.assertEqual(len(titles), 2)
+        self.assertNotEqual(titles[0], titles[1])
+        self.assertTrue(all(title.startswith("Team execution tr_1 ") for title in titles))
+
     def test_worker_stdin_input_fills_the_trailing_message_flag(self):
         import io
 

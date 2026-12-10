@@ -150,13 +150,15 @@ class ConversationRunnerMixin:
             or str(effective_body.get("parent_run_id") or "").startswith("tr_")
         ):
             isolated_id = TEAM_EXEC_SESSION_PREFIX + uuid.uuid4().hex
-            self.create_conversation(
-                raw_name,
-                {
-                    "id": isolated_id,
-                    "title": f"Team execution {effective_body.get('parent_run_id') or isolated_id}",
-                },
+            parent_run_id = str(effective_body.get("parent_run_id") or "")
+            # One run calls the same agent more than once (coordinator and
+            # synthesis), and session titles are unique per profile.
+            title = (
+                f"Team execution {parent_run_id} · {isolated_id[-8:]}"
+                if parent_run_id
+                else f"Team execution {isolated_id}"
             )
+            self.create_conversation(raw_name, {"id": isolated_id, "title": title})
             effective_body["conversation_id"] = isolated_id
 
         prepared = self._prepare_chat_command(
