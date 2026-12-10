@@ -143,34 +143,24 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-mcp-grant", repr(persisted))
         self.assertEqual(self.capacity.mcp_grants[record["id"]], "private-mcp-grant")
 
-    @staticmethod
-    def _organization_context() -> dict:
-        return {
-            "schema_version": 1,
-            "id": "cctx-org-1",
-            "owner_kind": "organization",
-            "organization_id": "org-1",
-            "payer_kind": "organization",
-            "state": "active",
-        }
-
     async def _dispatch_signed_run(self, trusted, context, conversation_id):
         """Queue one signed run and dispatch it through the coordinator."""
+        stored = {
+            **{k: v for k, v in context.items() if k != "channel_platform"},
+            "agent_id": "agent-one",
+            "conversation_id": conversation_id,
+            "actor_user_id": trusted.subject,
+            "actor_tenant_id": trusted.tenant_id,
+        }
         self.repository.create_conversation_context(
             self.repository.live_profile_path("agent-one"),
-            {
-                **context,
-                "agent_id": "agent-one",
-                "conversation_id": conversation_id,
-                "actor_user_id": trusted.subject,
-                "actor_tenant_id": trusted.tenant_id,
-            },
+            stored,
         )
         record = await self.service.start_run(
             "agent-one",
             conversation_id,
             {"input": "Connect Notion"},
-            ownership_context=context,
+            ownership_context=stored,
             trusted_context=trusted,
         )
         self.client.register.return_value = {**self.offer, "state": "offered"}
