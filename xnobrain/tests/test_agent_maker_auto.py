@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import sqlite3
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -11,6 +13,7 @@ import yaml
 from xnobrain.integrations.agent_certification import RuntimeCertificationExecutor
 from xnobrain.integrations.agent_maker_tools import bind_run, install_tools
 from xnobrain.integrations.llm_router_support import LLMRouterAPIError
+from xnobrain.services.portability import PortabilityService
 from xnobrain.tests import test_agent_blueprints as fixtures
 from xnobrain.trusted_context import TrustedRequestContext
 
@@ -407,6 +410,55 @@ class AgentMakerAutoTests(unittest.IsolatedAsyncioTestCase):
             built = await self.dispatch("agent_maker_build", self.build_request(record), session)
             self.assertEqual(built["error"]["code"], "blueprint_context_not_verified")
             self.assertEqual(len(list(self.profiles.glob("agent-*"))), 0)
+
+    async def test_build_records_verified_chat_owner_marker(self):
+        trusted, session, run = self.scope()
+        with bind_run(self.service.agent_maker, "big-brother", session, run["id"], trusted):
+            prepared = await self.dispatch(
+                "agent_maker_prepare",
+                {"intent": "Create", "blueprint": self.spec(), "idempotency_key": "owner"},
+                session,
+            )
+            record = prepared["data"]
+            built = await self.dispatch("agent_maker_build", self.build_request(record), session)
+            self.assertTrue(built["success"], built)
+            target = built["data"]["target_profile_id"]
+            marker = self.profiles / target / ".community-profile-owner.json"
+            self.assertEqual(
+                json.loads(marker.read_text(encoding="utf-8")),
+                PortabilityService.owner_record(trusted),
+            )
+            # Replaying the completed build neither fails nor duplicates the marker.
+            replayed = await self.dispatch("agent_maker_build", self.build_request(record), session)
+            self.assertTrue(replayed["success"], replayed)
+            self.assertEqual(
+                json.loads(marker.read_text(encoding="utf-8")),
+                PortabilityService.owner_record(trusted),
+            )
+            profile = self.profiles / target
+            (profile / "HERMES.md").write_text("Agent guidance\n", encoding="utf-8")
+            sqlite3.connect(profile / "state.db").close()
+            archive = Path(self.temporary.name) / "shareable-agent.zip"
+            metadata = self.service.portability.export_shareable(target, archive, owner=trusted)
+            self.assertTrue(archive.is_file())
+            self.assertEqual(metadata["sha256"], self.service.portability._hash_file(archive))
+
+    async def test_existing_owner_marker_is_never_overwritten(self):
+        target = "agent-existing"
+        profile = self.profiles / target
+        profile.mkdir()
+        marker = profile / ".community-profile-owner.json"
+        foreign = {"subject": "user:someone-else", "tenant_id": "t", "organization_id": ""}
+        self.service.repository.atomic_json(marker, foreign)
+        self.service.agent_maker._record_owner(target, TrustedRequestContext("user:kim"))
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), foreign)
+
+    async def test_missing_verified_subject_writes_no_owner_marker(self):
+        target = "agent-anonymous"
+        profile = self.profiles / target
+        profile.mkdir()
+        self.service.agent_maker._record_owner(target, TrustedRequestContext())
+        self.assertFalse((profile / ".community-profile-owner.json").exists())
 
     async def test_real_session_database_runs_four_cases_and_retries_same_agent(self):
         record = await self.approved_scaffold()

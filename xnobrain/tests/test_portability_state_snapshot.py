@@ -1,7 +1,7 @@
 """SQLite/WAL consistency of portable profile exports."""
 
-import sqlite3
 import json
+import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
@@ -28,6 +28,48 @@ def shareable_profile(repository: FileRepository, profile: Path) -> None:
 
 
 class StateSnapshotTests(unittest.TestCase):
+    def test_new_profile_can_be_shared_without_local_overlay_or_history(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": ""}),
+        ):
+            root = Path(directory)
+            repository = FileRepository(root / "data", root / "profiles")
+            profile = repository.profile_path("new-agent")
+            profile.mkdir(parents=True)
+            shareable_profile(repository, profile)
+            (profile / "HERMES.md").unlink()
+            (profile / "SOUL.md").write_text("Agent identity\n", encoding="utf-8")
+            (profile / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+            portability = PortabilityService(repository, root / "hermes")
+            target = root / "shareable.zip"
+
+            unverified = TrustedRequestContext(subject="other", tenant_id="tenant")
+            with self.assertRaises(StoreError) as denied:
+                portability.export_shareable("new-agent", target, owner=unverified)
+            self.assertEqual(denied.exception.status, 403)
+
+            metadata = portability.export_shareable("new-agent", target, owner=PUBLISHER)
+            self.assertEqual(metadata["inventory"]["conversation_count"], 0)
+            self.assertFalse((profile / "state.db").exists())
+            self.assertFalse((profile / "HERMES.md").exists())
+            report = portability.apply_shareable_file(
+                target,
+                operation_id="clone-new-agent",
+                digest=metadata["sha256"],
+                recipient=RECEIVER,
+            )
+            imported = repository.profile_path(report["agent_id_mappings"]["new-agent"])
+            self.assertEqual((imported / "HERMES.md").read_bytes(), b"")
+            self.assertEqual((imported / "SOUL.md").read_text(), "Agent identity\n")
+            with sqlite3.connect(imported / "state.db") as history:
+                self.assertEqual(history.execute("SELECT COUNT(*) FROM sessions").fetchone(), (0,))
+
+            (profile / "state.db-wal").write_bytes(b"orphaned SQLite WAL")
+            with self.assertRaises(StoreError) as missing_history:
+                portability.export_shareable("new-agent", target, owner=PUBLISHER)
+            self.assertEqual(missing_history.exception.code, "invalid_agent_profile")
+
     def test_root_coordinator_cannot_be_shared_even_with_matching_owner(self):
         with (
             tempfile.TemporaryDirectory() as directory,

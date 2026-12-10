@@ -229,9 +229,14 @@ class PortabilityService:
         if not expected["subject"] or stored != expected:
             raise StoreError("snapshot owner is unavailable", status=403, code="permission_denied")
         try:
-            return self._export_to_path(
-                {"agent_ids": [agent_id]}, target, shareable=True, organization=organization
-            )
+            with tempfile.TemporaryDirectory(dir=self.transfer_root) as staging:
+                return self._export_to_path(
+                    {"agent_ids": [agent_id]},
+                    target,
+                    shareable=True,
+                    organization=organization,
+                    defaults_dir=None if organization else Path(staging),
+                )
         except Exception:
             target.unlink(missing_ok=True)
             raise
@@ -830,6 +835,34 @@ class PortabilityService:
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
+    @staticmethod
+    def _stage_shareable_defaults(profile: Path, staging: Path) -> dict[str, Path]:
+        soul = profile / "SOUL.md"
+        if not soul.is_file() or soul.is_symlink():
+            return {}
+
+        defaults: dict[str, Path] = {}
+        overlay = profile / "HERMES.md"
+        if not overlay.exists() and not overlay.is_symlink():
+            # An empty overlay keeps the recipient's normal template fallback.
+            defaults[overlay.name] = staging / overlay.name
+            defaults[overlay.name].write_bytes(b"")
+
+        state = profile / "state.db"
+        if (
+            not state.exists()
+            and not state.is_symlink()
+            and not any(
+                (profile / sidecar).exists() or (profile / sidecar).is_symlink()
+                for sidecar in ("state.db-wal", "state.db-shm", "state.db-journal")
+            )
+        ):
+            from hermes_state import SessionDB
+
+            defaults[state.name] = staging / state.name
+            SessionDB(db_path=defaults[state.name]).close()
+        return defaults
+
     def _export_to_path(
         self,
         body: Mapping[str, Any],
@@ -837,6 +870,7 @@ class PortabilityService:
         *,
         shareable: bool = False,
         organization: bool = False,
+        defaults_dir: Path | None = None,
     ) -> dict[str, Any]:
         requested_team_ids = list(
             dict.fromkeys(
@@ -906,7 +940,15 @@ class PortabilityService:
             required_files = (
                 SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
             )
-            if shareable and not all((profile / required).is_file() for required in required_files):
+            defaults = (
+                self._stage_shareable_defaults(profile, defaults_dir)
+                if defaults_dir is not None
+                else {}
+            )
+            if shareable and not all(
+                required in defaults or (profile / required).is_file()
+                for required in required_files
+            ):
                 raise StoreError(
                     "required agent guidance or history is missing", code="invalid_agent_profile"
                 )
@@ -945,6 +987,11 @@ class PortabilityService:
                         excluded_paths.append(f"profiles/{agent_id}/{relative.as_posix()}")
                     continue
                 entries.append((f"profiles/{agent_id}/{relative.as_posix()}", item))
+            collected = {name for name, _ in entries} if defaults else set()
+            for filename, staged in defaults.items():
+                name = f"profiles/{agent_id}/{filename}"
+                if name not in collected:
+                    entries.append((name, staged))
             if shareable and (len(entries) + len(excluded_paths) > MAX_SHAREABLE_FILES - 2):
                 raise StoreError("too many profile files", code="invalid_bundle")
             self._validate_file_count(len(entries) + 2)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 from dataclasses import replace
 
 from ..integrations.llm_router_support import LLMRouterAPIError
@@ -50,6 +51,30 @@ class AgentMakerService:
                 code="blueprint_context_not_verified",
             )
         return record
+
+    def _record_owner(self, target_profile_id, trusted):
+        """Record the verified chat owner of a scaffolded Agent Maker profile.
+
+        Brain creates agents through this lifecycle instead of
+        ``AgentsService.create_agent``, which is the only other writer of the
+        community owner marker. Only the immutable verified chat context is
+        used, and an existing marker is never replaced.
+        """
+        if not str(getattr(trusted, "subject", "") or "").strip():
+            return
+        try:
+            from .portability import PortabilityService
+
+            profile = self.repository.profile_path(target_profile_id)
+            marker = profile / ".community-profile-owner.json"
+            if not profile.is_dir() or profile.is_symlink() or marker.exists():
+                return
+            self.repository.atomic_json(marker, PortabilityService.owner_record(trusted))
+        except Exception as error:
+            # Owner bookkeeping must never fail agent creation.
+            logging.getLogger(__name__).warning(
+                "Agent owner marker was not recorded: %s", type(error).__name__
+            )
 
     async def _model_catalog(self):
         try:
@@ -209,6 +234,7 @@ class AgentMakerService:
             )
         guard()
         if current["status"] in {"scaffolded", "certification_failed", "ready_to_activate"}:
+            self._record_owner(current["target_profile_id"], verified)
             current = self.platform.activate_agent_blueprint(
                 agent,
                 current["id"],

@@ -157,6 +157,7 @@ class ManagedMCPTests(unittest.TestCase):
                 [[schemas[0][0]["function"]["name"]], [schemas[1][0]["function"]["name"]]],
             )
             for agent, names, toolsets in zip(agents, added, (tools_a, tools_b)):
+                self.assertTrue(agent._skip_mcp_refresh)
                 self.assertEqual(
                     [tool["function"]["name"] for tool in agent.tools], ["todo", *names]
                 )
