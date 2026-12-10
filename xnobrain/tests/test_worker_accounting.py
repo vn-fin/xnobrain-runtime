@@ -253,6 +253,20 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(titles[0], titles[1])
         self.assertTrue(all(title.startswith("Team execution tr_1 ") for title in titles))
 
+    def test_router_alias_repair_notices_are_removed_from_answers(self):
+        from xnobrain.integrations.conversation_runner import strip_tool_alias_notices
+
+        text = (
+            "\U0001f527 Auto-repaired tool name: 'xno_eb7b3eb6c1334eba3016d07b' -> 'kanban_show'\n"
+            "[w1] \U0001f527 Auto-repaired tool name: 'xno_25014698ad95f43cb6f864f4' -> 'search_files'\n"
+            "Answer line\n"
+            "\U0001f527 Auto-repaired tool name: 'serch' -> 'search_files'\n"
+        )
+        self.assertEqual(
+            strip_tool_alias_notices(text),
+            "Answer line\n\U0001f527 Auto-repaired tool name: 'serch' -> 'search_files'\n",
+        )
+
     def test_worker_stdin_input_fills_the_trailing_message_flag(self):
         import io
 

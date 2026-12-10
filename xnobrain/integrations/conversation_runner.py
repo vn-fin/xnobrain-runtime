@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import hashlib
+import re
 import sys
 import threading
 import uuid
@@ -36,6 +37,18 @@ from .hermes_support import (
     time,
 )
 from .kanban_workers import WORKER_CLI_ARGV
+
+# Hermes prints a notice on stdout whenever it repairs a tool name. The router
+# tool codec restores its own xno_ aliases through that hook, so these notices
+# are expected, carry internal alias ids, and must not reach the answer.
+_ALIAS_REPAIR_NOTICE = re.compile(
+    r"^[^\n]*\U0001f527 Auto-repaired tool name: 'xno_[0-9a-f]{24}' -> '[^'\n]+'[ \t]*$\n?",
+    re.MULTILINE,
+)
+
+
+def strip_tool_alias_notices(text: str) -> str:
+    return _ALIAS_REPAIR_NOTICE.sub("", text)
 
 
 async def _run_goal_call(profile_dir: Path, callback):
@@ -236,7 +249,7 @@ class ConversationRunnerMixin:
             "agent": name,
             "conversation_id": session_id,
             "session": session,
-            "response": result["stdout"].strip(),
+            "response": strip_tool_alias_notices(result["stdout"]).strip(),
             "stderr": result["stderr"].strip(),
             "exit_code": result["exit_code"],
             "duration_seconds": round(time.time() - started, 3),
