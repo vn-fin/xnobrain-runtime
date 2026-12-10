@@ -53,7 +53,11 @@ class RunAdmissionService:
         from ..integrations.run_admission import requires_immediate
 
         private = dict(payload)
-        for name in ("_agent_maker_principal", "_custom_page_principal"):
+        for name in (
+            "_agent_maker_principal",
+            "_channel_connect_principal",
+            "_custom_page_principal",
+        ):
             private.pop(name, None)
         host_authority = private.pop("_channel_host_authority", None)
         if host_authority is not None:
@@ -399,6 +403,31 @@ class RunAdmissionService:
                     "Layout task cancelled", status=403, code="ui_assistance_cancelled"
                 )
 
+    @staticmethod
+    def _dispatch_principals(record, trusted):
+        """Return host-owned principals that accompany one admitted run.
+
+        Control-verified identity never comes from the client payload. Personal
+        runs keep the agent maker and custom page scopes; an organization run
+        only receives the channel connect principal when Control signed this
+        exact agent as its channel manager.
+        """
+        principals = {}
+        if trusted is None:
+            return principals
+        ownership_kind = (record.get("ownership_context") or {}).get("owner_kind")
+        if ownership_kind == "personal":
+            principals["_custom_page_principal"] = trusted
+            if not record.get("ui_assistance") and record.get("custom_page_datasets") is None:
+                principals["_agent_maker_principal"] = trusted
+        elif (
+            ownership_kind == "organization"
+            and trusted.organization_id
+            and trusted.channel_manage_agent_id == record["agent_id"]
+        ):
+            principals["_channel_connect_principal"] = trusted
+        return principals
+
     async def _dispatch(self, row, record, offer):
         from .conversation_runs import _ActiveConversationRun
 
@@ -473,23 +502,7 @@ class RunAdmissionService:
                     await self.client.receipt(admission, "cancelled")
                     return
                 self._validate(record, payload, trusted)
-                owner_kind = (record.get("ownership_context") or {}).get("owner_kind")
-                personal = trusted is not None and owner_kind == "personal"
-                # An organization run gets the maker principal only when Control's
-                # signed management grant names this exact agent.
-                granted = bool(
-                    trusted is not None
-                    and owner_kind == "organization"
-                    and getattr(trusted, "organization_id", "")
-                    and getattr(trusted, "channel_manage_agent_id", "")
-                    == record.get("agent_id")
-                )
-                if personal:
-                    payload["_custom_page_principal"] = trusted
-                if (personal or granted) and not record.get("ui_assistance") and (
-                    record.get("custom_page_datasets") is None
-                ):
-                    payload["_agent_maker_principal"] = trusted
+                payload.update(self._dispatch_principals(record, trusted))
                 capacity = {
                     **(record.get("capacity") or {}),
                     "state": "admitted",

@@ -1,5 +1,6 @@
 """Gateway launcher installs the same correlation and credentials as Runtime turns."""
 
+import json
 import os
 import sys
 import types
@@ -104,6 +105,200 @@ class GatewayCliTests(unittest.TestCase):
                 self.assertNotIn("FOREIGN_PROVIDER_KEY", secrets)
             finally:
                 secret_scope.build_profile_secret_scope = original
+
+
+class GatewayChannelCredentialTests(unittest.TestCase):
+    """Root-profile Control credentials must exist before Hermes config loads."""
+
+    TOKEN = "123456:abcdefghijklmnop"
+
+    def setUp(self):
+        from xnobrain.integrations import control_channel_credentials as store
+
+        self.store = store
+        store.reset_for_tests()
+
+    def tearDown(self):
+        self.store.reset_for_tests()
+
+    def _client(self, statuses=("available",), values=None):
+        store = self.store
+        token_values = dict(values or {"TELEGRAM_BOT_TOKEN": self.TOKEN})
+        pending = list(statuses)
+
+        class _Client:
+            def configured(self):
+                return True
+
+            def status(self, *, refresh=False):
+                return pending.pop(0) if pending else "available"
+
+            def fetch(self, profile_ids=None):
+                return [
+                    store.CredentialRecord(
+                        profile_id="root",
+                        platform="telegram",
+                        values=dict(token_values),
+                        masked={"TELEGRAM_BOT_TOKEN": "\u2026mnop"},
+                        revision=1,
+                    )
+                ]
+
+            def put(self, profile_id, platform, values):  # pragma: no cover
+                raise AssertionError("unexpected put")
+
+            def delete(self, profile_id, platform=None):  # pragma: no cover
+                return 0
+
+        return _Client()
+
+    def _environment(self, root, profiles):
+        return {
+            "HERMES_ROOT_PROFILE": str(root),
+            "HERMES_HOME": str(root),
+            "HERMES_PROFILES_ROOT": str(profiles),
+            "RUNTIME_CONTROL_URL": "https://control.test",
+            "RUNTIME_WORKSPACE_ID": "workspace-1",
+            "RUNTIME_INTERNAL_SERVICE_TOKEN": "internal-test-token",
+            "RUNTIME_WORKLOAD_ID": "",
+            "RUNTIME_WORKLOAD_TOKEN": "",
+            "RUNTIME_WORKSPACE_OWNER_TENANT_ID": "",
+            "RUNTIME_WORKLOAD_IDENTITY_FILE": "",
+        }
+
+    def test_root_token_from_control_reaches_gateway_config_and_not_tool_env(self):
+        from xnobrain.integrations import credential_guard
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "root"
+            profiles = Path(directory) / "profiles"
+            root.mkdir()
+            profiles.mkdir()
+            (root / ".env").write_text("PROFILE_LOCAL_KEY=1\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ, self._environment(root, profiles)),
+                mock.patch.object(
+                    self.store,
+                    "ChannelCredentialClient",
+                    lambda: self._client(),
+                ),
+            ):
+                result = gateway_cli.sync_gateway_channel_credentials(
+                    migrate=False, retry=False
+                )
+                self.assertEqual(result["root_environment"], 1)
+                self.assertNotIn("TELEGRAM_BOT_TOKEN", (root / ".env").read_text())
+
+                from gateway import config as gateway_config
+                from gateway.config import Platform
+
+                with (
+                    mock.patch.object(gateway_config, "get_hermes_home", return_value=root),
+                    mock.patch.object(
+                        gateway_config, "current_secret_scope", return_value=None
+                    ),
+                ):
+                    config = gateway_config.load_gateway_config()
+                self.assertEqual(config.platforms[Platform.TELEGRAM].token, self.TOKEN)
+
+                try:
+                    credential_guard._install_subprocess_env_guard()
+                    from tools import code_execution_tool
+                    from tools.environments import local
+
+                    base = {"TELEGRAM_BOT_TOKEN": self.TOKEN, "PATH": "/bin"}
+                    self.assertNotIn(
+                        "TELEGRAM_BOT_TOKEN",
+                        local._sanitize_subprocess_env(dict(base)),
+                    )
+                    self.assertNotIn(
+                        "TELEGRAM_BOT_TOKEN",
+                        code_execution_tool._scrub_child_env(dict(base)),
+                    )
+                finally:
+                    credential_guard.reset_for_tests()
+
+    def test_unreachable_control_is_retried_before_giving_up(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "root"
+            profiles = Path(directory) / "profiles"
+            root.mkdir()
+            profiles.mkdir()
+            client = self._client(("error", "available"))
+            with (
+                mock.patch.dict(os.environ, self._environment(root, profiles)),
+                mock.patch.object(
+                    self.store,
+                    "ChannelCredentialClient",
+                    lambda: client,
+                ),
+                mock.patch.object(gateway_cli.time, "sleep") as sleep,
+            ):
+                result = gateway_cli.sync_gateway_channel_credentials(
+                    migrate=False, retry=True
+                )
+                self.assertEqual(result["status"], "available")
+                self.assertEqual(result["root_environment"], 1)
+                self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], self.TOKEN)
+            sleep.assert_called_once()
+
+
+class GatewayGroupAccessTests(unittest.TestCase):
+    """The gateway approval cache must honor a platform's open group access."""
+
+    def _write(self, profile: Path, *, access=None, approved=()):
+        record = {
+            "daily_limit": 7,
+            "groups": {
+                group_id: {"status": "approved", "name": ""}
+                for group_id in approved
+            },
+        }
+        if access is not None:
+            record["group_access"] = access
+        path = profile / "zalo" / "groups.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"schema_version": 1, "platforms": {"telegram": record}}),
+            encoding="utf-8",
+        )
+
+    def test_open_group_access_admits_any_group_and_cache_refreshes(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            gateway_cli._GROUP_APPROVED_CACHE.clear()
+            self._write(profile, access="open")
+            approved, limit, access = gateway_cli._read_group_state(
+                profile, "telegram"
+            )
+            self.assertEqual((limit, access), (7, "open"))
+            self.assertEqual(approved, frozenset())
+            self.assertTrue(
+                gateway_cli._group_is_approved(profile, "telegram", "-1001")
+            )
+
+            import time
+
+            time.sleep(0.01)
+            self._write(profile, access="approval")
+            self.assertFalse(
+                gateway_cli._group_is_approved(profile, "telegram", "-1001")
+            )
+
+    def test_missing_group_access_keeps_approval_behaviour(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            gateway_cli._GROUP_APPROVED_CACHE.clear()
+            self._write(profile, approved=("-1001",))
+            self.assertTrue(
+                gateway_cli._group_is_approved(profile, "telegram", "-1001")
+            )
+            self.assertFalse(
+                gateway_cli._group_is_approved(profile, "telegram", "-1002")
+            )
+            _, _, access = gateway_cli._read_group_state(profile, "telegram")
+            self.assertEqual(access, "approval")
 
 
 if __name__ == "__main__":

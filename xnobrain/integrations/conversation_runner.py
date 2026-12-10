@@ -386,6 +386,7 @@ class ConversationRunnerMixin:
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
+            "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
@@ -968,7 +969,9 @@ class ConversationRunnerMixin:
 
         profile_dir = Path(prepared["profile_dir"])
         name = str(prepared["name"])
-        connect_principal = prepared.get("_agent_maker_principal")
+        connect_principal = prepared.get("_channel_connect_principal") or prepared.get(
+            "_agent_maker_principal"
+        )
         connect_host = prepared.get("_channel_host_authority")
         organization_connect = bool(
             not room_isolated
@@ -980,6 +983,11 @@ class ConversationRunnerMixin:
             name == BIG_BROTHER_AGENT_ID
             and bool(connect_principal or connect_host)
             and not getattr(connect_principal or connect_host, "organization_id", "")
+        )
+        from .channel_bot_tools import allowed_for_run as channel_bots_allowed
+
+        channel_bots = channel_bots_allowed(
+            connect_principal, name=name, organization_connect=organization_connect
         )
         workspace_dir = Path(prepared["workspace_dir"]).resolve()
         conversation_id = str(prepared["conversation_id"])
@@ -1577,6 +1585,10 @@ class ConversationRunnerMixin:
                     from .integration_status_tools import install_tools as install_status_tools
 
                     install_status_tools(agent, conversation_id, profile_dir)
+                if channel_bots:
+                    from .channel_bot_tools import install_tools as install_channel_bot_tools
+
+                    install_channel_bot_tools(agent, conversation_id, profile_dir)
                 from .xno_data_tools import install_tools as install_xno_data_tools
 
                 install_xno_data_tools(agent, conversation_id)
@@ -1751,6 +1763,16 @@ class ConversationRunnerMixin:
                     mcp_service=getattr(manager, "mcp", None),
                 )
             )
+        if channel_bots and getattr(manager, "channel_bots_service", None):
+            from .channel_bot_tools import bind_run as bind_channel_bots_run
+
+            page_scope.enter_context(
+                bind_channel_bots_run(
+                    manager.channel_bots_service,
+                    conversation_id,
+                    connect_principal,
+                )
+            )
         profile_token = _api_request_profile.set(str(prepared["name"]))
         register_gateway_notify(run_id, approval_notify_callback)
         try:
@@ -1827,6 +1849,12 @@ class ConversationRunnerMixin:
 
                 connect_guidance = (
                     ORGANIZATION_CONNECT_GUIDANCE if organization_connect else CONNECT_GUIDANCE
+                )
+            if channel_bots:
+                from .channel_bot_tools import CHANNEL_BOTS_GUIDANCE
+
+                connect_guidance = "\n\n".join(
+                    filter(None, (connect_guidance, CHANNEL_BOTS_GUIDANCE))
                 )
             if not room_isolated:
                 feature_prompt = "\n\n".join(

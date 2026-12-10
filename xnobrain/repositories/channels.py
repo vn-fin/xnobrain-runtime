@@ -50,6 +50,7 @@ MAX_GROUP_DAILY_LIMIT = 1000
 MAX_PENDING_GROUP_REQUESTS = 20
 MAX_GROUP_COUNTED_MESSAGE_IDS = 2000
 _GROUP_STATUSES = {"pending", "approved"}
+_GROUP_ACCESS = {"approval", "open"}
 _BOT_CHAT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _ENV_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1338,6 +1339,12 @@ class ChannelsRepository:
                         }
                 platforms[platform] = {
                     "daily_limit": _group_daily_limit(record.get("daily_limit")),
+                    "group_access": (
+                        str(record.get("group_access") or "").strip().lower()
+                        if str(record.get("group_access") or "").strip().lower()
+                        in _GROUP_ACCESS
+                        else "approval"
+                    ),
                     "groups": groups,
                 }
         return {"schema_version": 1, "platforms": platforms}

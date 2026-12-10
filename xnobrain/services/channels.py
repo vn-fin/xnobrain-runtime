@@ -28,7 +28,12 @@ except Exception:  # pragma: no cover - fixed-offset fallback
 from ..defaults import BIG_BROTHER_AGENT_ID
 from ..feature_flags import FEATURE_AGENT_CHANNELS
 from ..feature_flags import enabled as feature_enabled
-from ..integrations import AgentAPIError, whatsapp_channels, zalo_channels
+from ..integrations import (
+    AgentAPIError,
+    control_channel_credentials,
+    whatsapp_channels,
+    zalo_channels,
+)
 from ..integrations.channel_platforms import (
     PLATFORMS,
     ChannelCredential,
@@ -41,7 +46,13 @@ from ..integrations.channel_tool_common import (
     MAX_RETENTION_DAYS,
     MIN_RETENTION_DAYS,
 )
+from ..integrations.control_channel_credentials import (
+    ChannelCredentialClient,
+    ChannelCredentialError,
+    storable_env,
+)
 from ..integrations.control_mcp_grants import WorkspaceMcpGrantClient
+from ..integrations.credential_guard import redact_for_profile
 from ..integrations.plugin_artifacts import builtin_platform_metadata
 from ..repositories.channels import (
     DEFAULT_GROUP_DAILY_LIMIT,
@@ -79,6 +90,7 @@ def _turn_idempotency_key(platform: str, message_id: str) -> str:
     if not _RUN_KEY_PART.fullmatch(message_id):
         message_id = "sha256-" + hashlib.sha256(message_id.encode("utf-8")).hexdigest()
     return f"{platform}:{message_id}"
+
 
 # Open-policy DM guests share the per-platform daily limit under a key that no
 # real chat id can match.
@@ -171,6 +183,154 @@ class ChannelsService:
 
     def _root_profile(self) -> Path:
         return Path(self.platform.config.root_profile).resolve()
+
+    def _profile_env(self, profile: Path) -> dict[str, str]:
+        """Merge this process's Control-held credentials over the profile env."""
+        env = self.repository.env(profile)
+        values = control_channel_credentials.values_for_profile(Path(profile).name)
+        return {**env, **values} if values else env
+
+    @staticmethod
+    def _control_secret_envs(platform: str) -> frozenset[str]:
+        entry = get_platform(platform)
+        if entry is None:
+            return frozenset()
+        return frozenset(
+            item.env for item in entry.secret_credentials if storable_env(item.env)
+        )
+
+    def _write_control_credentials(
+        self,
+        profile: Path,
+        platform: str,
+        updates: Mapping[str, str | None],
+    ) -> bool:
+        """Store one platform's values in Control; ``False`` means use ``.env``.
+
+        Falls back only when the store reports unavailable (503) or no workload
+        identity is configured, exactly as the shared contract requires.
+        """
+        client = ChannelCredentialClient()
+        if not client.configured():
+            return False
+        status = client.status()
+        if status in {"unavailable", "unconfigured"}:
+            return False
+        if status != "available":
+            raise ServiceError(
+                "channel credential store is unavailable",
+                status=503,
+                code="channel_credential_store_unavailable",
+            )
+        try:
+            merged = dict(client.platform_values(profile.name, platform))
+            for key, value in updates.items():
+                if value is None:
+                    merged.pop(key, None)
+                else:
+                    merged[key] = value
+            if merged:
+                client.put(profile.name, platform, merged)
+                control_channel_credentials.remember(profile.name, platform, merged)
+            else:
+                client.delete(profile.name, platform)
+                control_channel_credentials.forget(profile.name, platform)
+        except ChannelCredentialError as error:
+            if error.reason in {"unavailable", "not_configured"}:
+                return False
+            raise ServiceError(
+                "channel credential store is unavailable",
+                status=503,
+                code="channel_credential_store_unavailable",
+            ) from None
+        return True
+
+    def _split_control_updates(
+        self, platform: str, updates: Mapping[str, str | None]
+    ) -> tuple[dict[str, str | None], dict[str, str | None]]:
+        """Split secret credential env writes from ordinary channel settings."""
+        envs = self._control_secret_envs(platform)
+        control = {key: value for key, value in updates.items() if key in envs}
+        rest = {key: value for key, value in updates.items() if key not in envs}
+        return control, rest
+
+    def store_platform_credentials(
+        self, agent_id: str, platform: str, fields: Mapping[str, Any]
+    ) -> bool:
+        """Write validated write-only credentials through Control or ``.env``."""
+        self._require_feature()
+        profile = self._profile(agent_id)
+        entry = get_platform(platform)
+        updates: dict[str, str] = {}
+        for field, raw in fields.items():
+            item = None
+            if entry is not None:
+                item = next(
+                    (
+                        candidate
+                        for candidate in entry.credentials
+                        if candidate.field == str(field)
+                    ),
+                    None,
+                )
+            if item is None or not item.secret:
+                raise ServiceError(
+                    "credential field is invalid",
+                    status=422,
+                    code="unknown_credential_field",
+                )
+            text = str(raw or "").strip()
+            if not text or re.fullmatch(item.pattern, text) is None:
+                raise ServiceError(
+                    f"{item.field} is invalid",
+                    status=422,
+                    code=(
+                        "invalid_bot_token"
+                        if item.field in {"bot_token", "app_token"}
+                        else f"invalid_{item.field}"
+                    ),
+                )
+            if item.unique and self._bot_token_in_use(text, profile, platform):
+                raise ServiceError(
+                    f"{item.field} is already used by another agent",
+                    status=409,
+                    code="bot_token_in_use",
+                )
+            updates[item.env] = text
+        if not updates:
+            return False
+        handled = self._write_control_credentials(profile, platform, updates)
+        if handled:
+            self.repository.update_env(profile, {key: None for key in updates})
+        else:
+            self.repository.update_env(profile, updates)
+        self._restart_gateway()
+        return handled
+
+    def delete_platform_credentials(self, agent_id: str, platform: str) -> None:
+        """Remove one platform's credentials from Control and the profile ``.env``."""
+        self._require_feature()
+        profile = self._profile(agent_id)
+        envs = {item.env: None for item in self._bot_credentials(platform)}
+        self.repository.update_env(profile, envs)
+        control_channel_credentials.forget(Path(profile).name, platform)
+        client = ChannelCredentialClient()
+        if client.configured() and client.status() not in {
+            "unavailable",
+            "unconfigured",
+        }:
+            try:
+                client.delete(Path(profile).name, platform)
+            except ChannelCredentialError as error:
+                if error.reason in {"unavailable", "not_configured"}:
+                    pass
+                else:
+                    raise ServiceError(
+                        "channel credential store is unavailable",
+                        status=503,
+                        code="channel_credential_store_unavailable",
+                    ) from None
+        self._restart_gateway()
 
     @staticmethod
     def _profile_owner_marker(profile: Path) -> dict[str, Any]:
@@ -792,6 +952,7 @@ class ChannelsService:
     ) -> dict[str, Any]:
         """Deliver approved text, then link a personal thread to this conversation."""
         profile = self._profile(agent_id)
+        text = redact_for_profile(text, profile)
         self._conversation_exists(agent_id, conversation_id)
         limit = zalo_channels.max_message_length(platform)
         if len(text) > limit:
@@ -1270,7 +1431,7 @@ class ChannelsService:
             raise ServiceError("channel turn failed", status=502, code="channel_turn_failed")
         raw_usage = record.get("usage")
         usage = raw_usage if isinstance(raw_usage, Mapping) else {}
-        reply = str(record.get("output") or "")
+        reply = redact_for_profile(str(record.get("output") or ""), profile)
         if connect_requested:
             reply = _TOKEN_CONNECT_INSTRUCTIONS.get(
                 request["platform"], _GATEWAY_CONNECT_INSTRUCTION
@@ -1645,7 +1806,11 @@ class ChannelsService:
         state = self.repository.groups(profile)
         record = state["platforms"].get(platform)
         if not isinstance(record, dict):
-            record = {"daily_limit": DEFAULT_GROUP_DAILY_LIMIT, "groups": {}}
+            record = {
+                "daily_limit": DEFAULT_GROUP_DAILY_LIMIT,
+                "group_access": "approval",
+                "groups": {},
+            }
             state["platforms"][platform] = record
         return state, record
 
@@ -1660,6 +1825,9 @@ class ChannelsService:
         """Record one observed group; never grow pending beyond the cap."""
         with _GROUP_LOCK:
             state, record = self._group_state(profile, platform)
+            if str(record.get("group_access") or "approval") == "open":
+                # Open access approves every group; nothing is pending.
+                return "approved"
             groups = record["groups"]
             existing = groups.get(group_id)
             timestamp = time.time()
@@ -1690,6 +1858,8 @@ class ChannelsService:
 
     def _group_is_approved(self, profile: Path, platform: str, group_id: str) -> bool:
         _, record = self._group_state(profile, platform)
+        if str(record.get("group_access") or "approval") == "open":
+            return bool(group_id)
         entry = record["groups"].get(group_id)
         return bool(entry and entry.get("status") == "approved")
 
@@ -1880,6 +2050,39 @@ class ChannelsService:
             "group_id": group_id,
         }
 
+    def update_group_control(
+        self,
+        agent_id: str,
+        platform: str,
+        *,
+        daily_limit: Any = None,
+        group_access: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply persisted group control without an owner/API authorization step.
+
+        Used by the organization channel-bot service, which authorizes the
+        request through its own signed route.
+        """
+        self._require_feature()
+        platform = self._group_platform(platform)
+        profile = self._profile(agent_id)
+        with _GROUP_LOCK:
+            state, record = self._group_state(profile, platform)
+            if daily_limit is not None:
+                record["daily_limit"] = self._group_daily_limit(daily_limit)
+            if group_access is not None:
+                access = str(group_access or "").strip().lower()
+                record["group_access"] = (
+                    access if access in {"approval", "open"} else "approval"
+                )
+            self.repository.write_groups(profile, state)
+            return {
+                "daily_limit": int(
+                    record.get("daily_limit", DEFAULT_GROUP_DAILY_LIMIT)
+                ),
+                "group_access": str(record.get("group_access") or "approval"),
+            }
+
     async def update_group_settings(
         self,
         agent_id: str,
@@ -1893,11 +2096,10 @@ class ChannelsService:
         profile = self._profile(agent_id)
         self._require_pairing_owner(agent_id, profile, trusted)
         self._require_enabled_channel(profile, platform)
-        with _GROUP_LOCK:
-            state, record = self._group_state(profile, platform)
-            record["daily_limit"] = limit
-            self.repository.write_groups(profile, state)
-        return {"daily_limit": limit}
+        result = self.update_group_control(
+            agent_id, platform, daily_limit=limit
+        )
+        return {"daily_limit": result["daily_limit"]}
 
     @staticmethod
     def _platform_config(config: Mapping[str, Any], platform: str) -> dict[str, Any]:
@@ -2079,10 +2281,13 @@ class ChannelsService:
     def _read_bot_token(
         self, profile: Path, platform: str = "zalo_bot", env: str | None = None
     ) -> str | None:
-        """Temporary profile-local token storage; a Control proxy replaces it."""
+        """Read a bot token from this process's Control map, then the ``.env``."""
         key = env or self._bot_token_env(platform)
-        value = str(self.repository.env(profile).get(key) or "").strip()
-        return value or None
+        value = control_channel_credentials.value(Path(profile).name, key)
+        if value:
+            return value
+        stored = str(self.repository.env(profile).get(key) or "").strip()
+        return stored or None
 
     def _bot_token_in_use(
         self, token: str, profile: Path, platform: str = "zalo_bot"
@@ -2118,10 +2323,24 @@ class ChannelsService:
         return False
 
     def _clear_bot_tokens(self, profile: Path, platform: str = "zalo_bot") -> None:
-        """Remove every credential a bot platform stores in the profile."""
-        self.repository.update_env(
-            profile, {item.env: None for item in self._bot_credentials(platform)}
-        )
+        """Remove every credential a bot platform stores for the profile."""
+        envs = {item.env: None for item in self._bot_credentials(platform)}
+        self.repository.update_env(profile, envs)
+        control_channel_credentials.forget(Path(profile).name, platform)
+        client = ChannelCredentialClient()
+        if client.configured() and client.status() not in {
+            "unavailable",
+            "unconfigured",
+        }:
+            try:
+                client.delete(Path(profile).name, platform)
+            except ChannelCredentialError as error:
+                if error.reason not in {"unavailable", "not_configured"}:
+                    raise ServiceError(
+                        "channel credential store is unavailable",
+                        status=503,
+                        code="channel_credential_store_unavailable",
+                    ) from None
 
     def _snapshot_config(self, agent_id: str, profile: Path) -> None:
         path = profile / "config.yaml"
@@ -2304,7 +2523,7 @@ class ChannelsService:
         platform: str = "zalo_bot",
     ) -> dict[str, Any]:
         enabled = bool(self._platform_config(config, platform).get("enabled"))
-        env = self.repository.env(profile)
+        env = self._profile_env(profile)
         entry = get_platform(platform)
         credentials = entry.credentials if entry is not None else ()
         values = {
@@ -3031,6 +3250,18 @@ class ChannelsService:
             config_changed = True
         if self._apply_model_patch(config, platform, body):
             config_changed = True
+        control_updates, env_updates = self._split_control_updates(platform, env_updates)
+        if control_updates and self._write_control_credentials(
+            profile, platform, control_updates
+        ):
+            # The credential now lives in Control only; drop any stale ``.env``
+            # copy while still writing ordinary channel settings locally.
+            env_updates = {
+                **env_updates,
+                **{key: None for key in control_updates},
+            }
+        elif control_updates:
+            env_updates = {**env_updates, **control_updates}
         if not config_changed and not env_updates:
             self._write_channel_owner(profile, binding)
             return self._bot_channel_state(

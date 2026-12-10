@@ -469,6 +469,7 @@ class ConversationRunService:
             payload = dict(body)
             payload["image_paths"] = image_paths
             payload.pop("_agent_maker_principal", None)
+            payload.pop("_channel_connect_principal", None)
             if (
                 signed
                 and not ui_assistance

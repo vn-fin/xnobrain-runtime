@@ -45,6 +45,7 @@ def conversation_profile_scope(profile_dir: Path):
         refresh_profile_plugins(profile_dir)
         refresh_profile_mcp(profile_dir)
         secrets = dict(current_secret_scope() or {})
+        secrets.update(_channel_credentials(profile_dir))
         key = workspace_router_key()
         if key:
             secrets[LLM_ROUTER_KEY_ENV] = key
@@ -55,8 +56,17 @@ def conversation_profile_scope(profile_dir: Path):
             reset_secret_scope(token)
 
 
+def _channel_credentials(profile) -> dict[str, str]:
+    """Return this process's in-memory Control credentials for one profile."""
+    from .control_channel_credentials import values_for_path
+
+    return values_for_path(profile)
+
+
 def _with_workspace_router_key(build, home):
     secrets = dict(build(home) or {})
+    # Control-held channel credentials override a stale profile ``.env`` copy.
+    secrets.update(_channel_credentials(home))
     key = workspace_router_key()
     if key:
         secrets[LLM_ROUTER_KEY_ENV] = key

@@ -72,6 +72,9 @@ def install_code_tools() -> None:
     from tools import code_execution_tool as native
     from tools.registry import registry
 
+    from .credential_guard import install as install_credential_guard
+
+    install_credential_guard()
     with _INSTALL_LOCK:
         if getattr(native.execute_code, "_xnobrain_tool_alias", False):
             return

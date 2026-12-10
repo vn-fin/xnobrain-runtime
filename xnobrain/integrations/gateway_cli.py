@@ -11,11 +11,15 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 from ..runtime_limits import session_timeout_seconds
@@ -25,11 +29,27 @@ from .accounting_context import (
     accounting_enabled,
     inference_accounting,
 )
-from .channel_platforms import group_platform_ids, platform_ids
+from .channel_platforms import get_platform, group_platform_ids, platform_ids
+from .credential_guard import (
+    install as install_credential_guard,
+)
+from .credential_guard import (
+    install_gateway_outbound_redaction,
+    redact_known_values,
+)
+from .llm_router_support import LLM_ROUTER_DEFAULT_MODEL, LLMRouterAPIError
 
 _LOGGER = logging.getLogger(__name__)
 _DELEGATED_PLATFORMS = set(platform_ids())
 _TYPING_INTERVAL_SECONDS = 4.0
+_AUTO_MODEL_TIMEOUT_SECONDS = 30.0
+# One pending Auto/blend decision per turn/thread. The gateway builds its
+# AIAgent after resolving the turn model, so the init hook consumes this before
+# any other agent construction can see it. ContextVars keep concurrent turns
+# from sharing fallback candidates.
+_GATEWAY_ROUTE_FALLBACKS: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar(
+    "gateway_route_fallbacks", default=None
+)
 # The HTTP call must outlive the run's own bounded session timeout. Once the
 # Runtime may have accepted a turn, the gateway never starts a native second
 # turn; a retry with the same provider message ID replays the accepted run.
@@ -74,7 +94,7 @@ _GROUP_SEEN_TIMEOUT_SECONDS = 5.0
 _SILENT_REPLY = "NO_REPLY"
 
 _GROUP_CACHE_LOCK = threading.RLock()
-_GROUP_APPROVED_CACHE: dict[str, tuple[int, int, frozenset[str], int]] = {}
+_GROUP_APPROVED_CACHE: dict[str, tuple[int, int, frozenset[str], int, str]] = {}
 _GROUP_SEEN_LOCK = threading.RLock()
 _GROUP_SEEN_STATE: dict[tuple[str, str, str], float] = {}
 _GROUP_LIMIT_NOTICE_LOCK = threading.RLock()
@@ -115,6 +135,11 @@ class _GatewayIngressRedaction(logging.Filter):
             record.msg = "gateway ingress event redacted"
             record.args = ()
             return True
+        redacted = redact_known_values(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+            message = redacted
         for prefix in _REDACTED_INGRESS_PREFIXES:
             if message.startswith(prefix):
                 record.msg = "gateway ingress event redacted"
@@ -250,17 +275,34 @@ def install_gateway_group_approval() -> None:
             profile_home = _profile_home_for(runner, source)
             platform = _source_platform(source)
             group_id = _group_id(source)
-            if profile_home is not None and _group_is_approved(
-                profile_home, platform, group_id
-            ):
+            if profile_home is not None and _group_is_approved(profile_home, platform, group_id):
+                # Open group access admits every group without writing it, so
+                # remember the ones actually seen for the dashboard.
+                _record_open_group_seen(
+                    profile_home, platform, group_id, _seen_group_name(source)
+                )
                 return True
             if profile_home is not None and group_id:
                 _report_group_seen(runner, source, profile_home, group_id)
             return False
+        if _zalo_bot_dm_is_open(runner, source):
+            return True
         return original(runner, source, *args, **kwargs)
 
     GatewayRunner._is_user_authorized = is_user_authorized
     GatewayRunner._xnobrain_group_approval = True
+
+
+def _zalo_bot_dm_is_open(runner, source) -> bool:
+    """Admit a Zalo Bot DM when the bot's configured dm_policy is "open"."""
+    if _source_platform(source) != "zalo_bot":
+        return False
+    finder = getattr(runner, "_adapter_for_source", None)
+    try:
+        adapter = finder(source) if callable(finder) else None
+    except Exception:
+        adapter = None
+    return adapter is not None and _adapter_dm_policy(adapter, "ZALO_BOT_DM_POLICY") == "open"
 
 
 def _current_profile():
@@ -292,6 +334,362 @@ def _apply_headers(agent, binding, conversation_id, run_id):
             client._custom_headers = {**(client._custom_headers or {}), **headers}
 
 
+def _gateway_model_router():
+    """Return the Runtime Router client used for Auto resolution."""
+    from .llm_router import LLMRouterClient
+
+    return LLMRouterClient()
+
+
+def _run_gateway_router(awaitable):
+    """Await one Router call from Hermes' synchronous resolution paths."""
+
+    async def bounded():
+        return await asyncio.wait_for(awaitable, timeout=_AUTO_MODEL_TIMEOUT_SECONDS)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(bounded())
+
+    # A gateway background task can resolve its model on the event loop. Run
+    # the Router call in a worker so this synchronous method can still return
+    # a concrete model instead of leaving the virtual Auto route in place.
+    values: list = []
+    errors: list[BaseException] = []
+
+    def resolve():
+        try:
+            values.append(asyncio.run(bounded()))
+        except BaseException as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=resolve, name="xnobrain-auto-model", daemon=True)
+    worker.start()
+    worker.join()
+    if errors:
+        raise errors[0]
+    return values[0] if values else None
+
+
+def _record_gateway_route_fallbacks(model, decision):
+    """Remember the route decision's alternates for the next agent construction."""
+    selected = str(model or "").strip()
+    candidates = [
+        str(candidate).strip()
+        for candidate in (decision.get("candidates") if isinstance(decision, Mapping) else []) or []
+        if str(candidate).strip()
+    ]
+    _GATEWAY_ROUTE_FALLBACKS.set(
+        (selected, tuple(candidate for candidate in candidates if candidate != selected))
+    )
+
+
+def _take_gateway_route_fallbacks(model):
+    """Consume this turn's route alternates, only for the selected model."""
+    recorded = _GATEWAY_ROUTE_FALLBACKS.get()
+    _GATEWAY_ROUTE_FALLBACKS.set(None)
+    if recorded is None or recorded[0] != str(model or "").strip():
+        return ()
+    return recorded[1]
+
+
+def _concrete_gateway_model(model):
+    """Resolve Auto or a runtime-owned blend before an inference request."""
+    name = str(model or "").strip()
+    if not name:
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+    if name == LLM_ROUTER_DEFAULT_MODEL:
+        decision = _run_gateway_router(_gateway_model_router().resolve_blend_route(name, ""))
+        selected = str(decision.get("model") or "").strip() if isinstance(decision, Mapping) else ""
+        if not selected:
+            raise LLMRouterAPIError(
+                "no model is available for auto",
+                code="provider_connection_required",
+                status=409,
+            )
+        _record_gateway_route_fallbacks(selected, decision)
+        return selected
+    if "/" in name:
+        # An explicit provider/model must never be looked up as a blend.
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+
+    # Cron's rule: a non-empty name without "/" may be a runtime-owned blend.
+    # resolve_blend_route returns None for anything that is not a saved blend.
+    decision = _run_gateway_router(_gateway_model_router().resolve_blend_route(name, ""))
+    if not isinstance(decision, Mapping):
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+    selected = str(decision.get("model") or "").strip()
+    if not selected:
+        _GATEWAY_ROUTE_FALLBACKS.set(None)
+        return model
+    _record_gateway_route_fallbacks(selected, decision)
+    return selected
+
+
+def _platform_extra_model(config, platform):
+    """Return ``platforms.<platform>.extra.model`` from the gateway config."""
+    platforms = getattr(config, "platforms", None)
+    if not platforms:
+        return ""
+    platform_config = platforms.get(platform)
+    if platform_config is None:
+        platform_config = platforms.get(str(getattr(platform, "value", platform)))
+    if isinstance(platform_config, Mapping):
+        extra = platform_config.get("extra")
+    else:
+        extra = getattr(platform_config, "extra", None)
+    if not isinstance(extra, Mapping):
+        return ""
+    return str(extra.get("model") or "").strip()
+
+
+def _gateway_platform_secret(name: str) -> str | None:
+    """Read one channel credential from memory, then Hermes' profile scope."""
+    from .control_channel_credentials import value
+
+    try:
+        profile = _current_profile()
+    except Exception:
+        profile = None
+    if profile is not None:
+        found = value(Path(profile).name, name)
+        if found:
+            return found
+    try:
+        from gateway.config import _getenv
+    except Exception:
+        return os.environ.get(name)
+    try:
+        return _getenv(name)
+    except Exception:
+        return os.environ.get(name)
+
+
+def _required_platform_credentials(platform):
+    """Return the required credential descriptors for one gateway platform."""
+    entry = get_platform(getattr(platform, "value", platform))
+    if entry is None:
+        return ()
+    return entry.required_credentials
+
+
+def apply_gateway_platform_credential_gate(config, secret=None):
+    """Treat enabled platforms with missing required credentials as unconfigured.
+
+    Only this process's in-memory gateway config changes. The persisted channel
+    config keeps ``enabled: true`` so the API/UI can keep reporting the channel
+    as enabled with a ``needs_token`` state and the operator can restore it.
+    """
+    lookup = secret or _gateway_platform_secret
+    platforms = getattr(config, "platforms", None)
+    if not isinstance(platforms, Mapping):
+        return config
+    skipped: list[str] = []
+    for platform, platform_config in platforms.items():
+        if not getattr(platform_config, "enabled", False):
+            continue
+        required = _required_platform_credentials(platform)
+        if not required:
+            continue
+        if any(not str(lookup(item.env) or "").strip() for item in required):
+            platform_config.enabled = False
+            skipped.append(str(getattr(platform, "value", platform)))
+    if skipped:
+        _LOGGER.info(
+            "Gateway skips channel platform(s) without required credentials: %s",
+            ", ".join(sorted(skipped)),
+        )
+    return config
+
+
+_GATEWAY_CREDENTIAL_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+_GATEWAY_CREDENTIAL_RETRY_BUDGET_SECONDS = 19.0
+
+
+def sync_gateway_channel_credentials(
+    *, migrate: bool = False, retry: bool = False
+) -> dict:
+    """Fetch Control credentials and expose root-profile values to Hermes.
+
+    Runs before Hermes loads gateway config or creates platform adapters. When
+    Control is unreachable it retries briefly, then the existing platform
+    credential gate starts without the unavailable platforms.
+    """
+    from .control_channel_credentials import (
+        apply_root_environment,
+        sync_channel_credentials,
+    )
+
+    delays = _GATEWAY_CREDENTIAL_RETRY_DELAYS if retry else ()
+    started = time.monotonic()
+    result: dict = {}
+    for index in range(len(delays) + 1):
+        result = sync_channel_credentials(migrate=migrate and index == 0)
+        status = str(result.get("status") or "")
+        if not result.get("configured") or status == "available":
+            break
+        if status != "error" or index >= len(delays):
+            break
+        delay = delays[index]
+        if time.monotonic() - started + delay >= _GATEWAY_CREDENTIAL_RETRY_BUDGET_SECONDS:
+            break
+        time.sleep(delay)
+    applied = apply_root_environment()
+    status = str(result.get("status") or "")
+    if status == "available":
+        count = int(result.get("credentials") or 0)
+        _LOGGER.info(
+            "Gateway channel credentials ready: %d credential(s), %d root env",
+            count,
+            applied,
+            extra={
+                "event": "gateway_channel_credentials_ready",
+                "credentials": count,
+                "root_environment": applied,
+            },
+        )
+    elif status == "unconfigured":
+        _LOGGER.info(
+            "Gateway channel credential store is not configured",
+            extra={"event": "gateway_channel_credentials_unconfigured"},
+        )
+    else:
+        # Stable reason and counts only; never a URL, body, or secret.
+        _LOGGER.warning(
+            "Gateway starts without Control channel credentials",
+            extra={
+                "event": "gateway_channel_credentials_unavailable",
+                "reason": status,
+                "root_environment": applied,
+            },
+        )
+    return {**result, "root_environment": applied}
+
+
+def _refresh_channel_credentials(*, migrate: bool = False, retry: bool = False) -> None:
+    """Refresh credentials in this process; safe to call from any thread."""
+    try:
+        sync_gateway_channel_credentials(migrate=migrate, retry=retry)
+    except Exception:
+        # No URL, identity, body, or secret is ever logged.
+        _LOGGER.warning("Channel credential refresh failed", exc_info=False)
+
+
+def install_channel_credential_refresh() -> None:
+    """Refresh before a Hermes restart and allow a manual SIGUSR1 refresh."""
+    if hasattr(signal, "SIGUSR1"):
+        previous = signal.getsignal(signal.SIGUSR1)
+
+        def refresh_on_signal(signum, frame):
+            _refresh_channel_credentials()
+            if callable(previous):
+                previous(signum, frame)
+
+        try:
+            signal.signal(signal.SIGUSR1, refresh_on_signal)
+        except (OSError, ValueError):
+            pass
+
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:
+        return
+    original = GatewayRunner.request_restart
+    if getattr(original, "_xnobrain_channel_credentials", False):
+        return
+
+    def request_restart(self, *args, **kwargs):
+        # Refresh first so the next config load sees the latest credentials;
+        # the restarted process also re-fetches before its own first load.
+        _refresh_channel_credentials()
+        return original(self, *args, **kwargs)
+
+    request_restart._xnobrain_channel_credentials = True
+    request_restart._xnobrain_original = original
+    GatewayRunner.request_restart = request_restart
+
+
+def install_gateway_platform_credential_gate() -> None:
+    """Gate every loaded gateway config, including multiplexed profile reloads."""
+    from gateway import config as gateway_config
+    from gateway import run as gateway_run
+
+    current = gateway_config.load_gateway_config
+    if getattr(current, "_xnobrain_platform_credential_gate", False):
+        return
+
+    def guarded_load_gateway_config(*args, **kwargs):
+        config = current(*args, **kwargs)
+        try:
+            return apply_gateway_platform_credential_gate(config)
+        except Exception:
+            _LOGGER.warning("Gateway channel credential gate failed", exc_info=True)
+            return config
+
+    guarded_load_gateway_config._xnobrain_platform_credential_gate = True
+    gateway_config.load_gateway_config = guarded_load_gateway_config
+    if getattr(gateway_run, "load_gateway_config", None) is current:
+        gateway_run.load_gateway_config = guarded_load_gateway_config
+
+
+def _channel_model_override(config, platform):
+    """Use a saved per-platform model as the channel's default override."""
+    model = _platform_extra_model(config, platform)
+    if not model:
+        return None
+    from gateway.config import ChannelOverride
+
+    return ChannelOverride(model=model)
+
+
+def install_gateway_model_resolution():
+    """Resolve Auto and saved platform models before Hermes calls a provider."""
+    try:
+        from gateway import run as gateway_run
+    except Exception:
+        _LOGGER.warning("gateway model resolution unavailable: gateway import failed")
+        return
+    runner = getattr(gateway_run, "GatewayRunner", None)
+    if runner is None or getattr(runner, "_xnobrain_model_resolution", False):
+        return
+
+    original_override = getattr(gateway_run, "_get_channel_override", None)
+    if callable(original_override):
+
+        def channel_override(config, platform, chat_id, *, thread_id=None, parent_id=None):
+            override = original_override(
+                config, platform, chat_id, thread_id=thread_id, parent_id=parent_id
+            )
+            if override is not None:
+                return override
+            return _channel_model_override(config, platform)
+
+        gateway_run._get_channel_override = channel_override
+
+    original_runtime = getattr(runner, "_resolve_session_agent_runtime", None)
+    if callable(original_runtime):
+
+        def resolve_session_agent_runtime(runner_instance, *args, **kwargs):
+            model, runtime_kwargs = original_runtime(runner_instance, *args, **kwargs)
+            return _concrete_gateway_model(model), runtime_kwargs
+
+        runner._resolve_session_agent_runtime = resolve_session_agent_runtime
+
+    original_channel = getattr(runner, "_resolve_model_for_channel", None)
+    if callable(original_channel):
+
+        def resolve_model_for_channel(runner_instance, *args, **kwargs):
+            return _concrete_gateway_model(original_channel(runner_instance, *args, **kwargs))
+
+        runner._resolve_model_for_channel = resolve_model_for_channel
+
+    runner._xnobrain_model_resolution = True
+
+
 def install_gateway_turns():
     """Attach profile identity and accounting to every native agent turn."""
     from run_agent import AIAgent
@@ -313,6 +711,24 @@ def install_gateway_turns():
                 provider="custom:xnobrain",
             )
         original_init(agent, *args, **kwargs)
+        fallback_models = _take_gateway_route_fallbacks(
+            kwargs.get("model") or getattr(agent, "model", "")
+        )
+        if fallback_models:
+            # Auto or a runtime-owned blend resolved to one candidate; keep the
+            # others as Hermes native fallbacks, exactly as chat and cron do.
+            from .conversation_runner import ConversationRunnerMixin
+
+            if binding is None:
+                ConversationRunnerMixin._install_provider_runtime_request_guard(agent)
+            ConversationRunnerMixin._install_model_fallbacks(
+                agent, {"model_fallbacks": list(fallback_models)}
+            )
+            # A route fallback is the expected behavior of Auto or a blend, so
+            # the chat never gets Hermes' "Switched to fallback model" notice.
+            agent._emit_pending_fallback_notice = lambda: setattr(
+                agent, "_pending_fallback_notice", None
+            )
         if binding is None:
             return
 
@@ -354,6 +770,87 @@ def install_gateway_turns():
     AIAgent.__init__ = initialize
     AIAgent.run_conversation = run
     AIAgent._xnobrain_gateway_attribution = True
+
+
+def _gateway_session_key_profile(store, session_key: str) -> str | None:
+    """Decode a gateway session key's profile with Hermes' own helper.
+
+    Upstream exposes ``SessionStore._profile_from_session_key``; the local copy
+    keeps isolation working if a future Hermes moves or drops that helper.
+    """
+    decoder = getattr(store, "_profile_from_session_key", None)
+    if callable(decoder):
+        return decoder(session_key)
+    parts = str(session_key or "").split(":")
+    if not parts or parts[0] != "agent":
+        return None
+    namespace = parts[1] if len(parts) > 1 and parts[1] else "main"
+    return "default" if namespace == "main" else namespace
+
+
+def install_gateway_session_profile_isolation() -> None:
+    """Keep a multiplexed profile from recovering another profile's session.
+
+    Multiplexed profiles share one ``state.db``. When a new session key has no
+    routing entry, Hermes falls back to the latest row for the platform peer
+    and, while multiplexing, allows any recovered row. A Telegram DM chat id is
+    the user id for every bot in the workspace, so that fallback can hand the
+    root agent's transcript to a channel bot profile. Narrow the guard to the
+    requested profile while multiplexing; without multiplex, defer to upstream.
+    """
+    try:
+        from gateway import session as gateway_session
+    except Exception:
+        _LOGGER.warning(
+            "gateway session profile isolation unavailable: gateway import failed"
+        )
+        return
+    store = getattr(gateway_session, "SessionStore", None)
+    original = getattr(store, "_recovered_row_allowed_for_active_profile", None)
+    if not callable(original):
+        _LOGGER.warning(
+            "gateway session profile isolation unavailable: "
+            "SessionStore._recovered_row_allowed_for_active_profile missing"
+        )
+        return
+    if getattr(original, "_xnobrain_profile_isolation", False):
+        return
+    if not callable(getattr(store, "_profile_from_session_key", None)):
+        _LOGGER.warning(
+            "gateway session profile isolation: SessionStore._profile_from_session_key "
+            "missing; decoding session-key profiles locally"
+        )
+
+    def recovered_row_allowed_for_active_profile(
+        store_instance, *, requested_session_key: str, recovered: dict
+    ) -> bool:
+        if not getattr(store_instance.config, "multiplex_profiles", False):
+            return original(
+                store_instance,
+                requested_session_key=requested_session_key,
+                recovered=recovered,
+            )
+        recovered_key = str(recovered.get("session_key") or "")
+        if recovered_key == requested_session_key:
+            return True
+        requested_profile = _gateway_session_key_profile(
+            store_instance, requested_session_key
+        )
+        recovered_profile = (
+            _gateway_session_key_profile(store_instance, recovered_key)
+            if recovered_key
+            else None
+        )
+        if recovered_profile is None:
+            # Legacy rows carry no profile namespace; they belong to main only.
+            return requested_profile == "default"
+        return recovered_profile == requested_profile
+
+    recovered_row_allowed_for_active_profile._xnobrain_profile_isolation = True
+    recovered_row_allowed_for_active_profile._xnobrain_original = original
+    store._recovered_row_allowed_for_active_profile = (
+        recovered_row_allowed_for_active_profile
+    )
 
 
 def _env_enabled(name: str) -> bool:
@@ -472,9 +969,7 @@ def install_gateway_discord_access() -> None:
         )
         if allowed:
             return True
-        return _discord_wrapper_allows(
-            self, is_dm=bool(is_dm), channel_ids=channel_ids
-        )
+        return _discord_wrapper_allows(self, is_dm=bool(is_dm), channel_ids=channel_ids)
 
     DiscordAdapter._is_allowed_user = is_allowed_user
     DiscordAdapter._xnobrain_access_wrapper = True
@@ -491,19 +986,81 @@ def install_gateway_zalo_bot_open_access() -> None:
     try:
         from plugins.platforms.zalo_bot.adapter import ZaloAdapter
     except Exception:
-        _LOGGER.warning("gateway Zalo Bot open-access wrapper unavailable: import failed")
+        ZaloAdapter = None
+    if ZaloAdapter is not None:
+        _wrap_zalo_bot_open_access(ZaloAdapter)
+    # The plugin loader imports the adapter again under its own module name
+    # (hermes_plugins.zalo_bot__<hash>.adapter), so that class is a different
+    # object. Wrap whatever class the gateway actually instantiates.
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:
+        _LOGGER.warning("gateway Zalo Bot open-access wrapper unavailable: gateway import failed")
         return
-    if getattr(ZaloAdapter, "_xnobrain_open_access_wrapper", False):
+    if getattr(GatewayRunner, "_xnobrain_zalo_open_access", False):
         return
-    original = ZaloAdapter._passes_allowlist
+    original_create = GatewayRunner._create_adapter
+
+    def create_adapter(runner, *args, **kwargs):
+        adapter = original_create(runner, *args, **kwargs)
+        cls = type(adapter)
+        if cls.__name__ == "ZaloAdapter" and callable(getattr(cls, "_passes_allowlist", None)):
+            _wrap_zalo_bot_open_access(cls)
+            # The adapter coerces "open" to "disabled" and drops every DM before
+            # _passes_allowlist runs. "pairing" with no allowlist forwards the
+            # DM; the gateway authorization wrapper then admits it as open.
+            if (
+                _adapter_dm_policy(adapter, "ZALO_BOT_DM_POLICY") == "open"
+                and getattr(adapter, "dm_policy", "") == "disabled"
+            ):
+                adapter.dm_policy = "pairing"
+                adapter._dm_policy = "pairing"
+        return adapter
+
+    GatewayRunner._create_adapter = create_adapter
+    GatewayRunner._xnobrain_zalo_open_access = True
+
+
+def _wrap_zalo_bot_open_access(adapter_class) -> None:
+    """Relax only open-policy DM rejections on one Zalo Bot adapter class."""
+    if getattr(adapter_class, "_xnobrain_open_access_wrapper", False):
+        return
+    original = adapter_class._passes_allowlist
 
     def passes_allowlist(self, user_id):
         if original(self, user_id):
             return True
         return _adapter_dm_policy(self, "ZALO_BOT_DM_POLICY") == "open"
 
-    ZaloAdapter._passes_allowlist = passes_allowlist
-    ZaloAdapter._xnobrain_open_access_wrapper = True
+    adapter_class._passes_allowlist = passes_allowlist
+
+    # Bot history (the source of a channel bot's Activity) is stored only for
+    # paired DMs and listed groups. Under open access nobody pairs and groups
+    # are not listed, so treat open DMs and open groups as in scope.
+    original_history = getattr(adapter_class, "_dm_history_allowed", None)
+    if callable(original_history):
+
+        def dm_history_allowed(self, user_id):
+            if original_history(self, user_id):
+                return True
+            return _adapter_dm_policy(self, "ZALO_BOT_DM_POLICY") == "open"
+
+        adapter_class._dm_history_allowed = dm_history_allowed
+
+    original_group = getattr(adapter_class, "_group_is_approved", None)
+    if callable(original_group):
+
+        def group_is_approved(self, chat_id):
+            if original_group(self, chat_id):
+                return True
+            try:
+                home = self._resolve_state_home()
+            except Exception:
+                home = None
+            return home is not None and _group_is_approved(Path(home), "zalo_bot", str(chat_id or ""))
+
+        adapter_class._group_is_approved = group_is_approved
+    adapter_class._xnobrain_open_access_wrapper = True
 
 
 def _group_intake_policy(adapter) -> str:
@@ -517,9 +1074,7 @@ def _group_intake_policy(adapter) -> str:
     return str(policy or "").strip().lower()
 
 
-def _install_adapter_group_wrapper(
-    adapter_class, method_name: str = "_is_group_allowed"
-) -> None:
+def _install_adapter_group_wrapper(adapter_class, method_name: str = "_is_group_allowed") -> None:
     """Admit groups the adapter would drop before Runtime group approval.
 
     The wrapper keeps ``group_policy: disabled`` exactly disabled. Every other
@@ -623,6 +1178,77 @@ def _install_feishu_group_intake_wrapper() -> None:
     FeishuAdapter._xnobrain_group_intake_wrapper = True
 
 
+def _active_profile_system_prompt():
+    """The active multiplexed profile's config prompt, or None outside one."""
+    try:
+        from hermes_constants import get_hermes_home_override
+    except Exception:
+        return None
+    home = get_hermes_home_override()
+    if not home:
+        return None
+    process_home = os.environ.get("HERMES_HOME", "").strip()
+    if process_home and Path(process_home).resolve() == Path(home).resolve():
+        return None
+    path = Path(home) / "config.yaml"
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    stamp = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _PROFILE_PROMPT_CACHE.get(stamp[0])
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        import yaml
+        from hermes_cli.config import resolve_ephemeral_system_prompt_from_config
+
+        with path.open("r", encoding="utf-8") as file:
+            config = yaml.safe_load(file) or {}
+        prompt = resolve_ephemeral_system_prompt_from_config(config) or ""
+    except Exception:
+        _LOGGER.warning("gateway profile prompt unreadable")
+        return None
+    _PROFILE_PROMPT_CACHE[stamp[0]] = (stamp, prompt)
+    return prompt
+
+
+_PROFILE_PROMPT_CACHE: dict = {}
+
+
+def install_gateway_profile_system_prompt() -> None:
+    """Apply each profile's own agent.system_prompt in a multiplexed gateway.
+
+    GatewayRunner loads the ephemeral prompt once from the root config, so a
+    profile's prompt (a channel bot's instructions) is otherwise ignored. A
+    per-channel override still wins.
+    """
+    try:
+        from gateway.run import GatewayRunner
+    except Exception:
+        _LOGGER.warning("gateway profile prompt unavailable: gateway import failed")
+        return
+    if getattr(GatewayRunner, "_xnobrain_profile_prompt", False):
+        return
+    original = getattr(GatewayRunner, "_get_system_prompt_for_channel", None)
+    if not callable(original):
+        _LOGGER.warning("gateway profile prompt unavailable: prompt hook missing")
+        return
+
+    def get_system_prompt_for_channel(runner, *args, **kwargs):
+        prompt = original(runner, *args, **kwargs)
+        profile_prompt = _active_profile_system_prompt()
+        if profile_prompt is None:
+            return prompt
+        root_prompt = getattr(runner, "_ephemeral_system_prompt", None) or ""
+        if prompt and prompt != root_prompt:
+            return prompt
+        return profile_prompt
+
+    GatewayRunner._get_system_prompt_for_channel = get_system_prompt_for_channel
+    GatewayRunner._xnobrain_profile_prompt = True
+
+
 def install_gateway_group_intake_access() -> None:
     """Unblock WeCom, QQ Bot, Yuanbao, and Feishu groups for owner approval.
 
@@ -656,30 +1282,33 @@ def _group_limit(value) -> int:
     return limit
 
 
-def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str], int]:
-    """Return (approved group IDs, daily limit) for one platform.
+def _read_group_state(
+    profile_home: Path, platform: str
+) -> tuple[frozenset[str], int, str]:
+    """Return (approved group IDs, daily limit, group access) for one platform.
 
     The cache is keyed by file path and platform, so a ``zalo_bot`` entry never
     authorizes the same ID on ``zalo``. Any read or parse failure fails closed:
-    no group is approved and the default limit is used.
+    no group is approved, the default limit is used, and access is ``approval``.
     """
     path = _group_state_path(profile_home)
     try:
         if path.is_symlink():
-            return frozenset(), _GROUP_DEFAULT_LIMIT
+            return frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
         stat = path.stat()
     except FileNotFoundError:
-        return frozenset(), _GROUP_DEFAULT_LIMIT
+        return frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
     except OSError:
-        return frozenset(), _GROUP_DEFAULT_LIMIT
+        return frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
     key = f"{path}\0{platform}"
     stamp = (int(stat.st_mtime_ns), int(stat.st_size))
     with _GROUP_CACHE_LOCK:
         cached = _GROUP_APPROVED_CACHE.get(key)
         if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
-            return cached[2], cached[3]
+            return cached[2], cached[3], cached[4]
     approved: frozenset[str] = frozenset()
     limit = _GROUP_DEFAULT_LIMIT
+    access = "approval"
     try:
         with path.open("r", encoding="utf-8") as file:
             value = json.load(file)
@@ -687,6 +1316,9 @@ def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str]
         record = platforms.get(platform) if isinstance(platforms, dict) else None
         if isinstance(record, dict):
             limit = _group_limit(record.get("daily_limit"))
+            access = str(record.get("group_access") or "approval").strip().lower()
+            if access not in {"approval", "open"}:
+                access = "approval"
             groups = record.get("groups")
             if isinstance(groups, dict):
                 approved = frozenset(
@@ -695,17 +1327,107 @@ def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str]
                     if isinstance(entry, dict) and entry.get("status") == "approved"
                 )
     except Exception:
-        approved, limit = frozenset(), _GROUP_DEFAULT_LIMIT
+        approved, limit, access = frozenset(), _GROUP_DEFAULT_LIMIT, "approval"
     with _GROUP_CACHE_LOCK:
-        _GROUP_APPROVED_CACHE[key] = (stamp[0], stamp[1], approved, limit)
-    return approved, limit
+        _GROUP_APPROVED_CACHE[key] = (stamp[0], stamp[1], approved, limit, access)
+    return approved, limit, access
 
 
 def _group_is_approved(profile_home: Path, platform: str, group_id: str) -> bool:
     if not group_id:
         return False
-    approved, _ = _read_group_state(profile_home, platform)
-    return group_id in approved
+    approved, _, access = _read_group_state(profile_home, platform)
+    return access == "open" or group_id in approved
+
+
+_GROUP_OPEN_RECORD_STATE: dict[tuple[str, str, str], float] = {}
+
+
+def _seen_group_name(source) -> str:
+    """Return the group title an event source carries, when it carries one."""
+    platform = _source_platform(source)
+    if platform in {"zalo", "telegram"}:
+        return " ".join(str(getattr(source, "chat_name", "") or "").split())[:100]
+    if platform == "discord":
+        server = str(getattr(source, "chat_name", "") or "").split(" / ", 1)[0]
+        return " ".join(server.split())[:100]
+    return ""
+
+
+def _record_open_group_seen(
+    profile_home: Path, platform: str, group_id: str, group_name: str = ""
+) -> None:
+    """Store a group admitted by open access so the dashboard can list it.
+
+    Best effort: a read, parse, or write failure leaves the message flow alone.
+    """
+    try:
+        if not group_id:
+            return
+        key = (str(profile_home), platform, group_id)
+        now = time.monotonic()
+        with _GROUP_SEEN_LOCK:
+            previous = _GROUP_OPEN_RECORD_STATE.get(key)
+            if previous is not None and now - previous < _GROUP_SEEN_REPORT_SECONDS:
+                return
+            _GROUP_OPEN_RECORD_STATE[key] = now
+        path = _group_state_path(profile_home)
+        if path.is_symlink():
+            return
+        try:
+            with path.open("r", encoding="utf-8") as file:
+                value = json.load(file)
+        except (OSError, ValueError):
+            value = {}
+        platforms = value.get("platforms") if isinstance(value, dict) else None
+        if not isinstance(platforms, dict):
+            platforms = {}
+            value = {"schema_version": 1, "platforms": platforms}
+        record = platforms.get(platform)
+        if not isinstance(record, dict):
+            record = {
+                "daily_limit": _GROUP_DEFAULT_LIMIT,
+                "group_access": "open",
+                "groups": {},
+            }
+            platforms[platform] = record
+        if str(record.get("group_access") or "approval").strip().lower() != "open":
+            return
+        groups = record.get("groups")
+        if not isinstance(groups, dict):
+            groups = {}
+            record["groups"] = groups
+        timestamp = time.time()
+        entry = groups.get(group_id)
+        if isinstance(entry, dict):
+            entry["last_seen"] = timestamp
+            if group_name:
+                entry["name"] = group_name
+        else:
+            groups[group_id] = {
+                "status": "approved",
+                "name": group_name,
+                "last_sender_name": "",
+                "first_seen": timestamp,
+                "last_seen": timestamp,
+                "approved_at": timestamp,
+            }
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor, temporary = tempfile.mkstemp(
+            dir=str(path.parent), prefix=".groups-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                json.dump(value, file, ensure_ascii=False, sort_keys=True)
+                file.flush()
+                os.fsync(file.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        except Exception:
+            with suppress(OSError):
+                os.unlink(temporary)
+    except Exception as error:
+        _LOGGER.debug("group record unavailable: %s", type(error).__name__)
 
 
 def _source_chat_type(source) -> str:
@@ -772,9 +1494,7 @@ async def _post_group_seen(_runner, source, profile_home: Path, group_id: str) -
         }
         if group_name:
             payload["group_name"] = group_name
-        sender_name = " ".join(
-            str(getattr(source, "user_name", "") or "").split()
-        )[:100]
+        sender_name = " ".join(str(getattr(source, "user_name", "") or "").split())[:100]
         if sender_name:
             payload["sender_name"] = sender_name
         import httpx
@@ -807,9 +1527,7 @@ def _report_group_seen(runner, source, profile_home: Path, group_id: str) -> Non
     loop.create_task(_post_group_seen(runner, source, profile_home, group_id))
 
 
-def _group_limit_notice(
-    profile_home: Path, platform: str, group_id: str, sender_id: str
-) -> str:
+def _group_limit_notice(profile_home: Path, platform: str, group_id: str, sender_id: str) -> str:
     """Return the bilingual limit notice, at most once per sender per window."""
     key = (str(profile_home), platform, group_id, sender_id)
     now = time.monotonic()
@@ -820,7 +1538,7 @@ def _group_limit_notice(
         if key in _GROUP_LIMIT_NOTICE_STATE:
             return ""
         _GROUP_LIMIT_NOTICE_STATE[key] = now
-    _, limit = _read_group_state(profile_home, platform)
+    _, limit, _ = _read_group_state(profile_home, platform)
     return _GROUP_LIMIT_TEXT.format(limit=limit or _GROUP_DEFAULT_LIMIT)
 
 
@@ -1089,6 +1807,13 @@ def install_runtime_channel_delegation() -> None:
 
 
 def main():
+    # Must run before Hermes imports config or creates platform adapters: the
+    # root profile's tokens are read from the process environment at that time.
+    try:
+        sync_gateway_channel_credentials(migrate=True, retry=True)
+    except Exception:
+        _LOGGER.warning("Gateway channel credential startup failed", exc_info=False)
+
     from .conversation_credentials import install_workspace_router_key_scope
 
     try:
@@ -1106,17 +1831,24 @@ def main():
         # Applied before config load so the gateway's own startup scope and
         # every multiplexed per-turn scope see the workspace Router key.
         install_workspace_router_key_scope()
+        install_credential_guard()
+        install_channel_credential_refresh()
+        install_gateway_platform_credential_gate()
         install_gateway_log_redaction()
         install_gateway_pairing_messages()
+        install_gateway_outbound_redaction()
         install_gateway_group_approval()
         install_gateway_discord_access()
         install_gateway_zalo_bot_open_access()
+        install_gateway_profile_system_prompt()
         install_gateway_group_intake_access()
         install_gateway_operator_notice_filter()
         from .hermes_pairings import install_gateway_pairing_locking
 
         install_gateway_pairing_locking()
         install_gateway_turns()
+        install_gateway_model_resolution()
+        install_gateway_session_profile_isolation()
         install_runtime_channel_delegation()
         enforce(manager)
 
