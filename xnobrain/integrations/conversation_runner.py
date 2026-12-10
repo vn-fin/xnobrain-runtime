@@ -201,7 +201,9 @@ class ConversationRunnerMixin:
                         [
                             sys.executable,
                             *WORKER_CLI_ARGV,
-                            *prepared["command"][1:-2],
+                            # Keep the message flag (-z, or --query after
+                            # `chat`); the worker reads its value from stdin.
+                            *prepared["command"][1:-1],
                             "--xnobrain-input-stdin",
                         ],
                         engine=str(prepared.get("engine") or "xnobrain"),

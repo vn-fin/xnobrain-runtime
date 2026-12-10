@@ -73,7 +73,11 @@ def main():
         message = sys.stdin.buffer.read(1024 * 1024 + 1)
         if len(message) > 1024 * 1024 or not message:
             raise ValueError("invalid worker input")
-        sys.argv.extend(["-z", message.decode("utf-8")])
+        # The caller ends argv with the flag that takes the message: -z for
+        # one-shot runs, --query for `chat --quiet` conversation turns.
+        if sys.argv[-1] not in ("-z", "--query"):
+            raise ValueError("invalid worker input")
+        sys.argv.append(message.decode("utf-8"))
 
     # Importing the pinned main applies any -p/--profile/sticky selector before
     # the worker creates a plugin manager.

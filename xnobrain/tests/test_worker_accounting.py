@@ -191,13 +191,68 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("run()", argv[2])
         self.assertNotIn("-m", argv)
         self.assertNotIn("sensitive", str(call.args))
-        self.assertIn("--xnobrain-input-stdin", argv)
+        self.assertEqual(argv[-2:], ["-z", "--xnobrain-input-stdin"])
         self.assertEqual(call.kwargs["input_bytes"], prepared["message"].encode())
         self.assertEqual(len(contexts), 2)
         self.assertEqual(contexts[0], contexts[1])
         self.assertEqual(contexts[0]["headers"]["X-GoRouter-Agent-Id"], "a")
         self.assertEqual(contexts[0]["headers"]["X-GoRouter-Parent-Run-Id"], "team")
         self.assertIsNone(current_accounting())
+
+    async def test_conversation_turn_keeps_query_flag_for_stdin_input(self):
+        from xnobrain.integrations.hermes import AgentManager
+
+        prepared = {
+            "model": "provider/model",
+            "name": "a",
+            "profile_dir": Path("/tmp"),
+            "conversation_id": "c",
+            "command": ["hermes", "--resume", "c", "chat", "--quiet", "--query", "secret"],
+            "message": "secret",
+            "timeout_seconds": 30,
+        }
+        manager = object.__new__(AgentManager)
+        manager._prepare_chat_command = Mock(return_value=prepared)
+        manager._resolve_prepared_smart_route = AsyncMock()
+        manager._latest_session_ids = Mock(return_value=[])
+        manager._session = Mock(return_value=None)
+        manager._mark_agent_active = Mock()
+        manager._mark_agent_idle = Mock()
+        manager._workspace_dir = Mock(return_value=Path("/tmp"))
+        manager._run_profile_command = AsyncMock(
+            return_value={"exit_code": 0, "stdout": "ok", "stderr": ""}
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "RUNTIME_ACCOUNTING_MODE": "router",
+                "RUNTIME_LLM_API_KEY": "synthetic",
+                "RUNTIME_LLM_API_KEY_FILE": "",
+            },
+        ):
+            await manager.chat("a", {"parent_run_id": "team"})
+        argv = manager._run_profile_command.call_args.args[1]
+        self.assertEqual(argv[-4:], ["chat", "--quiet", "--query", "--xnobrain-input-stdin"])
+        self.assertNotIn("-z", argv)
+        self.assertNotIn("secret", argv)
+
+    def test_worker_stdin_input_fills_the_trailing_message_flag(self):
+        import io
+
+        from xnobrain.integrations import worker_cli
+
+        for flag in ("-z", "--query"):
+            argv = ["-c", "chat", "--quiet", flag, "--xnobrain-input-stdin"]
+            stdin = Mock(buffer=io.BytesIO(b"hello"))
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(sys, "stdin", stdin),
+                patch.dict(sys.modules, {"hermes_cli.main": Mock()}),
+                patch("hermes_cli.plugins.get_plugin_manager", side_effect=StopIteration),
+            ):
+                with self.assertRaises(StopIteration):
+                    worker_cli.main()
+                self.assertEqual(sys.argv[-2:], [flag, "hello"])
 
     async def test_root_alias_dispatches_without_legacy_named_directory(self):
         from hermes_cli import profiles
