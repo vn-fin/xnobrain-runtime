@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ _ALLOWED_LAYOUTS = {
 
 # Phases before any candidate/source step; later phases need recovery.
 _ABORTABLE_PHASES = frozenset({"draining", "drained"})
+_SOFT_DRAIN_TTL_SECONDS = 300.0
 
 
 class RuntimeUpdateService:
@@ -59,14 +61,33 @@ class RuntimeUpdateService:
         )
         self._lock = asyncio.Lock()
         self._condition = asyncio.Condition()
+        self._soft_drained = False
+        self._soft_drain_expires_at: float | None = None
+        self._soft_drain_ttl_seconds = _SOFT_DRAIN_TTL_SECONDS
         self._maintenance = self.repository.maintenance()
         if self._maintenance.get("dispatch_paused"):
             self.platform.organization_connector.dispatch_paused = True
         self._active_organization_commands: set[str] = set()
 
+    def _is_soft_drained(self) -> bool:
+        if not self._soft_drained:
+            return False
+        if (
+            self._soft_drain_expires_at is not None
+            and time.monotonic() >= self._soft_drain_expires_at
+        ):
+            self._soft_drained = False
+            self._soft_drain_expires_at = None
+            persisted_paused = bool(self.repository.maintenance().get("dispatch_paused"))
+            self.platform.organization_connector.dispatch_paused = persisted_paused
+            return False
+        return True
+
     @property
     def dispatch_paused(self) -> bool:
-        return bool(self.repository.maintenance().get("dispatch_paused"))
+        return self._is_soft_drained() or bool(
+            self.repository.maintenance().get("dispatch_paused")
+        )
 
     def require_dispatch(self, *, storage_growth: bool = True) -> None:
         if storage_growth:
@@ -74,10 +95,70 @@ class RuntimeUpdateService:
 
             require_storage_growth()
         self.platform.repository.storage_mount.check()
+        if self._is_soft_drained():
+            raise ServiceError(
+                "Runtime is draining for container rollout",
+                status=503,
+                code="runtime_rollout_draining",
+            )
         try:
             require_admission(self.platform.repository.data_dir)
         except StoreError as error:
             raise ServiceError(str(error), status=error.status, code=error.code) from error
+
+    async def soft_drain(self, *, update_token: str | None = None) -> dict[str, Any]:
+        """Pause new work in memory for immutable container rebuild if idle."""
+        self._authorize(update_token)
+        async with self._lock:
+            was_drained = self._is_soft_drained()
+            prev_expires_at = self._soft_drain_expires_at
+            prev_connector_paused = bool(
+                getattr(self.platform.organization_connector, "dispatch_paused", False)
+            )
+            # Close the admission gate before inspecting active work so no new
+            # request can slip in between the count check and setting the gate.
+            self._soft_drained = True
+            self._soft_drain_expires_at = time.monotonic() + self._soft_drain_ttl_seconds
+            self.platform.organization_connector.dispatch_paused = True
+            try:
+                counts = self._active_counts(include_leases=True, business_only=True)
+            except Exception:
+                self._soft_drained = was_drained
+                self._soft_drain_expires_at = prev_expires_at
+                self.platform.organization_connector.dispatch_paused = prev_connector_paused
+                raise
+            active = int(counts.get("total", 0))
+            if active > 0:
+                self._soft_drained = was_drained
+                self._soft_drain_expires_at = prev_expires_at
+                self.platform.organization_connector.dispatch_paused = prev_connector_paused
+                return {
+                    "drained": False,
+                    "busy": True,
+                    "active_tasks": active,
+                    "counts": counts,
+                    "dispatch_paused": self.dispatch_paused,
+                }
+            return {
+                "drained": True,
+                "busy": False,
+                "active_tasks": 0,
+                "counts": counts,
+                "dispatch_paused": True,
+            }
+
+    async def soft_resume(self, *, update_token: str | None = None) -> dict[str, Any]:
+        """Release an in-memory soft drain gate."""
+        self._authorize(update_token)
+        async with self._lock:
+            self._soft_drained = False
+            self._soft_drain_expires_at = None
+            persisted_paused = bool(self.repository.maintenance().get("dispatch_paused"))
+            self.platform.organization_connector.dispatch_paused = persisted_paused
+            return {
+                "resumed": True,
+                "dispatch_paused": persisted_paused,
+            }
 
     def register_organization_command(self, command_id: str) -> None:
         self.require_dispatch()
@@ -780,7 +861,7 @@ class RuntimeUpdateService:
         ):
             self._conflict("Runtime update checkpoint does not match the selected target")
 
-    def _active_counts(self, *, include_leases=True) -> dict[str, int]:
+    def _active_counts(self, *, include_leases=True, business_only=False) -> dict[str, int]:
         try:
             kanban_workers = len(self.platform.kanban.active_agent_ids())
         except ServiceError as error:
@@ -806,7 +887,11 @@ class RuntimeUpdateService:
         }
         try:
             counts["workspace_activity"] = int(
-                include_leases and activity_present(self.platform.repository.data_dir)
+                include_leases
+                and activity_present(
+                    self.platform.repository.data_dir,
+                    business_only=business_only,
+                )
             )
         except StoreError as error:
             raise ServiceError(
