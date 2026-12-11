@@ -129,6 +129,7 @@ class PlatformService(
 
         self.agent_maker = AgentMakerService(self)
         self.agents.agent_maker_service = self.agent_maker
+        self.agents.workflow_platform = self
         from .team_runs import TeamRunService
 
         self.team_runs = TeamRunService(repository, agents, self, self.analytics)

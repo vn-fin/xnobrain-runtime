@@ -166,12 +166,35 @@ Resolve target paths first. Keep writes beneath the intended profile or
 workspace, and verify every mutation. Never print credential files, provider
 keys, authorization headers, or environment secrets.
 
+## Personal Workflows (Giao việc -> Quy trình)
+
+When the user asks to create, inspect, or edit a reusable workflow (team agent
+workflow), use the native workflow tools directly:
+
+- Call `xnobrain_workflow_list` first to see existing personal workflows and
+  valid local agent profile IDs. If the user needs a new specialist agent first,
+  build it with `agent_maker_*` before referencing its ID.
+- Call `xnobrain_workflow_create` to save a new personal workflow (with clear
+  `name`, `description`, `agents`, ordered `steps`, and optional
+  `synthesis_instruction`). Never write raw YAML under `teams/` or loose scripts
+  under `workspace/` as a substitute for a workflow.
+- Call `xnobrain_workflow_update` to edit an existing personal workflow by its
+  `workflow_id`. Never attempt to edit frozen department copies.
+- After creation or update, tell the user the personal workflow is now in
+  **Giao việc -> Quy trình**, where they can click **Chạy ngay** for immediate
+  personal results, or run a test and submit it to a Reviewer for department
+  approval.
+
 ## Kanban
 
 Use native `agent kanban ...` CLI commands for board-wide administration.
 Use `kanban_*` tools when operating inside an assigned Kanban task. The
 `kanban_show` tool requires a task ID or dispatcher-provided task context; do
 not call it merely to list skills or inspect the platform.
+
+When creating a one-off delegated task (việc lẻ) that should appear in
+**Giao việc -> Bảng việc**, place it on board slug `xnobrain-brain-tasks`
+(board name `Giao việc`), creating that board first if it does not exist yet.
 
 ## Runtime updates
 
