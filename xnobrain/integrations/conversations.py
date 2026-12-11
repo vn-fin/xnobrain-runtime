@@ -1,5 +1,9 @@
 """Conversations methods for the Hermes runtime adapter."""
 
+import base64
+import binascii
+import math
+
 from .hermes_support import (
     DEFAULT_CONVERSATION_TITLE,
     DEFAULT_CONVERSATION_TITLE_RE,
@@ -15,6 +19,185 @@ from .hermes_support import (
     sqlite3,
     time,
 )
+
+_MAX_MESSAGE_CURSOR_LENGTH = 2048
+_MESSAGE_CURSOR_VERSION = 1
+_MESSAGE_CURSOR_KEYS = frozenset({"v", "a", "s", "c", "t", "p", "k"})
+_ALLOWED_ORDER_COLUMNS = frozenset({"timestamp", "created_at", "id", "rowid"})
+_ALLOWED_TIE_COLUMNS = frozenset({"id", "rowid"})
+_ROWID_ALIAS = "__xnobrain_rowid"
+
+
+def _has_tool_calls(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple)):
+        return len(value) > 0
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped in {"[]", "null", "None"}:
+            return False
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError):
+            return True
+        if isinstance(parsed, list):
+            return len(parsed) > 0
+        return bool(parsed)
+    return bool(value)
+
+
+def _is_visible_message(row: Mapping[str, Any]) -> bool:
+    role = str(row.get("role") or "").strip().lower()
+    if role == "user":
+        return True
+    if role != "assistant":
+        return False
+    finish_reason = str(row.get("finish_reason") or "").strip().lower()
+    if finish_reason == "tool_calls":
+        return False
+    has_tools = _has_tool_calls(row.get("tool_calls"))
+    content = str(row.get("content") or "").strip()
+    if finish_reason == "stop":
+        return bool(content) or not has_tools
+    return (not has_tools) and bool(content)
+
+
+def _is_turn_activity_row(row: Mapping[str, Any]) -> bool:
+    role = str(row.get("role") or "").strip().lower()
+    if role == "tool":
+        return True
+    return role == "assistant" and not _is_visible_message(row)
+
+
+def _valid_primary_cursor_value(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, str)
+
+
+def _valid_tie_cursor_value(value: Any, tie_col: str) -> bool:
+    if isinstance(value, bool):
+        return False
+    if tie_col == "rowid":
+        return isinstance(value, int)
+    if isinstance(value, int):
+        return True
+    return isinstance(value, str) and bool(value)
+
+
+def _encode_messages_cursor(
+    *,
+    agent_id: str,
+    session_id: str,
+    order_col: str,
+    tie_col: str,
+    primary_value: Any,
+    tie_value: Any,
+) -> str:
+    payload = {
+        "v": _MESSAGE_CURSOR_VERSION,
+        "a": agent_id,
+        "s": session_id,
+        "c": order_col,
+        "t": tie_col,
+        "p": primary_value,
+        "k": tie_value,
+    }
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return base64.urlsafe_b64encode(encoded).decode("ascii")
+
+
+def _decode_messages_cursor(
+    cursor: str,
+    *,
+    agent_id: str,
+    session_id: str,
+    expected_order_col: str | None = None,
+    expected_tie_col: str | None = None,
+) -> tuple[str, str, Any, Any]:
+    if not isinstance(cursor, str) or not cursor or len(cursor) > _MAX_MESSAGE_CURSOR_LENGTH:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    if any(ch.isspace() for ch in cursor):
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    try:
+        raw_bytes = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        if base64.urlsafe_b64encode(raw_bytes).decode("ascii") != cursor:
+            raise ValueError("non-canonical cursor encoding")
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        ) from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload.keys()) != _MESSAGE_CURSOR_KEYS
+        or payload.get("v") != _MESSAGE_CURSOR_VERSION
+    ):
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    if payload.get("a") != agent_id or payload.get("s") != session_id:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    order_col = payload.get("c")
+    tie_col = payload.get("t")
+    if order_col not in _ALLOWED_ORDER_COLUMNS or tie_col not in _ALLOWED_TIE_COLUMNS:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    if expected_order_col is not None and order_col != expected_order_col:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    if expected_tie_col is not None and tie_col != expected_tie_col:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    primary_value = payload.get("p")
+    tie_value = payload.get("k")
+    if not _valid_primary_cursor_value(primary_value) or not _valid_tie_cursor_value(
+        tie_value, tie_col
+    ):
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    if order_col == tie_col and primary_value != tie_value:
+        raise AgentAPIError(
+            "invalid messages cursor",
+            code="invalid_messages_cursor",
+            status=422,
+        )
+    return order_col, tie_col, primary_value, tie_value
 
 
 class ConversationsMixin:
@@ -121,7 +304,7 @@ class ConversationsMixin:
             "deleted": True,
         }
 
-    def get_conversation(self, raw_name: Any, raw_session_id: Any) -> dict[str, Any]:
+    def get_conversation_summary(self, raw_name: Any, raw_session_id: Any) -> dict[str, Any]:
         name = self._agent_name(raw_name)
         profile_dir = self._require_profile(name)
         session_id = self._session_id(raw_session_id)
@@ -136,8 +319,48 @@ class ConversationsMixin:
             "object": "xnobrain.agent_conversation",
             "agent": name,
             "conversation": session,
+        }
+
+    def get_conversation(self, raw_name: Any, raw_session_id: Any) -> dict[str, Any]:
+        summary = self.get_conversation_summary(raw_name, raw_session_id)
+        name = summary["agent"]
+        profile_dir = self._require_profile(name)
+        session_id = summary["conversation"]["id"]
+        return {
+            **summary,
             "messages": self._messages(profile_dir, session_id),
         }
+
+    def list_conversation_messages(
+        self,
+        raw_name: Any,
+        raw_session_id: Any,
+        *,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        name = self._agent_name(raw_name)
+        profile_dir = self._require_profile(name)
+        session_id = self._session_id(raw_session_id)
+        if self._session(profile_dir, session_id) is None:
+            raise AgentAPIError(
+                f"Conversation not found: {session_id}",
+                code="conversation_not_found",
+                status=404,
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise AgentAPIError(
+                "limit must be between 1 and 100",
+                code="invalid_pagination_limit",
+                status=422,
+            )
+        return self._messages_page(
+            profile_dir,
+            name,
+            session_id,
+            limit=limit,
+            cursor=cursor,
+        )
 
     async def compact_conversation(
         self,
@@ -703,6 +926,167 @@ class ConversationsMixin:
             return [display_message(self._row_dict(row)) for row in rows]
         except sqlite3.Error:
             return []
+        finally:
+            conn.close()
+
+    def _message_order_spec(self, conn: sqlite3.Connection) -> tuple[str, str] | None:
+        try:
+            info = conn.execute("PRAGMA table_info(messages)").fetchall()
+        except sqlite3.Error:
+            return None
+        if not info:
+            return None
+        columns = {row["name"]: row for row in info}
+        if "session_id" not in columns:
+            return None
+        primary_col = next(
+            (col for col in ("timestamp", "created_at", "id") if col in columns),
+            "rowid",
+        )
+        id_col = columns.get("id")
+        id_is_int_pk = bool(
+            id_col is not None
+            and int(id_col["pk"] or 0) == 1
+            and str(id_col["type"] or "").strip().upper() == "INTEGER"
+        )
+        tie_col = "id" if id_is_int_pk else "rowid"
+        return primary_col, tie_col
+
+    def _messages_page(
+        self,
+        profile_dir: Path,
+        agent_id: str,
+        session_id: str,
+        *,
+        limit: int,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        db_path = profile_dir / "state.db"
+        if not db_path.is_file():
+            if cursor is not None:
+                _decode_messages_cursor(cursor, agent_id=agent_id, session_id=session_id)
+            return {"messages": [], "next_cursor": None}
+        conn = self._open_readonly_db(db_path)
+        try:
+            spec = self._message_order_spec(conn)
+            if spec is None:
+                if cursor is not None:
+                    _decode_messages_cursor(cursor, agent_id=agent_id, session_id=session_id)
+                return {"messages": [], "next_cursor": None}
+            order_col, tie_col = spec
+            scan_boundary: tuple[Any, Any] | None = None
+            if cursor is not None:
+                _, _, primary_val, tie_val = _decode_messages_cursor(
+                    cursor,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    expected_order_col=order_col,
+                    expected_tie_col=tie_col,
+                )
+                scan_boundary = (primary_val, tie_val)
+
+            select_prefix = (
+                f"SELECT rowid AS {_ROWID_ALIAS}, * FROM messages"
+                if tie_col == "rowid"
+                else "SELECT * FROM messages"
+            )
+            order_clause = (
+                f"{tie_col} DESC"
+                if order_col == tie_col
+                else f"{order_col} DESC, {tie_col} DESC"
+            )
+            batch_size = max(limit * 4, 64)
+
+            collected_desc: list[tuple[tuple[Any, Any], dict[str, Any]]] = []
+            visible_count = 0
+            oldest_visible_role = ""
+            attaching_activity = False
+            has_older_visible = False
+            done = False
+
+            while not done:
+                where_parts = ["session_id = ?"]
+                params: list[Any] = [session_id]
+                if scan_boundary is not None:
+                    b_primary, b_tie = scan_boundary
+                    if order_col == tie_col:
+                        where_parts.append(f"{tie_col} < ?")
+                        params.append(b_tie)
+                    elif b_primary is None:
+                        where_parts.append(f"({order_col} IS NULL AND {tie_col} < ?)")
+                        params.append(b_tie)
+                    else:
+                        where_parts.append(
+                            f"({order_col} IS NULL OR {order_col} < ? "
+                            f"OR ({order_col} = ? AND {tie_col} < ?))"
+                        )
+                        params.extend([b_primary, b_primary, b_tie])
+                sql = (
+                    f"{select_prefix} WHERE {' AND '.join(where_parts)} "
+                    f"ORDER BY {order_clause} LIMIT ?"
+                )
+                params.append(batch_size)
+                rows = conn.execute(sql, params).fetchall()
+                if not rows:
+                    break
+
+                last_key: tuple[Any, Any] | None = None
+                for raw_row in rows:
+                    row_dict = self._row_dict(raw_row)
+                    tie_value = (
+                        row_dict.pop(_ROWID_ALIAS)
+                        if tie_col == "rowid"
+                        else row_dict.get(tie_col)
+                    )
+                    primary_value = tie_value if order_col == tie_col else row_dict.get(order_col)
+                    row_key = (primary_value, tie_value)
+                    last_key = row_key
+
+                    is_visible = _is_visible_message(row_dict)
+                    if visible_count < limit:
+                        collected_desc.append((row_key, row_dict))
+                        if is_visible:
+                            visible_count += 1
+                            oldest_visible_role = str(row_dict.get("role") or "").strip().lower()
+                            if visible_count == limit:
+                                attaching_activity = oldest_visible_role == "assistant"
+                    else:
+                        if is_visible:
+                            has_older_visible = True
+                            done = True
+                            break
+                        if attaching_activity:
+                            if _is_turn_activity_row(row_dict):
+                                collected_desc.append((row_key, row_dict))
+                            else:
+                                attaching_activity = False
+
+                if done or len(rows) < batch_size or last_key is None or last_key == scan_boundary:
+                    break
+                scan_boundary = last_key
+
+            if visible_count == 0:
+                return {"messages": [], "next_cursor": None}
+
+            from ..chat_images import display_message
+
+            messages = [display_message(row_dict) for _, row_dict in reversed(collected_desc)]
+            next_cursor: str | None = None
+            if has_older_visible and collected_desc:
+                oldest_primary, oldest_tie = collected_desc[-1][0]
+                next_cursor = _encode_messages_cursor(
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    order_col=order_col,
+                    tie_col=tie_col,
+                    primary_value=oldest_primary,
+                    tie_value=oldest_tie,
+                )
+            return {"messages": messages, "next_cursor": next_cursor}
+        except AgentAPIError:
+            raise
+        except sqlite3.Error:
+            return {"messages": [], "next_cursor": None}
         finally:
             conn.close()
 
