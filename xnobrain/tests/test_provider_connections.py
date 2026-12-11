@@ -57,6 +57,8 @@ class ProviderCatalogTests(unittest.IsolatedAsyncioTestCase):
         providers = await service.providers()
         openai = next(item for item in providers if item["id"] == "openai")
 
+        self.assertIn("gemini", {item["id"] for item in providers})
+        self.assertNotIn("antigravity", {item["id"] for item in providers})
         self.assertTrue(openai["connected"])
         self.assertEqual(openai["connection_mode"], "managed")
         self.assertEqual(openai["available_models"], ["openai/auto", "openai/gpt-5"])
