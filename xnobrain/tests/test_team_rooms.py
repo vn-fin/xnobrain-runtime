@@ -123,7 +123,7 @@ class TeamRoomTests(_TeamRunBase):
                     self.fail(f"Expected {expected}, got {turn}")
                 await asyncio.sleep(0.03)
 
-    async def test_unassigned_big_brother_mentions_do_not_fall_back_to_the_lead(self):
+    async def test_unassigned_brain_mentions_do_not_fall_back_to_the_lead(self):
         async with self.client() as client:
             agent = await client.post(
                 "/xnobrain/api/runtime/v1/agents", json={"display_name": "Big"}

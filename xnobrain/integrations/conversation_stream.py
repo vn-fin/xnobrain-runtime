@@ -3,7 +3,7 @@
 from xnobrain.runtime_limits import max_parallel_agents
 
 from .hermes_support import (
-    BIG_BROTHER_AGENT_ID,
+    BRAIN_AGENT_ID,
     LLM_ROUTER_DEFAULT_MODEL,
     PROVIDER_ERROR_OUTPUT_RE,
     AgentAPIError,
@@ -877,7 +877,7 @@ class ConversationStreamMixin:
                     # status, so suggestions must precede run.completed.
                     if (
                         not room_isolated
-                        and str(prepared.get("name") or "") == BIG_BROTHER_AGENT_ID
+                        and str(prepared.get("name") or "") == BRAIN_AGENT_ID
                         and output.strip()
                     ):
                         try:

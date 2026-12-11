@@ -3,9 +3,9 @@
 from ..repositories.custom_page_locks import acquire, release
 from .hermes_support import (
     _SAFE_ID_RE,
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
+    BRAIN_AGENT_ID,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
     CUSTOM_SKILL_CATEGORY,
     LLM_ROUTER_PROVIDER,
     PROFILE_STATE_DIRS,
@@ -31,10 +31,10 @@ class AgentOperationsMixin:
     def list_agents(self) -> dict[str, Any]:
         self.profiles_root.mkdir(parents=True, exist_ok=True)
         self.sync_profiles_registry()
-        agents = [self.describe_agent(BIG_BROTHER_AGENT_ID, include_memory=False)]
-        seen: set[str] = {BIG_BROTHER_AGENT_ID}
+        agents = [self.describe_agent(BRAIN_AGENT_ID, include_memory=False)]
+        seen: set[str] = {BRAIN_AGENT_ID}
         for path in sorted(self.profiles_root.iterdir(), key=lambda item: item.name):
-            if path.name == BIG_BROTHER_AGENT_ID or not self._is_native_agent_profile(path):
+            if path.name == BRAIN_AGENT_ID or not self._is_native_agent_profile(path):
                 continue
             seen.add(path.name)
             agents.append(self.describe_agent(path.name, include_memory=False))
@@ -45,7 +45,7 @@ class AgentOperationsMixin:
                 agents.append(self.describe_agent(path.name, include_memory=False))
         agents.sort(
             key=lambda item: (
-                str(item.get("name") or "") != BIG_BROTHER_AGENT_ID,
+                str(item.get("name") or "") != BRAIN_AGENT_ID,
                 str(item.get("name") or "").lower(),
             )
         )
@@ -57,8 +57,8 @@ class AgentOperationsMixin:
 
     def list_agent_names(self) -> list[str]:
         """Return valid profile names without loading configs, skills, or memory."""
-        names = [BIG_BROTHER_AGENT_ID]
-        seen = {BIG_BROTHER_AGENT_ID}
+        names = [BRAIN_AGENT_ID]
+        seen = {BRAIN_AGENT_ID}
         for path in sorted(self.profiles_root.iterdir(), key=lambda item: item.name):
             if path.name in seen or not self._is_native_agent_profile(path):
                 continue
@@ -104,8 +104,8 @@ class AgentOperationsMixin:
             metadata = self._read_metadata(profile)
             registry = self._registry_profile(existing_name) or {}
             existing_display = (
-                BIG_BROTHER_DISPLAY_NAME
-                if existing_name == BIG_BROTHER_AGENT_ID
+                BRAIN_DISPLAY_NAME
+                if existing_name == BRAIN_AGENT_ID
                 else registry.get("display_name")
                 or metadata.get("display_name")
                 or metadata.get("title")
@@ -190,10 +190,10 @@ class AgentOperationsMixin:
         if registry:
             metadata["display_name"] = registry["display_name"]
             metadata["description"] = registry["description"]
-        if name == BIG_BROTHER_AGENT_ID:
-            metadata["display_name"] = BIG_BROTHER_DISPLAY_NAME
-            metadata["title"] = BIG_BROTHER_DISPLAY_NAME
-            metadata["description"] = BIG_BROTHER_DESCRIPTION
+        if name == BRAIN_AGENT_ID:
+            metadata["display_name"] = BRAIN_DISPLAY_NAME
+            metadata["title"] = BRAIN_DISPLAY_NAME
+            metadata["description"] = BRAIN_DESCRIPTION
         config = self._read_config(profile_dir)
         payload = {
             "object": "xnobrain.agent",
@@ -211,9 +211,9 @@ class AgentOperationsMixin:
             payload["memory"] = self.read_memory(name)
         return payload
 
-    def migrate_legacy_big_brother_profile(self) -> dict[str, int]:
+    def migrate_legacy_brain_profile(self) -> dict[str, int]:
         """Merge data created by the former named profile into the root profile."""
-        legacy_profile = self.profiles_root / BIG_BROTHER_AGENT_ID
+        legacy_profile = self.profiles_root / BRAIN_AGENT_ID
         if not legacy_profile.is_dir() or legacy_profile == self.root_profile:
             return {"skills": 0, "conversations": 0}
 
@@ -265,10 +265,7 @@ class AgentOperationsMixin:
                 return {"skills": migrated_skills, "conversations": 0}
 
             backup = (
-                self.root_profile
-                / "snapshots"
-                / "migrations"
-                / f"before-big-brother-{time.time_ns()}.db"
+                self.root_profile / "snapshots" / "migrations" / f"before-brain-{time.time_ns()}.db"
             )
             self._write_bytes_atomic(backup, root_db.read_bytes(), mode=0o440)
             placeholders = ",".join("?" for _ in legacy_session_ids)
@@ -357,7 +354,7 @@ class AgentOperationsMixin:
                 self._profile_registry_entry("default", self.root_profile, current.get("default"))
             ]
             for profile_dir in sorted(self.profiles_root.iterdir(), key=lambda item: item.name):
-                if profile_dir.name != BIG_BROTHER_AGENT_ID and self._is_native_agent_profile(
+                if profile_dir.name != BRAIN_AGENT_ID and self._is_native_agent_profile(
                     profile_dir
                 ):
                     entries.append(
@@ -392,7 +389,7 @@ class AgentOperationsMixin:
     ) -> dict[str, Any]:
         """Update human-facing metadata in the authoritative root registry."""
         self._agent_name(name)
-        registry_name = "default" if name == BIG_BROTHER_AGENT_ID else name
+        registry_name = "default" if name == BRAIN_AGENT_ID else name
         with self._registry_lock:
             payload = self.sync_profiles_registry()
             entry = next(
@@ -457,7 +454,7 @@ class AgentOperationsMixin:
         }
 
     def _registry_profile(self, name: str) -> dict[str, Any] | None:
-        registry_name = "default" if name == BIG_BROTHER_AGENT_ID else name
+        registry_name = "default" if name == BRAIN_AGENT_ID else name
         for item in self._read_profiles_registry().get("profiles", []):
             if isinstance(item, dict) and str(item.get("name") or "") == registry_name:
                 return item
@@ -509,7 +506,7 @@ class AgentOperationsMixin:
 
     def delete_agent(self, raw_name: Any) -> dict[str, Any]:
         name = self._agent_name(raw_name)
-        if name == BIG_BROTHER_AGENT_ID:
+        if name == BRAIN_AGENT_ID:
             raise AgentAPIError(
                 "Brain is the protected default XNOBrain profile",
                 code="protected_agent",
@@ -645,7 +642,7 @@ class AgentOperationsMixin:
             self._set_nested(
                 config, ("agent", "stream_output"), self._coerce_bool(body["stream_output"])
             )
-        if name != BIG_BROTHER_AGENT_ID:
+        if name != BRAIN_AGENT_ID:
             self._set_nested(
                 config,
                 ("terminal", "backend"),

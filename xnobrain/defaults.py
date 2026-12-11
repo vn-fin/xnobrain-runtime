@@ -1,14 +1,27 @@
 """Product-owned defaults that stay stable across profiles and APIs."""
 
 import os
+from pathlib import PurePath
 
-BIG_BROTHER_AGENT_ID = "big-brother"
-BIG_BROTHER_DISPLAY_NAME = "Brain"
-BIG_BROTHER_DESCRIPTION = "Platform coordinator for agents, skills, usage, and Kanban work."
-BIG_BROTHER_SKILL_ID = "big-brother-control"
-BIG_BROTHER_SKILL_CATEGORY = "big-brother"
+# The persisted agent ID predates the Brain name and stays stable for
+# conversations, API paths, Router scoping, and profile directories.
+BRAIN_AGENT_ID = "big-brother"
+BRAIN_DISPLAY_NAME = "Brain"
+# Free-text names that always address Brain. "brain" is also a valid
+# named-profile ID, so it addresses Brain only while no such profile exists.
+BRAIN_AGENT_ALIASES = frozenset({BRAIN_AGENT_ID, "big brother", "default"})
+BRAIN_NAME_ALIAS = "brain"
+BRAIN_DESCRIPTION = "Platform coordinator for agents, skills, usage, and Kanban work."
+BRAIN_SKILL_ID = "brain-control"
+BRAIN_SKILL_CATEGORY = "brain"
+# Former control-skill identifiers remain protected so a stale install can
+# never be copied into, edited from, or removed through a named profile.
+LEGACY_BRAIN_SKILL_ID = "big-brother-control"
+LEGACY_BRAIN_SKILL_CATEGORY = "big-brother"
+BRAIN_PROTECTED_SKILL_IDS = frozenset({BRAIN_SKILL_ID, LEGACY_BRAIN_SKILL_ID})
+BRAIN_PROTECTED_SKILL_CATEGORIES = frozenset({BRAIN_SKILL_CATEGORY, LEGACY_BRAIN_SKILL_CATEGORY})
 CUSTOM_SKILL_CATEGORY = "custom"
-BIG_BROTHER_NATIVE_TOOLSETS = (
+BRAIN_NATIVE_TOOLSETS = (
     "browser",
     "clarify",
     "code_execution",
@@ -28,10 +41,18 @@ BIG_BROTHER_NATIVE_TOOLSETS = (
     "xnobrain_runtime_updates",
     "web",
 )
-BIG_BROTHER_APPROVAL_DEFAULT_MARKER = "approval_default_initialized"
-BIG_BROTHER_MODEL_DEFAULT_MARKER = "model_default_initialized"
+BRAIN_APPROVAL_DEFAULT_MARKER = "approval_default_initialized"
+BRAIN_MODEL_DEFAULT_MARKER = "model_default_initialized"
 DEFAULT_PROFILE_MODEL = "auto"
-LEGACY_BIG_BROTHER_TOOLSET = "xnobrain-control"
+LEGACY_BRAIN_TOOLSET = "xnobrain-control"
+
+
+def is_brain_skill(skill_id: object, relative_path: object = "") -> bool:
+    """Return whether a skill ID or profile-relative path is Brain-only."""
+    if str(skill_id or "").strip() in BRAIN_PROTECTED_SKILL_IDS:
+        return True
+    parts = PurePath(str(relative_path or "")).parts
+    return bool(parts) and parts[0] in BRAIN_PROTECTED_SKILL_CATEGORIES
 
 
 def pin_api_server_disabled(config: dict) -> bool:

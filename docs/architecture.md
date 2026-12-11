@@ -262,7 +262,7 @@ agent alias becomes a local profile, and organization browsing grants no direct
 chat or workspace access. See the [task recovery contract](personal-delegated-task-lifecycle.md)
 and [Control execution contract](../../xnobrain-control/docs/personal-delegated-execution.md).
 
-Task skill selection excludes `big-brother-control`, the direct-chat platform
+Task skill selection excludes `brain-control`, the direct-chat platform
 coordination skill. The task picker, task API and native team task expansion
 apply the same exclusion; worker launch also removes it from older stored task
 skill lists. Other unknown or disabled skills still fail normal validation.

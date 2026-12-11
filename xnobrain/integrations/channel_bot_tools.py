@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..models.channel_bots import ChannelBotCreate, ChannelBotPatch
 from ..services.base import ServiceError
 from ..trusted_context import TrustedRequestContext
@@ -129,7 +129,7 @@ def allowed_for_run(principal: Any, *, name: str, organization_connect: bool) ->
     """
     if not organization_connect:
         return False
-    if str(name or "") != BIG_BROTHER_AGENT_ID:
+    if str(name or "") != BRAIN_AGENT_ID:
         return False
     return _signed_manager(principal, str(name))
 

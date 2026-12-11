@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..services.base import ServiceError
 from ..services.conversation_authority import HostAuthority
 from ..trusted_context import TrustedRequestContext
@@ -152,7 +152,7 @@ def _connect_request(
     managed_agent_id = getattr(trusted, "channel_manage_agent_id", "")
     if organization_id and request.kind != CHANNEL_KIND:
         raise _ConnectError("integration_connect_authority_required")
-    target = str(request.agent_id or managed_agent_id or BIG_BROTHER_AGENT_ID).strip()
+    target = str(request.agent_id or managed_agent_id or BRAIN_AGENT_ID).strip()
     if not target:
         raise _ConnectError("agent_not_found")
     if request.kind != CHANNEL_KIND and not (

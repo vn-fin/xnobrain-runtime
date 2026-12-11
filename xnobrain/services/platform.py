@@ -7,7 +7,7 @@ from typing import Any
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
+    BRAIN_MODEL_DEFAULT_MARKER,
     DEFAULT_PROFILE_MODEL,
     pin_api_server_disabled,
 )
@@ -217,13 +217,13 @@ class PlatformService(
                 xnobrain_config = {}
                 config["xnobrain"] = xnobrain_config
                 changed = True
-            if not bool(xnobrain_config.get(BIG_BROTHER_MODEL_DEFAULT_MARKER)):
+            if not bool(xnobrain_config.get(BRAIN_MODEL_DEFAULT_MARKER)):
                 model = config.get("model")
                 if not isinstance(model, dict):
                     model = {}
                     config["model"] = model
                 model["default"] = DEFAULT_PROFILE_MODEL
-                xnobrain_config[BIG_BROTHER_MODEL_DEFAULT_MARKER] = True
+                xnobrain_config[BRAIN_MODEL_DEFAULT_MARKER] = True
                 changed = True
             approvals = config.get("approvals")
             if not isinstance(approvals, dict):

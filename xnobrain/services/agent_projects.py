@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 from pydantic import ValidationError
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..models.agent_projects import ProjectAssignment, ProjectRevision, ProjectWrite
 from ..repositories.agent_projects import AgentProjectsRepository, fail
 from ..repositories.base import StoreError
@@ -82,7 +82,7 @@ class AgentProjectsService:
         if updates is not None:
             updates.require_dispatch()
         if operation == "assign":
-            if agent_id == BIG_BROTHER_AGENT_ID:
+            if agent_id == BRAIN_AGENT_ID:
                 fail("protected_agent", 409)
             with profile_read_gate(self.platform.repository.data_dir, agent_id):
                 profile = self.platform.repository.live_profile_path(agent_id)

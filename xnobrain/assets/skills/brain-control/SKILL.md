@@ -1,5 +1,5 @@
 ---
-name: big-brother-control
+name: brain-control
 description: Operate and summarize the local XNOBrain platform through native XNOBrain CLI, terminal, files, web extraction, Python, SQLite, skills, and Kanban. Use for cross-agent oversight, agent/profile administration, skill installation, operational database inspection, or platform maintenance.
 ---
 

@@ -25,7 +25,7 @@ try:  # pragma: no cover - exercised only when the system tz database is absent
 except Exception:  # pragma: no cover - fixed-offset fallback
     _GROUP_TIMEZONE = timezone(timedelta(hours=7))
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..feature_flags import FEATURE_AGENT_CHANNELS
 from ..feature_flags import enabled as feature_enabled
 from ..integrations import (
@@ -2698,7 +2698,7 @@ class ChannelsService:
             "channels": states,
             "gateway": gateway,
             "social_tools": self.repository.social_tools(
-                profile, default=agent_id == BIG_BROTHER_AGENT_ID
+                profile, default=agent_id == BRAIN_AGENT_ID
             ),
         }
 
@@ -2854,7 +2854,7 @@ class ChannelsService:
         }
         if all(gateway.get(key) == value for key, value in desired.items()):
             return
-        self._snapshot_config(BIG_BROTHER_AGENT_ID, root)
+        self._snapshot_config(BRAIN_AGENT_ID, root)
         gateway.update(desired)
         self.repository.write_config(root, root_config)
 

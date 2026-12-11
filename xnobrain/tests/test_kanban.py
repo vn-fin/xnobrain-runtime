@@ -470,7 +470,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(backlog.status_code, 409, backlog.text)
             self.assertEqual(backlog.json()["error"]["code"], "invalid_transition")
 
-    async def test_big_brother_chat_skill_is_removed_from_task_defaults_and_updates(self):
+    async def test_brain_chat_skill_is_removed_from_task_defaults_and_updates(self):
         await self.composition.service.ensure_default_agent()
         async with AsyncClient(
             transport=ASGITransport(app=self.app), base_url="http://test"
@@ -478,9 +478,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
             inventory = await client.get("/xnobrain/api/runtime/v1/agents-skills/big-brother")
             self.assertEqual(inventory.status_code, 200, inventory.text)
             self.assertTrue(
-                any(
-                    skill["skill_id"] == "big-brother-control" for skill in inventory.json()["data"]
-                )
+                any(skill["skill_id"] == "brain-control" for skill in inventory.json()["data"])
             )
             base = "/xnobrain/api/runtime/v1/kanban/boards/default/tasks"
             created = await client.post(
@@ -490,7 +488,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
                     "description": "Execute an ordinary task without platform coordination.",
                     "status": "backlog",
                     "assignee": "big-brother",
-                    "skills": ["big-brother-control"],
+                    "skills": ["brain-control"],
                 },
             )
             self.assertEqual(created.status_code, 201, created.text)
@@ -498,8 +496,9 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(task["skills"], [])
             updated = await client.patch(
                 f"{base}/{task['id']}",
+                # Clients saved before the rename may still send the former ID.
                 json={
-                    "skills": ["big-brother-control"],
+                    "skills": ["brain-control", "big-brother-control"],
                 },
             )
             self.assertEqual(updated.status_code, 200, updated.text)
@@ -511,7 +510,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
                     "description": "Keep the normal skill guard.",
                     "status": "backlog",
                     "assignee": "big-brother",
-                    "skills": ["big-brother-control", "nonexistent-skill"],
+                    "skills": ["brain-control", "nonexistent-skill"],
                 },
             )
             self.assertEqual(rejected.status_code, 409, rejected.text)

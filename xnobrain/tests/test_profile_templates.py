@@ -12,7 +12,7 @@ import yaml
 
 
 class ProfileTemplateInstallerTests(unittest.TestCase):
-    def test_installer_keeps_named_profiles_and_separates_big_brother_from_seed(self):
+    def test_installer_keeps_named_profiles_and_separates_brain_from_seed(self):
         repository = Path(__file__).resolve().parents[2]
         script = repository / "scripts" / "apply-profile-templates.sh"
         templates = repository / "runtime" / "profile-templates"
