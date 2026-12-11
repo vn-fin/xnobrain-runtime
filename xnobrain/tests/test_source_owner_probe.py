@@ -298,7 +298,7 @@ class SourceOwnerProofTests(_ProbeCase):
             self.assertEqual(self.service.probe(_body(), self.trusted), {"status": "match"})
         self.assertFalse(future.exists())
 
-    async def test_custom_root_uses_logical_big_brother_binding(self):
+    async def test_custom_root_uses_logical_brain_binding(self):
         root = self.profiles / "custom-root"
         root.mkdir()
         _channel_owner(root, agent_id="big-brother")

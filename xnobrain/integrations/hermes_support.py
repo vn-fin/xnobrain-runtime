@@ -25,12 +25,15 @@ from typing import Any, Mapping
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ALIASES,
+    BRAIN_AGENT_ID,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
+    BRAIN_NAME_ALIAS,
+    BRAIN_SKILL_CATEGORY,
+    BRAIN_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
+    is_brain_skill,
 )
 from .channel_platforms import PLATFORMS, platform_ids
 from .llm_router import (

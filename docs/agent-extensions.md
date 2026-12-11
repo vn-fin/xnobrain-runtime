@@ -564,9 +564,9 @@ moves literal header values to Control before saving that ID. Runtime keeps the
 displayed upstream URL and ID, rebuilds the proxy URL for chat, and drops
 headers during sync. Stdio entries remain unchanged.
 
-## Connect card from Big Brother chat
+## Connect card from Brain chat
 
-Big Brother signed runs expose the read-only `xnobrain_integration_connect` tool
+Brain signed runs expose the read-only `xnobrain_integration_connect` tool
 (toolset `xnobrain_integration_connect`). It accepts `kind` (`catalog_mcp`,
 `plugin_mcp`, `custom_mcp`, `manage_mcp`, `channel`, `toolset`, or
 `library_plugin`), an optional target `agent_id` (default `big-brother`), the
@@ -611,7 +611,7 @@ Runtime returns the agent profile without creating an owner binding, enabling a
 channel, or writing config/`.env`. Foreign subject/tenant/org values fail
 closed. Later configuration still writes the verified owner on enable/patch.
 
-Zalo-hosted Big Brother runs use an explicit typed read-only `HostAuthority`
+Zalo-hosted Brain runs use an explicit typed read-only `HostAuthority`
 tied to the persisted channel owner, exact agent, and source platform; it can
 request only the same owner's channel connect target and cannot authorize
 MCP/extension management. Arbitrary mappings, duck-typed objects, and
@@ -710,7 +710,7 @@ plain instruction to finish in the owned web conversation. It never uses
 never asks for a token or QR callback value in Zalo. When no authoritative
 public UI origin is configured, no link is fabricated.
 
-After a completed Big Brother reply, Runtime makes one small side model call
+After a completed Brain reply, Runtime makes one small side model call
 (bounded to 3 seconds) and may emit up to three suggested next user messages
 just before `run.completed`:
 
@@ -752,7 +752,7 @@ It calls `list_plugins` with
 `recover_publication=False` and a read-only profile resolution that never
 claims the owner marker. A disabled feature reports `disabled` and each section
 reports its own `error` without hiding the others. The bundled
-`brain-integrations` skill is installed at startup for Big Brother only.
+`brain-integrations` skill is installed at startup for Brain only.
 
 ## XNO-hosted platform MCP
 

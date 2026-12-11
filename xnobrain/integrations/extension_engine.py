@@ -833,6 +833,13 @@ def _raise_child_error(output: str) -> None:
         fail(message, code, status)
 
 
+# Import the entry point instead of `python -m` so compiled packages also work.
+EXTENSION_ENGINE_ARGV = (
+    "-c",
+    "from xnobrain.integrations.extension_engine import _main; _main()",
+)
+
+
 def _query(
     profile: Path, action: str, payload: dict[str, Any] | None = None, *, timeout: int = 20
 ) -> Any:
@@ -856,7 +863,7 @@ def _query(
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     process = subprocess.Popen(
-        [sys.executable, "-m", "xnobrain.integrations.extension_engine", action, str(profile)],
+        [sys.executable, *EXTENSION_ENGINE_ARGV, action, str(profile)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

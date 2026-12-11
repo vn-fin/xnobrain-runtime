@@ -2,8 +2,6 @@
 
 from .default_skills import bundled_skill_ids
 from .hermes_support import (
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     MAX_TEXT_CHARS,
     AgentAPIError,
@@ -11,6 +9,7 @@ from .hermes_support import (
     Mapping,
     Path,
     hashlib,
+    is_brain_skill,
     json,
     os,
     shutil,
@@ -208,10 +207,7 @@ class AgentSkillsMixin:
             relative = source.relative_to(root)
             frontmatter = self._read_skill_frontmatter(skill_file)
             skill_id = str(frontmatter.get("name") or source.name).strip()
-            if exclude_control and (
-                skill_id == BIG_BROTHER_SKILL_ID
-                or relative.parts[:1] == (BIG_BROTHER_SKILL_CATEGORY,)
-            ):
+            if exclude_control and is_brain_skill(skill_id, relative):
                 continue
             if not skill_id or skill_id in inventory:
                 continue
@@ -269,9 +265,9 @@ class AgentSkillsMixin:
         if not isinstance(body, Mapping):
             raise AgentAPIError("request body must be an object", code="invalid_skill_request")
         requested_id = str(body.get("skill_id") or body.get("name") or "").strip()
-        if requested_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(requested_id):
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -330,9 +326,9 @@ class AgentSkillsMixin:
         if not isinstance(body, Mapping) or not ({"enabled", "description"} & set(body)):
             raise AgentAPIError("enabled or description is required", code="invalid_skill_request")
         skill_id = self._skill_id(raw_skill_id)
-        if skill_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(skill_id):
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -387,9 +383,9 @@ class AgentSkillsMixin:
         name = self._agent_name(raw_name)
         profile_dir = self._require_profile(name)
         skill_id = self._skill_id(raw_skill_id)
-        if skill_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(skill_id):
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -523,9 +519,7 @@ class AgentSkillsMixin:
             name_value = str(frontmatter.get("name") or skill_id).strip()
             if name_value:
                 skill_id = name_value
-            if skill_id == BIG_BROTHER_SKILL_ID or rel_parent.parts[:1] == (
-                BIG_BROTHER_SKILL_CATEGORY,
-            ):
+            if is_brain_skill(skill_id, rel_parent):
                 continue
             if skill_id in seen:
                 continue

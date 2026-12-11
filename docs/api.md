@@ -205,7 +205,7 @@ paths) when the full list exceeds the header budget. The ZIP manifest always
 retains the complete `excluded_paths`; archive bytes, digest, scanner validation
 and clone behavior are unchanged. Export requires a named profile with a
 durable `.community-profile-owner.json` principal/tenant/organization binding
-matching the verified caller; existing unbound profiles and Big Brother fail
+matching the verified caller; existing unbound profiles and Brain fail
 closed. It requires `config.yaml`, a consistent `state.db`, `HERMES.md`, and
 `workspace/AGENTS.md`. Manifest `snapshot_kind=community-full-profile-v1`
 contains an exact checked `file_inventory`, `excluded_paths`, and category
@@ -1577,7 +1577,7 @@ owner file, config, or credential.
   fail-closed for the same missing explicit path.
 - Owner inspection covers the configured root profile, direct profiles, and
   supported legacy `<legacy-agents>/<name>/.profile` records. The root profile
-  uses the logical Big Brother agent ID regardless of its directory basename;
+  uses the logical Brain agent ID regardless of its directory basename;
   named and legacy records use their logical profile name, not `.profile`.
   Enumeration is bounded before sorting.
 - Any conflicting, malformed, symlinked, or mixed profile owner marker or
@@ -1587,7 +1587,7 @@ owner file, config, or credential.
   Both must match the signed actor exactly; partial or absent attestation leaves
   the result `legacy_unproven`.
 - Matching per-agent markers alone never prove all unmarked workspace data, and
-  missing markers, the startup Big Brother profile, or a volume-initialized
+  missing markers, the startup Brain profile, or a volume-initialized
   marker never prove freshness. `fresh` therefore remains reserved for a real
   future authoritative proof; this implementation does not invent it.
 
@@ -1615,7 +1615,7 @@ code.
 - Named agents require an exact `.community-profile-owner.json` subject,
   tenant, and empty organization. A missing, foreign, malformed, or symlinked
   marker is `not_owned`.
-- The logical Big Brother root requires the Control-published source identity
+- The logical Brain root requires the Control-published source identity
   file with exact subject/tenant, or the complete managed workload identity with
   the exact owner tenant. Control independently resolves the durable workspace
   owner before routing. A missing root marker, the operator enrollment
@@ -2566,7 +2566,7 @@ the composer consumes explicit per-file results, including partial batches.
 Runtime wraps the installed `vision_analyze` handler without modifying the
 pinned engine. It resolves local paths from the calling task's recorded cwd,
 then the session/configured cwd, with the agent workspace as the final fallback.
-Reads remain inside the agent workspace or its profile cache. Big Brother also
+Reads remain inside the agent workspace or its profile cache. Brain also
 permits root-profile artifacts. Child agents inherit their originating roots;
 accounted CLI workers bind their own profile roots. No process-wide `chdir` is
 used. Remote URLs retain the native resolver's SSRF checks.
@@ -2717,6 +2717,20 @@ Authenticated runner commands may include `funding.workspace=true` with
 commands still require their existing `org/...` model names. Organization
 workspace data and credentials must be separate from member Runtime storage.
 
+### Workflow Submission Test Runs
+
+Ephemeral personal verification runs for `SubmitTaskModal` expose real per-step
+progress without polluting `/teams/{team_id}/runs` history and return signed
+`test_proof` only on completed runs. Paths are relative to `/xnobrain/api/runtime/v1`.
+
+| Method and path | Response |
+| --- | --- |
+| `POST /teams/{team_id}/test-runs` | `202` initial `TeamTestRunSnapshot` (`test_run_id`, `status`, `phase`, `revision`, `steps`, `result: null`) |
+| `GET /teams/{team_id}/test-runs/{test_run_id}` | Current `TeamTestRunSnapshot` (`404 test_run_not_found` for unknown or mismatched `team_id`) |
+| `GET /teams/{team_id}/test-runs/{test_run_id}/events?after={revision}` | SSE stream emitting `connected`, `test_run` snapshots on every step/phase/terminal transition, and `done` |
+| `POST /teams/{team_id}/test-runs/{test_run_id}/cancel` | Cancels an in-flight test run and returns its terminal snapshot (`result: null`) |
+| `POST /teams/{team_id}/test-run` | Backward-compatible synchronous verification run returning `TeamTestRunResponse` on success |
+
 ### Personal Team Rooms
 
 With `FT_ENABLE_TEAM_ROOM_CONVERSATIONS` enabled, each saved Personal Team has
@@ -2748,7 +2762,7 @@ for inference. Recent unpinned messages and results remain part of room memory.
 The leader handles direct messages, and the selected final-answer agent writes
 the reply to a completed workflow. Both roles use local workspace profiles.
 New role selections require an enabled agent.
-Big Brother participates when assigned a role or listed as an enabled member.
+Brain participates when assigned a role or listed as an enabled member.
 A mention targets one Team agent and fails before saving the message if that
 agent is outside the Team.
 Questions about pending reviews read live Team work from Kanban. Multi-step
@@ -2795,8 +2809,8 @@ with HMAC-SHA256 of `METHOD + "\n" + full_path + "\n" + sha256(raw_body)`
 in `X-XNOBrain-Team-Signature` using the configured internal service token.
 The browser Runtime proxy denies these paths. POST receives an immutable team
 snapshot, run input, and execution-scoped callback capability. The coordinator
-and synthesizer can be native Big Brother or enabled Team members with
-registered runners. Big Brother can also be an enabled member assigned to a
+and synthesizer can be native Brain or enabled Team members with
+registered runners. Brain can also be an enabled member assigned to a
 workflow step. Each registered stage dispatches through Control's runner
 queue. Native stages use the signed `coordinator_tokens` for their models,
 with `native_default_model` available for a native stage with no model pin.
@@ -2945,7 +2959,7 @@ All paths have prefix `/xnobrain/api/runtime/v1`:
 | PUT | `/agents/{agent_id}/project` | `{ "project_id": "<id>", "expected_revision": 3 }` |
 
 Set `project_id` to `null` to move outside all projects. An agent belongs to at
-most one project. Big Brother cannot be assigned. Deleting a project only removes
+most one project. Brain cannot be assigned. Deleting a project only removes
 memberships; agent profiles, files and conversations remain. Names are trimmed,
 nonempty, no more than 200 characters and cannot contain control characters.
 Project IDs are generated server-side; names need not be unique.
@@ -2972,7 +2986,7 @@ deletion/reconciliation can also advance revision.
 
 Errors include 401 for absent/unsigned identity, 403 for mismatched workspace or revoked
 context, 404 for an unknown scoped project/agent, 409 for
-protected Big Brother or stale revision, 422 for invalid payload, and 503 for
+protected Brain or stale revision, 422 for invalid payload, and 503 for
 unavailable storage or maintenance. Foreign project IDs are indistinguishable
 from nonexistent IDs. These routes are always registered at startup.
 

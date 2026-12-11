@@ -264,9 +264,9 @@ class CustomPageService:
         """Explicitly retain an archived app, then remove its writer profile."""
         self.require_mutation(storage_growth=False)
         owner = self.authority(agent_id, trusted, retained=True)
-        from ..defaults import BIG_BROTHER_AGENT_ID
+        from ..defaults import BRAIN_AGENT_ID
 
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             fail("protected_agent", 409)
         body = validated(PageLifecycle, body)
         if body["confirmation"] != f"REMOVE AGENT {agent_id}":

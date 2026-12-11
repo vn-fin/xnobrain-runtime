@@ -28,11 +28,11 @@ class ConversationToolCallbacksTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             first = executor.submit(start, "missing", "missing-skill")
-            second = executor.submit(start, "control", "big-brother-control")
+            second = executor.submit(start, "control", "brain-control")
             first.result(timeout=5)
             second.result(timeout=5)
 
-        success = {"success": True, "name": "big-brother-control"}
+        success = {"success": True, "name": "brain-control"}
         failure = {"success": False, "error": "Skill not found"}
         for call_id, result, duration in [("control", success, 0.013), ("missing", failure, 0.022)]:
             self.callbacks.progress(
@@ -47,7 +47,7 @@ class ConversationToolCallbacksTests(unittest.TestCase):
         events = self.events.call_args_list
         self.assertEqual(len(events), 4)
         starts = {call.kwargs["tool_call_id"]: call.args[2] for call in events[:2]}
-        self.assertEqual(starts, {"missing": "missing-skill", "control": "big-brother-control"})
+        self.assertEqual(starts, {"missing": "missing-skill", "control": "brain-control"})
         self.assertEqual(events[2].kwargs["tool_call_id"], "control")
         self.assertFalse(events[2].kwargs["is_error"])
         self.assertEqual(events[2].kwargs["duration"], 0.013)

@@ -144,9 +144,9 @@ Rules:
 
 - Missing `checkpoints.enabled` means `false`.
 - New profiles remain disabled unless the user explicitly enables them.
-- Enabling Agent A does not modify Agent B, Big Brother, or the root defaults
+- Enabling Agent A does not modify Agent B, Brain, or the root defaults
   used for future profiles.
-- Big Brother is still a profile and may be enabled independently through its
+- Brain is still a profile and may be enabled independently through its
   own settings.
 - Disabling stops new automatic restore points. It does not immediately erase
   retained history.
@@ -956,7 +956,7 @@ At minimum, cover:
 - missing setting defaults to disabled;
 - one named profile enabled while another remains disabled;
 - creating a new profile never inherits an enabled checkpoint switch;
-- Big Brother and a named profile remain independently configurable;
+- Brain and a named profile remain independently configurable;
 - effective config reaches API-server-created `AIAgent` instances;
 - disabled mutation creates no checkpoint;
 - enabled agent `write_file`, `patch`, and destructive terminal paths create a

@@ -210,10 +210,13 @@ class IntegrationStatusToolTests(unittest.TestCase):
         self.assertEqual(payload["mcp"]["managed"][0]["chat_status"], "needs_sign_in")
         self.assertEqual(payload["mcp"]["unmanaged"][0]["name"], "raw")
         self.assertTrue(payload["mcp"]["unmanaged"][0]["unmanaged"])
-        self.assertEqual(payload["plugins"]["items"][0]["approval"], {
-            "required": True,
-            "approved": True,
-        })
+        self.assertEqual(
+            payload["plugins"]["items"][0]["approval"],
+            {
+                "required": True,
+                "approved": True,
+            },
+        )
         self.assertEqual(payload["toolsets"]["items"][0]["name"], "web")
         self.assertEqual(payload["catalog"]["status"], "available")
         self.assertEqual(payload["catalog"]["count"], 3)
@@ -259,9 +262,7 @@ class IntegrationStatusToolTests(unittest.TestCase):
                 )
             )
         self.assertFalse(result["success"])
-        self.assertEqual(
-            result["error"]["code"], "integration_status_authority_unavailable"
-        )
+        self.assertEqual(result["error"]["code"], "integration_status_authority_unavailable")
         self.assertEqual(self.channels.calls, [])
 
     def test_reads_are_explicitly_read_only(self):
@@ -467,9 +468,7 @@ class IntegrationStatusReadOnlyTests(unittest.TestCase):
 
     def test_personal_foreign_owner_is_rejected_before_channels(self):
         (self.profile / ".community-profile-owner.json").write_text(
-            json.dumps(
-                {"subject": "someone-else", "tenant_id": "tenant-1", "organization_id": ""}
-            ),
+            json.dumps({"subject": "someone-else", "tenant_id": "tenant-1", "organization_id": ""}),
             encoding="utf-8",
         )
         channels = FakeChannelsService()
@@ -562,7 +561,7 @@ class BrainIntegrationsSkillTests(unittest.IsolatedAsyncioTestCase):
         self.service = app.service
 
     def _skill_dir(self, profile: Path) -> Path:
-        return profile / "skills" / "big-brother" / "brain-integrations"
+        return profile / "skills" / "brain" / "brain-integrations"
 
     def _assert_installed(self, skill_dir: Path, packaged: Path = PACKAGED) -> None:
         for path in sorted(packaged.rglob("*")):
@@ -571,15 +570,26 @@ class BrainIntegrationsSkillTests(unittest.IsolatedAsyncioTestCase):
             relative = path.relative_to(packaged)
             self.assertEqual((skill_dir / relative).read_bytes(), path.read_bytes())
 
-    async def test_startup_installs_the_skill_for_big_brother_only(self):
+    async def test_startup_installs_the_skill_for_brain_only(self):
         other = self.profiles / "worker"
         other.mkdir(parents=True)
         (other / "config.yaml").write_text("model:\n  default: auto\n", encoding="utf-8")
+        legacy = self.root / "skills" / "big-brother" / "brain-integrations"
+        legacy.mkdir(parents=True)
+        (legacy / "SKILL.md").write_text("legacy guidance\n", encoding="utf-8")
 
         await self.service.ensure_default_agent()
 
         self._assert_installed(self._skill_dir(self.root))
         self.assertFalse(self._skill_dir(other).exists())
+        self.assertFalse(legacy.exists())
+        archived = list(
+            (self.root / "snapshots" / "migrations").glob("legacy-brain-integrations-*")
+        )
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(
+            (archived[0] / "SKILL.md").read_text(encoding="utf-8"), "legacy guidance\n"
+        )
 
     async def test_startup_resyncs_changed_packaged_files_and_reenables(self):
         await self.service.ensure_default_agent()
@@ -596,9 +606,7 @@ class BrainIntegrationsSkillTests(unittest.IsolatedAsyncioTestCase):
             yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
         )
 
-        with mock.patch(
-            "xnobrain.services.agents._BRAIN_INTEGRATIONS_SKILL_ROOT", packaged_copy
-        ):
+        with mock.patch("xnobrain.services.agents._BRAIN_INTEGRATIONS_SKILL_ROOT", packaged_copy):
             await self.service.ensure_default_agent()
 
         self._assert_installed(skill_dir, packaged_copy)

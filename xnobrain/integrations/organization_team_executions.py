@@ -162,6 +162,35 @@ class OrganizationTeamExecutionClient:
                 client, self.url, self.headers, suffix, body, idempotency_key=idempotency_key
             )
 
+    async def download_attachment(self, attachment_id):
+        if not isinstance(attachment_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9._-]{1,128}", attachment_id
+        ):
+            raise ServiceError(
+                "Invalid conversation attachment", status=403, code="room_attachment_unavailable"
+            )
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.get(
+                    f"{self.url}/attachments/{attachment_id}", headers=self.headers
+                )
+                if response.status_code in {403, 404}:
+                    raise ServiceError(
+                        "Conversation attachment is unavailable",
+                        status=403,
+                        code="room_attachment_unavailable",
+                    )
+                response.raise_for_status()
+                return response.content
+        except ServiceError:
+            raise
+        except httpx.HTTPError as error:
+            raise ServiceError(
+                "Conversation attachment is unavailable",
+                status=503,
+                code="organization_execution_unavailable",
+            ) from error
+
     async def authorize_output(self, body, key):
         return await self._upload_request("/output-uploads", body, f"{key}:create")
 

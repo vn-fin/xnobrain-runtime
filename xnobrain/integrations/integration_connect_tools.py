@@ -1,4 +1,4 @@
-"""Read-only Big Brother tool that requests an integration connect card."""
+"""Read-only Brain tool that requests an integration connect card."""
 
 import copy
 import ipaddress
@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..services.base import ServiceError
 from ..services.conversation_authority import HostAuthority
 from ..trusted_context import TrustedRequestContext
@@ -82,8 +82,7 @@ CONNECT_GUIDANCE = (
     "the catalog plugin_id. Both show a card, and only the user confirms the change. "
     "When you are unsure what the "
     "agent already has, call xnobrain_integration_status first and follow the "
-    "brain-integrations skill. "
-    + CLI_INTEGRATION_RULE
+    "brain-integrations skill. " + CLI_INTEGRATION_RULE
 )
 INSTRUCTION = (
     "A connect card is shown in the web chat. Ask the user to finish there. "
@@ -103,8 +102,7 @@ ORGANIZATION_CONNECT_GUIDANCE = (
     "install or enable an executable Library plugin, use kind='library_plugin' with "
     "the catalog plugin_id. Both show a card, and only the user confirms. When you "
     "are unsure what the agent already has, call xnobrain_integration_status first "
-    "and follow the brain-integrations skill. "
-    + CLI_INTEGRATION_RULE
+    "and follow the brain-integrations skill. " + CLI_INTEGRATION_RULE
 )
 
 
@@ -247,10 +245,12 @@ def resolve_target(
     """
     organization_id = str(getattr(trusted, "organization_id", "") or "")
     managed_agent_id = str(getattr(trusted, "channel_manage_agent_id", "") or "")
-    target = str(requested_agent_id or managed_agent_id or BIG_BROTHER_AGENT_ID).strip()
+    target = str(requested_agent_id or managed_agent_id or BRAIN_AGENT_ID).strip()
     has_subject = isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)
-    if organization_id and not allow_organization_channel and not (
-        managed_agent_id and has_subject and target == managed_agent_id
+    if (
+        organization_id
+        and not allow_organization_channel
+        and not (managed_agent_id and has_subject and target == managed_agent_id)
     ):
         raise _ConnectError("integration_connect_authority_required")
     if not target:

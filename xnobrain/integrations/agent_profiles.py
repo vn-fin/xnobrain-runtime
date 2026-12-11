@@ -3,9 +3,9 @@
 from .channel_platforms import PLATFORMS
 from .hermes_support import (
     AGENT_NAME_RE,
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ALIASES,
+    BRAIN_AGENT_ID,
+    BRAIN_NAME_ALIAS,
     CREDENTIAL_FILES,
     GENERATED_AGENT_ID_ALPHABET,
     GENERATED_AGENT_ID_FIRST_ALPHABET,
@@ -24,6 +24,7 @@ from .hermes_support import (
     Mapping,
     Path,
     display_llm_model,
+    is_brain_skill,
     json,
     normalize_llm_router_config,
     os,
@@ -39,12 +40,11 @@ from .hermes_support import (
 class AgentProfilesMixin:
     def _agent_name(self, value: Any) -> str:
         name = str(value or "").strip()
-        if name.casefold() in {
-            BIG_BROTHER_AGENT_ID,
-            "big brother",
-            "default",
-        }:
-            return BIG_BROTHER_AGENT_ID
+        folded = name.casefold()
+        if folded in BRAIN_AGENT_ALIASES or (
+            folded == BRAIN_NAME_ALIAS and self._existing_profile_dir(name) is None
+        ):
+            return BRAIN_AGENT_ID
         if not AGENT_NAME_RE.match(name) or ".." in name:
             raise AgentAPIError("agent name is invalid", code="invalid_agent_name")
         return name
@@ -84,7 +84,7 @@ class AgentProfilesMixin:
         return session_id
 
     def _agent_dir(self, name: str) -> Path:
-        if name == BIG_BROTHER_AGENT_ID:
+        if name == BRAIN_AGENT_ID:
             return self.root_profile
         profile_dir = self._existing_profile_dir(name)
         if profile_dir == self._legacy_profile_dir(name):
@@ -124,7 +124,7 @@ class AgentProfilesMixin:
         return self._legacy_agent_dir(name) / ".profile"
 
     def _existing_profile_dir(self, name: str) -> Path | None:
-        if name == BIG_BROTHER_AGENT_ID:
+        if name == BRAIN_AGENT_ID:
             return self.root_profile if self.root_profile.is_dir() else None
         native = self._native_profile_dir(name)
         if native.is_symlink():
@@ -137,7 +137,7 @@ class AgentProfilesMixin:
         return None
 
     def _workspace_dir_for_profile(self, name: str, profile_dir: Path) -> Path:
-        if name == BIG_BROTHER_AGENT_ID and profile_dir == self.root_profile:
+        if name == BRAIN_AGENT_ID and profile_dir == self.root_profile:
             return self.root_profile / "workspace"
         if profile_dir == self._legacy_profile_dir(name):
             return self._legacy_agent_dir(name) / "workspace"
@@ -231,9 +231,7 @@ class AgentProfilesMixin:
             rel_parent = source.relative_to(skills_root)
             frontmatter = self._read_skill_frontmatter(skill_file)
             skill_id = str(frontmatter.get("name") or source.name).strip()
-            if skill_id == BIG_BROTHER_SKILL_ID or rel_parent.parts[:1] == (
-                BIG_BROTHER_SKILL_CATEGORY,
-            ):
+            if is_brain_skill(skill_id, rel_parent):
                 continue
             if skill_id in disabled:
                 continue
@@ -262,14 +260,14 @@ class AgentProfilesMixin:
     def _ensure_agent_workspace(self, name: str, profile_dir: Path) -> Path:
         """Use the file API's workspace as every session's default directory.
 
-        Big Brother retains its administrative scope and saved configuration;
+        Brain retains its administrative scope and saved configuration;
         its per-turn CWD is selected by the runner, like other profiles.
         """
         workspace_dir = self._workspace_dir_for_profile(name, profile_dir)
         workspace_dir.mkdir(parents=True, exist_ok=True)
         config = self._read_config(profile_dir)
         configured_cwd = str(self._get_nested(config, ("terminal", "cwd"), "") or "")
-        if name != BIG_BROTHER_AGENT_ID and configured_cwd != str(workspace_dir):
+        if name != BRAIN_AGENT_ID and configured_cwd != str(workspace_dir):
             self._write_workspace_cwd(profile_dir, workspace_dir)
         self._ensure_workspace_agents(profile_dir, workspace_dir)
         return workspace_dir.resolve()

@@ -1,4 +1,4 @@
-"""Focused tests for the Big Brother integration connect tool."""
+"""Focused tests for the Brain integration connect tool."""
 
 from __future__ import annotations
 

@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from ..defaults import BIG_BROTHER_AGENT_ID, BIG_BROTHER_SKILL_ID
+from ..defaults import BRAIN_AGENT_ID, is_brain_skill
 from .base import ServiceError, iso
 
 _MAX_DIFF_BYTES = 256 * 1024
@@ -38,7 +38,7 @@ class SkillOptimizationService:
             return self._locks.setdefault(agent_id, threading.RLock())
 
     def _profile(self, agent_id: str) -> Path:
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             raise ServiceError(
                 "protected system skills cannot be optimized",
                 status=403,
@@ -57,7 +57,7 @@ class SkillOptimizationService:
         return authorize_work_context(context_id, trusted)
 
     def _skill(self, profile: Path, skill_id: str) -> tuple[Path | None, bytes | None, bool]:
-        if skill_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(skill_id):
             raise ServiceError(
                 "protected skill cannot be optimized", status=403, code="protected_skill"
             )

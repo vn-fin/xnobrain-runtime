@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 
 from opentelemetry import trace
 
-from ..integrations.run_admission import BOOT_ID, AdmissionClient, admitted_root
+from ..integrations.run_admission import BOOT_ID, AdmissionClient, admitted_root, managed
 from ..repositories.base import StoreError
 from ..repositories.custom_page_locks import (
     ConversationLease,
@@ -186,6 +186,58 @@ class RunAdmissionService:
             status=503,
             code="capacity_service_unavailable",
         )
+
+    @asynccontextmanager
+    async def admit_ephemeral(self, run_id, kind="team"):
+        """Admit a short, non-durable run (a workflow test) for its lifetime only."""
+        if not managed():
+            yield None
+            return
+        try:
+            admission = await self.client.register(run_id, kind, immediate=True)
+            if admission["state"] == "offered":
+                admission = await self.client.claim(admission)
+        except (ServiceError, StoreError) as error:
+            logging.getLogger(__name__).warning(
+                "Ephemeral run admission rejected",
+                extra={
+                    "event": "run_admission_ephemeral_rejected",
+                    "run_id": run_id,
+                    "error": error.code,
+                    "http_status_code": error.status,
+                },
+            )
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            ) from None
+        if admission["state"] != "starting":
+            logging.getLogger(__name__).warning(
+                "Ephemeral run admission rejected",
+                extra={
+                    "event": "run_admission_ephemeral_rejected",
+                    "run_id": run_id,
+                    "error": admission.get("reason_code") or "capacity_" + str(admission["state"]),
+                },
+            )
+            if admission["state"] in {"offered", "waiting"}:
+                with suppress(ServiceError):
+                    await self.client.receipt(admission, "cancelled")
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            )
+        admission = {**admission, "runtime_boot": admission.get("runtime_boot") or BOOT_ID}
+        try:
+            with admitted_root(admission):
+                with suppress(ServiceError):
+                    await self.client.receipt(admission, "running")
+                yield admission
+        finally:
+            with suppress(ServiceError):
+                await self.client.receipt(admission, "finished")
 
     async def _loop(self):
         while True:

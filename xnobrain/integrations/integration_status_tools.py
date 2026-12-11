@@ -1,4 +1,4 @@
-"""Read-only Big Brother tool that reports live integration state."""
+"""Read-only Brain tool that reports live integration state."""
 
 import copy
 import json

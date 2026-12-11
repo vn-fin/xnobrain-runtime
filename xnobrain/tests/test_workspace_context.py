@@ -38,6 +38,7 @@ class WorkspaceContextTests(unittest.TestCase):
                 )
                 manager._apply_runtime_help_guidance_override(agent, profile, workspace)
                 for prompt in (agent._build_system_prompt(None), agent._cached_system_prompt):
+                    self.assertEqual("Your name is Brain." in prompt, name == "big-brother")
                     self.assertIn("## Source citations", prompt)
                     self.assertIn("## Python environments", prompt)
                     self.assertIn(f"/opt/data/python/.{name}-venv", prompt)

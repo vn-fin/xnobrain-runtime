@@ -123,7 +123,7 @@ class TeamRoomTests(_TeamRunBase):
                     self.fail(f"Expected {expected}, got {turn}")
                 await asyncio.sleep(0.03)
 
-    async def test_unassigned_big_brother_mentions_do_not_fall_back_to_the_lead(self):
+    async def test_unassigned_brain_mentions_do_not_fall_back_to_the_lead(self):
         async with self.client() as client:
             agent = await client.post(
                 "/xnobrain/api/runtime/v1/agents", json={"display_name": "Big"}
@@ -144,7 +144,7 @@ class TeamRoomTests(_TeamRunBase):
             for index, (text, options) in enumerate(
                 [
                     ("@BigBrother hi", {}),
-                    ("@Big Brother hi", {}),
+                    ("@Brain hi", {}),
                     ("@big-brother hi", {}),
                     ("Hi", {"mention_agent_id": "big-brother"}),
                 ]
@@ -178,7 +178,7 @@ class TeamRoomTests(_TeamRunBase):
                     },
                 )
             )
-            accepted = await self.data(await self.send(client, room, "native", "@Big Brother hi"))
+            accepted = await self.data(await self.send(client, room, "native", "@Brain hi"))
             snapshot, turn = await self.wait_for_turn(
                 client, room, accepted["turns"][-1]["id"], "completed"
             )
@@ -817,12 +817,15 @@ class TeamRoomTests(_TeamRunBase):
             self.assertEqual([row[0] for row in self.calls], [join, scout, sale, join])
             self.assertIn("Upstream results:", self.calls[2][1])
             self.assertEqual(completed["active_agent_ids"], [])
+            # Main stream renders only the final synthesized answer; intermediate
+            # step outputs remain on the Team Run record.
             self.assertEqual(
                 [row["agent_id"] for row in snapshot["messages"] if row["role"] == "agent"],
-                [scout, sale, join],
+                [join],
             )
             run = await self.data(await client.get(f"{BASE}/{team_id}/runs/{turn['run_id']}"))
             self.assertEqual(run["status"], "completed")
+            self.assertEqual([step["agent_id"] for step in run["steps"]], [scout, sale])
 
     async def test_org_context_and_unavailable_member_are_denied_before_write(self):
         async with self.client() as client:
@@ -836,3 +839,156 @@ class TeamRoomTests(_TeamRunBase):
                 self.service.team_rooms.snapshot(
                     state["room"]["team_id"], TrustedRequestContext(organization_id="org_other")
                 )
+
+    async def test_multi_conversation_attachment_isolation_and_failed_run_hides_intermediate(self):
+        async with self.client() as client:
+            (room, _), (join, scout, sale) = await self.make_rooms(client)
+            state = await self.data(await client.get(room))
+            team_id = state["room"]["team_id"]
+
+            # Create two distinct conversations in the same Team.
+            r_a = await client.post(f"{room}/conversations", json={})
+            self.assertEqual(r_a.status_code, 201, r_a.text)
+            conv_a = r_a.json()["data"]
+            r_b = await client.post(f"{room}/conversations", json={})
+            self.assertEqual(r_b.status_code, 201, r_b.text)
+            conv_b = r_b.json()["data"]
+            self.assertNotEqual(conv_a["id"], conv_b["id"])
+
+            # Upload an attachment to conv_a only.
+            up = await client.post(
+                f"{room}/conversations/{conv_a['id']}/attachments",
+                files={"file": ("report.txt", b"secret-conv-a-data", "text/plain")},
+            )
+            self.assertEqual(up.status_code, 201, up.text)
+            att = up.json()["data"]
+            self.assertEqual(att["name"], "report.txt")
+
+            # Cross-conversation download & send reference must be blocked.
+            cross_dl = await client.get(
+                f"{room}/conversations/{conv_b['id']}/attachments/{att['id']}"
+            )
+            self.assertEqual(cross_dl.status_code, 403)
+            cross_send = await client.post(
+                f"{room}/messages",
+                headers={"Idempotency-Key": "cross-att"},
+                json={
+                    "client_message_id": "cross-att",
+                    "conversation_id": conv_b["id"],
+                    "text": "Read conv_a attachment",
+                    "attachment_ids": [att["id"]],
+                },
+            )
+            self.assertEqual(cross_send.status_code, 403)
+
+            # Send in conv_a with attachment -> auto-titles conv_a and succeeds.
+            sent_a = await self.data(
+                await client.post(
+                    f"{room}/messages",
+                    headers={"Idempotency-Key": "send-a-1"},
+                    json={
+                        "client_message_id": "send-a-1",
+                        "conversation_id": conv_a["id"],
+                        "text": "Review attached Q4 report",
+                        "mention_agent_id": scout,
+                        "attachment_ids": [att["id"]],
+                    },
+                )
+            )
+            self.assertEqual(sent_a["conversation"]["title"], "Review attached Q4 report")
+            turn_a = sent_a["turns"][-1]
+            snap_a, _ = await self.wait_for_turn(
+                client, f"{room}?conversation_id={conv_a['id']}", turn_a["id"], "completed"
+            )
+            self.assertEqual(len(snap_a["attachments"]), 1)
+            self.assertEqual(snap_a["attachments"][0]["id"], att["id"])
+            # Follow-up in conv_a sees the attachment without re-uploading.
+            sent_a2 = await self.data(
+                await client.post(
+                    f"{room}/messages",
+                    headers={"Idempotency-Key": "send-a-2"},
+                    json={
+                        "client_message_id": "send-a-2",
+                        "conversation_id": conv_a["id"],
+                        "text": "Follow up on report",
+                        "mention_agent_id": scout,
+                    },
+                )
+            )
+            await self.wait_for_turn(
+                client,
+                f"{room}?conversation_id={conv_a['id']}",
+                sent_a2["turns"][-1]["id"],
+                "completed",
+            )
+            self.assertIn("report.txt", self.calls[-1][1])
+
+            # Rename conv_a and verify persistence in conversation list.
+            renamed = await self.data(
+                await client.patch(
+                    f"{room}/conversations/{conv_a['id']}",
+                    json={"title": "Q4 Board Review"},
+                )
+            )
+            self.assertEqual(renamed["title"], "Q4 Board Review")
+            convs = await self.data(await client.get(f"{room}/conversations"))
+            by_id = {c["id"]: c for c in convs}
+            self.assertEqual(by_id[conv_a["id"]]["title"], "Q4 Board Review")
+
+            # Verify failed intermediate step does NOT leak as final answer in conv_b.
+            original_stream = self.service.agents.chat_stream
+
+            async def failing_sale_stream(agent_id, request):
+                if agent_id == sale:
+                    run_id = request["run_id"]
+                    yield sse({"event": "run.started", "run_id": run_id, "timestamp": 100})
+                    yield sse(
+                        {
+                            "event": "run.failed",
+                            "run_id": run_id,
+                            "error": "sale_step_failed",
+                            "timestamp": 101,
+                        }
+                    )
+                    return
+                async for item in original_stream(agent_id, request):
+                    yield item
+
+            self.service.agents.chat_stream = failing_sale_stream
+            try:
+                failed_send = await self.data(
+                    await client.post(
+                        f"{room}/messages",
+                        headers={"Idempotency-Key": "fail-b-1"},
+                        json={
+                            "client_message_id": "fail-b-1",
+                            "conversation_id": conv_b["id"],
+                            "text": "Check stock then make a quote",
+                        },
+                    )
+                )
+                snap_b, failed_turn = await self.wait_for_turn(
+                    client,
+                    f"{room}?conversation_id={conv_b['id']}",
+                    failed_send["turns"][-1]["id"],
+                    "failed",
+                )
+                self.assertEqual(failed_turn["status"], "failed")
+                # Scout succeeded before sale failed, yet zero intermediate agent messages appear.
+                self.assertEqual(
+                    [m for m in snap_b["messages"] if m["role"] == "agent"],
+                    [],
+                )
+            finally:
+                self.service.agents.chat_stream = original_stream
+
+            # Team run sessions must never appear in any agent's private conversation list.
+            for agent_id in (join, scout, sale):
+                private_list = await self.data(
+                    await client.get(f"/xnobrain/api/runtime/v1/sessions?agent={agent_id}")
+                )
+                for conv in private_list.get("conversations") or []:
+                    self.assertFalse(
+                        str(conv.get("id") or "").startswith(("room-session-", "team-exec-")),
+                        conv,
+                    )

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from xnobrain.defaults import BRAIN_SKILL_CATEGORY, LEGACY_BRAIN_SKILL_CATEGORY
 from xnobrain.handlers.api import APIHandlers
 from xnobrain.integrations import AgentManager
 from xnobrain.repositories.files import FileRepository
@@ -182,13 +183,20 @@ class SkillExportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["error"]["code"], code)
 
     async def test_reserved_control_skill_is_not_exportable(self):
-        reserved = self.profile / "skills" / "big-brother" / "hidden"
-        reserved.mkdir(parents=True)
-        (reserved / "SKILL.md").write_text("# Internal")
-        response = await self.call(
-            reference={"version": 1, "agent_id": "writer", "skill_path": "big-brother/hidden"}
-        )
-        self.assertEqual(response.status_code, 404)
+        # The former category stays reserved alongside the current one.
+        for category in (BRAIN_SKILL_CATEGORY, LEGACY_BRAIN_SKILL_CATEGORY):
+            with self.subTest(category=category):
+                reserved = self.profile / "skills" / category / "hidden"
+                reserved.mkdir(parents=True)
+                (reserved / "SKILL.md").write_text("# Internal")
+                response = await self.call(
+                    reference={
+                        "version": 1,
+                        "agent_id": "writer",
+                        "skill_path": f"{category}/hidden",
+                    }
+                )
+                self.assertEqual(response.status_code, 404)
 
     async def test_known_profile_credential_copied_into_skill_is_rejected(self):
         (self.profile / "config.yaml").write_text("api_key: fixture-personal-credential\n")

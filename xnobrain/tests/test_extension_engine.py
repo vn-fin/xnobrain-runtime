@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -958,6 +959,23 @@ class ExtensionEngineTests(unittest.TestCase):
             self.assertNotIn("RUNTIME_INTERNAL_SERVICE_TOKEN", environment)
             self.assertEqual(environment["HOME"], str(profile))
             self.assertEqual(environment["HERMES_ACCEPT_HOOKS"], "0")
+
+    def test_discovery_subprocess_uses_import_entrypoint_not_dash_m(self):
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            result = SimpleNamespace(
+                returncode=0, communicate=lambda *args, **kwargs: ("XNOBRAIN_EXTENSION_JSON=[]", "")
+            )
+            with patch.object(engine.subprocess, "Popen", return_value=result) as run:
+                engine._query(profile, "tools")
+            argv = run.call_args.args[0]
+            self.assertEqual(
+                argv,
+                [sys.executable, *engine.EXTENSION_ENGINE_ARGV, "tools", str(profile)],
+            )
+            self.assertEqual(argv[1], "-c")
+            self.assertIn("_main()", argv[2])
+            self.assertNotIn("-m", argv)
 
     def test_auto_accept_config_cannot_bypass_native_hook_approval(self):
         with tempfile.TemporaryDirectory() as root:

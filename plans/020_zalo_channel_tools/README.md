@@ -417,7 +417,7 @@ Run inside the Runtime dev container:
 
 ## Security fixes from the live test (2026-11-11)
 
-The Zalo Bot live test with Big Brother found two holes. F1 must be closed
+The Zalo Bot live test with Brain found two holes. F1 must be closed
 before more tools ship; F2 was dropped by product decision.
 
 ### Findings
@@ -463,7 +463,7 @@ before more tools ship; F2 was dropped by product decision.
   `channel_thread_out_of_scope` otherwise. Web runs may send to any allowed
   recipient. `zalo_bot_group_settings` also applies directly after in-chat
   confirmation and may change only the run's own group.
-- **F3: remove the learned recipe.** Rewrite the Big Brother profile skill
+- **F3: remove the learned recipe.** Rewrite the Brain profile skill
   `messaging-channels` to point at `send_channel_message` and drop the
   `agent send --to` lines (profile data, done with the owner's consent).
   Mention in the `send_channel_message` description that it is the only

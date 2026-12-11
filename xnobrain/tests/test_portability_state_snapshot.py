@@ -336,7 +336,9 @@ class StateSnapshotTests(unittest.TestCase):
                 connection.execute("INSERT INTO history VALUES ('synthetic-database-secret')")
             portability = PortabilityService(repository, root / "hermes")
             target = root / "shareable.zip"
-            metadata = portability.export_shareable("source", target, owner=PUBLISHER)
+            metadata = portability.export_shareable(
+                "source", target, owner=PUBLISHER, legacy_full_profile=True
+            )
             self.assertEqual(metadata["sha256"], portability._hash_file(target))
             with ZipFile(target) as archive:
                 names = archive.namelist()
@@ -386,7 +388,9 @@ class StateSnapshotTests(unittest.TestCase):
                 database.execute("INSERT INTO history VALUES ('history survives replay')")
             portability = PortabilityService(repository, root / "hermes")
             target = root / "shareable.zip"
-            metadata = portability.export_shareable("source", target, owner=PUBLISHER)
+            metadata = portability.export_shareable(
+                "source", target, owner=PUBLISHER, legacy_full_profile=True
+            )
             with patch(
                 "xnobrain.integrations.llm_router_support.LLM_ROUTER_API_BASE_URL",
                 "https://receiver.invalid/v1",

@@ -30,6 +30,9 @@ async def room_agent_chat(
     file_root=None,
     file_workspace=None,
     file_operation=None,
+    attachments_root=None,
+    attachments_workspace=None,
+    allowed_attachment_paths=None,
 ):
     if not available():
         raise ServiceError(
@@ -74,6 +77,8 @@ async def room_agent_chat(
     if room_record:
         team_id = room_record["team_id"]
         payload.update(_room_team_id=team_id, _room_turn_id=room_record["turn_id"])
+        if room_record.get("conversation_id"):
+            payload["_room_conversation_id"] = room_record["conversation_id"]
         if "file" in payload["toolsets"]:
             payload.update(
                 _room_file_root=f"team-rooms/{team_id}",
@@ -85,6 +90,15 @@ async def room_agent_chat(
         payload["_room_file_workspace"] = str(file_workspace)
         if file_operation is not None:
             payload["_room_workspace_operation"] = file_operation
+    if attachments_root is not None:
+        payload["_room_attachments_root"] = attachments_root
+        payload["_room_attachments_workspace"] = str(
+            attachments_workspace or platform.repository.data_dir.resolve()
+        )
+        if allowed_attachment_paths is not None:
+            payload["_room_allowed_attachments"] = list(allowed_attachment_paths)
+        if guard is not None:
+            payload.setdefault("_room_workspace_guard", guard)
     if (room_record and "file" in payload["toolsets"]) or file_operation is not None:
         payload["input"] += (
             "\n\nTeam Room files are shared by this Team. Use list_files for discovery and "
@@ -114,7 +128,7 @@ async def room_agent_chat(
                     await notice
                 notified = True
             if current["status"] not in _ACTIVE:
-                return current
+                return {**current, "conversation_id": conversation_id}
             await asyncio.sleep(0.1)
             current = platform.conversation_runs.get_run(agent_id, conversation_id, execution_id)
     except asyncio.CancelledError:

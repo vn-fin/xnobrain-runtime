@@ -17,17 +17,17 @@ from typing import Any, Mapping
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_APPROVAL_DEFAULT_MARKER,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
-    BIG_BROTHER_NATIVE_TOOLSETS,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ID,
+    BRAIN_APPROVAL_DEFAULT_MARKER,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
+    BRAIN_MODEL_DEFAULT_MARKER,
+    BRAIN_NATIVE_TOOLSETS,
+    BRAIN_SKILL_CATEGORY,
+    BRAIN_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     DEFAULT_PROFILE_MODEL,
-    LEGACY_BIG_BROTHER_TOOLSET,
+    LEGACY_BRAIN_TOOLSET,
 )
 from ..integrations import AgentAPIError, ConfigAPIError, LLMRouterAPIError
 from ..repositories import StoreError
@@ -85,6 +85,19 @@ class TeamsServiceMixin:
 
         result["source_revision"] = team_definition(str(result["id"]), result)["source_revision"]
         return result
+
+    def _team_agents_index(self) -> dict[str, Mapping[str, Any]]:
+        list_agents = getattr(self, "list_agents", None)
+        if not callable(list_agents):
+            return {}
+        try:
+            return {
+                str(item["id"]): item
+                for item in list_agents()
+                if isinstance(item, Mapping) and item.get("id")
+            }
+        except Exception:
+            return {}
 
     def list_teams(self) -> list[dict[str, Any]]:
         return [self._team_with_description(team) for team in self.repository.list_teams()]
@@ -187,6 +200,10 @@ class TeamsServiceMixin:
             "started_at": record["started_at"],
             "completed_at": record["ended_at"],
         }
+
+    async def test_run_team(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Run an ephemeral team verification test and return signed citations."""
+        return await self.team_runs.test_run(team_id, body)
 
     @staticmethod
     def _legacy_step_result(step: Mapping[str, Any]) -> dict[str, Any]:
