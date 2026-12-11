@@ -83,7 +83,7 @@ the ordinary bundle-v1 format, including `export_id`, manifest and checksums.
 No separate exporter or dynamic generation format is introduced.
 
 Publication requires exactly one dedicated named profile, no teams, no default/
-root/Big Brother identity, and no credentials marker. Examples have no fixed
+root/Brain identity, and no credentials marker. Examples have no fixed
 compressed, expanded or per-file byte ceiling, and retain the 10,000-file bound.
 Upload purpose `profile-example` is persisted through completion and durable
 import tasks, including recovery. Admission reserves twice the ZIP size; archive

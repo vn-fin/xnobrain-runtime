@@ -9,7 +9,7 @@ import uuid
 from contextlib import suppress
 from urllib.parse import quote
 
-from xnobrain.defaults import BIG_BROTHER_AGENT_ID
+from xnobrain.defaults import BRAIN_AGENT_ID
 from xnobrain.integrations.team_room_isolation import available as room_isolation_available
 from xnobrain.models.team_rooms import (
     RoomAttachmentRef,
@@ -44,7 +44,10 @@ from .teams import enabled_team_agent_ids
 ROOM_ADMISSION_USD = 0.01
 MAX_CONVERSATION_ATTACHMENT_BYTES = 20 * 1024 * 1024
 _ROOM_MENTION = re.compile(r"(?<![\w@])@[\w-]+")
-_BIG_BROTHER_MENTION = re.compile(r"(?<![\w@])@big(?:[ \t]+|-)?brother(?![\w-])", re.IGNORECASE)
+# The former coordinator name always addresses Brain. "@Brain" resolves through
+# member display names first so a legacy named agent called "brain" keeps it.
+_LEGACY_BRAIN_MENTION = re.compile(r"(?<![\w@])@big(?:[ \t]+|-)?brother(?![\w-])", re.IGNORECASE)
+_BRAIN_MENTION = re.compile(r"(?<![\w@])@brain(?![\w-])", re.IGNORECASE)
 
 
 class RoomError(ServiceError):
@@ -450,8 +453,8 @@ class TeamRoomService:
         text = body.get("text") or ""
         if not _ROOM_MENTION.search(text):
             return team["orchestrator_id"]
-        if _BIG_BROTHER_MENTION.search(text):
-            return BIG_BROTHER_AGENT_ID
+        if _LEGACY_BRAIN_MENTION.search(text):
+            return BRAIN_AGENT_ID
         agents = self._agents()
         names = {}
         for agent_id in enabled_team_agent_ids(team):
@@ -464,6 +467,8 @@ class TeamRoomService:
         for name in sorted(names, key=len, reverse=True):
             if re.search(rf"(?<![\w@])@{re.escape(name)}(?![\w-])", text, re.IGNORECASE):
                 return names[name]
+        if _BRAIN_MENTION.search(text):
+            return BRAIN_AGENT_ID
         raise member_unavailable()
 
     def _source(self, team_id, principal, messages, body):

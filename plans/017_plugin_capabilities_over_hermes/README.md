@@ -93,7 +93,7 @@ request carries only `{agent_id, plugin, platform, artifact_digest}`; ownership,
 tenant, workspace, hosts, paths, rules, and credentials never come from the
 browser.
 
-- Named agents require an exact durable owner marker. The logical Big Brother
+- Named agents require an exact durable owner marker. The logical Brain
   root requires the Control-published source identity or the complete managed
   workload identity plus Control's independent durable owner resolution. A
   missing root marker, the one-time source-owner enrollment attestation, and

@@ -1,10 +1,10 @@
-# 016 — Big Brother connect card and suggested replies
+# 016 — Brain connect card and suggested replies
 
 Meeting backlog item 1 (2026-11-06). Status: plan, not implemented.
 
-When a user asks Big Brother in chat to add an MCP server or plugin, the chat
+When a user asks Brain in chat to add an MCP server or plugin, the chat
 shows a **connect card**. Credentials and OAuth are entered in that card, never
-typed into chat. After each Big Brother reply the chat may also show up to three
+typed into chat. After each Brain reply the chat may also show up to three
 **suggested next message** chips.
 
 Base: branch `codex/plugins-hooks-catalog` (Runtime `7db528f`, UI `5137a1c`),
@@ -15,16 +15,16 @@ credential store, no Control changes.
 
 ### Today
 
-- Big Brother is the `big-brother` profile
+- Brain is the `big-brother` profile
   ([`xnobrain/defaults.py`](../../xnobrain/defaults.py) lines 5–30). It has no
   MCP or plugin tool of its own. Its skill
-  ([`assets/skills/big-brother-control/SKILL.md`](../../xnobrain/assets/skills/big-brother-control/SKILL.md)
+  ([`assets/skills/brain-control/SKILL.md`](../../xnobrain/assets/skills/brain-control/SKILL.md)
   line 114) points it at the `agent mcp` / `plugins` CLI through the terminal
   toolset. Adding an API-key server that way means the key is pasted into chat
   and passed on a command line. That is the problem this plan removes.
-- `GLOBAL_BIG_BROTHER_CHAT` is a UI-only flag
-  (`xnobrain-ui/src/featureFlags.ts` line 50, `VITE_FT_ENABLE_GLOBAL_BIG_BROTHER_CHAT`)
-  that mounts the floating `BigBrotherChat` (`src/App.tsx` line 856). Runtime
+- `GLOBAL_BRAIN_CHAT` is a UI-only flag
+  (`xnobrain-ui/src/featureFlags.ts` line 50, `VITE_FT_ENABLE_GLOBAL_BRAIN_CHAT`)
+  that mounts the floating `BrainChat` (`src/App.tsx` line 856). Runtime
   has no matching flag. The floating chat (`CompactConversation`) and the full
   chat (`ChatArea`) both render runs through `WorkspaceRunSteps`.
 
@@ -66,7 +66,7 @@ Status comes from `GET /agents-plugins/{agent}` (`connected`, `needs_sign_in`,
 
 New `xnobrain/integrations/integration_connect_tools.py`, same shape as
 `agent_maker_tools.py`. Installed only when the run's profile is
-`BIG_BROTHER_AGENT_ID` and the run is signed (same condition that sets
+`BRAIN_AGENT_ID` and the run is signed (same condition that sets
 `_agent_maker_principal`). Never installed for delegated children.
 
 Arguments (Pydantic, `extra="forbid"`; there is deliberately no field that
@@ -98,7 +98,7 @@ inventory, not from model text (except `reason`, `url`).
 The tool returns immediately; it does not wait for the user. OAuth leaves the
 page, so a blocking tool would be cancelled anyway.
 
-Skill update (`big-brother-control/SKILL.md`): to add or sign in to an MCP
+Skill update (`brain-control/SKILL.md`): to add or sign in to an MCP
 server or plugin MCP, call `xnobrain_integration_connect`; never ask the user to
 paste keys or tokens in chat, and never pass them to `agent mcp add`.
 
@@ -151,7 +151,7 @@ inventory by id and never uses event text for URLs or auth decisions.
   `runMessage` and hide the successful connect tool step (as for `todo`).
 - New `src/features/assistant-chat/IntegrationConnectCard.tsx`, rendered by
   `WorkspaceRunSteps` for each `connect` item, so both the floating and full
-  Big Brother chat get it:
+  Brain chat get it:
   - Loads the catalog and `GET /agents-plugins/{agent_id}`; shows
     "unavailable" if the agent is not in the user's agent list or the id is
     not in the catalog / inventory.
@@ -176,7 +176,7 @@ inventory by id and never uses event text for URLs or auth decisions.
 ### 4. Suggested next message chips
 
 Source: one small side model call in Runtime, after the answer is final. Same
-model routing as the auto-title; Big Brother interactive runs only.
+model routing as the auto-title; Brain interactive runs only.
 
 - In `conversation_stream.py`, just before `run.completed`, await
   `_suggest_next_messages(user_message, output, model)` with a 3 s timeout.
@@ -204,11 +204,11 @@ is intentional: durable runs drop events after the terminal status.
 Runtime:
 
 - `xnobrain/integrations/integration_connect_tools.py` (new)
-- `xnobrain/integrations/conversation_runner.py` (install + bind for Big Brother)
+- `xnobrain/integrations/conversation_runner.py` (install + bind for Brain)
 - `xnobrain/integrations/conversation_stream.py` (two events)
 - `xnobrain/integrations/hermes_support.py` (`_integration_connect_event`)
 - `xnobrain/services/extensions.py` (read-only lookup helper if missing)
-- `xnobrain/assets/skills/big-brother-control/SKILL.md`
+- `xnobrain/assets/skills/brain-control/SKILL.md`
 - `docs/agent-extensions.md` (connect card section)
 
 UI:
@@ -229,7 +229,7 @@ Runtime (`xnobrain/tests/`):
 - `test_integration_connect_tools.py` (new): schema rejects extra fields
   (`headers`, `api_key`); unknown agent, unknown catalog id (with candidates),
   unsupported entry, unknown plugin server; success payload built from the
-  catalog; tool absent for non-Big-Brother and unsigned runs.
+  catalog; tool absent for non-Brain and unsigned runs.
 - Stream tests next to the `approval.request` cases in `test_llm_router.py`:
   connect tool result emits `integration.connect_requested`; malformed result
   emits nothing; `run.suggestions` with a stubbed model, none on timeout, none
@@ -254,11 +254,11 @@ UI (Vitest):
   a card for that is a follow-up.
 - Prefilling the custom MCP form from `url`.
 - Persisting suggestions across reloads.
-- Connect cards in normal agent chats (tool is Big Brother only for now).
+- Connect cards in normal agent chats (tool is Brain only for now).
 
 ## Open questions
 
-1. Suggestions add one small model call per Big Brother turn. Ship always-on,
-   or behind a Runtime switch (e.g. `RUNTIME_BIG_BROTHER_SUGGESTIONS`)?
+1. Suggestions add one small model call per Brain turn. Ship always-on,
+   or behind a Runtime switch (e.g. `RUNTIME_BRAIN_SUGGESTIONS`)?
 2. Should the terminal `agent mcp add --header …` path be blocked for Big
    Brother, or is the skill rule enough for now?

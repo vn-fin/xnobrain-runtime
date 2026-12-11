@@ -33,7 +33,7 @@ class RetentionFixture:
             kanban=SimpleNamespace(delete_assignee_tasks=Mock(return_value=0)),
             agents=SimpleNamespace(sync_profiles_registry=Mock()),
             _cache=SimpleNamespace(invalidate=Mock()),
-            _is_big_brother=lambda agent: agent == "big-brother",
+            _is_brain=lambda agent: agent == "big-brother",
         )
         self.platform.delete_agent = lambda agent, **kwargs: AgentsServiceMixin.delete_agent(
             self.platform, agent, **kwargs

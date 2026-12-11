@@ -19,7 +19,7 @@ The engine synchronizer owns manifest tracking and honors explicit
 `.no-bundled-skills` markers. Existing common skills with user modifications
 remain intact. An idempotent request for an existing agent does not reseed its
 catalog or reset enabled/disabled choices. This creation path does not migrate
-BigBrother or other existing profiles.
+Brain or other existing profiles.
 
 If the configured synchronizer fails or exceeds 60 seconds, agent creation
 fails with `default_skills_initialization_failed`; the newly created profile

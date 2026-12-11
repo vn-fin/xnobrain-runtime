@@ -14,7 +14,7 @@ from uuid import UUID
 
 import httpx
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from . import control_grants, extension_policy
 from .managed_mcp import _profile_scope
 from .native_provider_packages import load_installed_definition
@@ -107,7 +107,7 @@ def execute_definition(definition, tool, args, profile):
         root_profile = Path(
             os.environ.get("HERMES_ROOT_PROFILE") or Path.home() / ".hermes"
         ).resolve()
-        agent_id = BIG_BROTHER_AGENT_ID if profile.resolve() == root_profile else profile.name
+        agent_id = BRAIN_AGENT_ID if profile.resolve() == root_profile else profile.name
         payload = {**args, "provider": provider, "agent_id": agent_id}
         if endpoint == "execute":
             payload["mode"] = mode

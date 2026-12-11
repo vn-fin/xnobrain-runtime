@@ -60,8 +60,8 @@ for filename in config.yaml SOUL.md AGENTS.md HERMES.md; do
     "profile-template/$filename"
 done
 
-# Big Brother starts from the packaged guidance, while the independent
-# profile-template remains unchanged when Big Brother later edits its files.
+# Brain starts from the packaged guidance, while the independent
+# profile-template remains unchanged when Brain later edits its files.
 apply_file "$hermes_home" "$templates_dir/SOUL.md" "$hermes_home/SOUL.md" "SOUL.md"
 apply_file "$hermes_home" "$templates_dir/AGENTS.md" "$hermes_home/AGENTS.md" "AGENTS.md"
 apply_file "$hermes_home" "$templates_dir/AGENTS.md" "$hermes_home/workspace/AGENTS.md" "workspace/AGENTS.md"
@@ -146,4 +146,4 @@ if [[ -f "$pdf_override" ]]; then
   done
 fi
 
-echo "Installed the independent XNOBrain profile template and refreshed Big Brother guidance."
+echo "Installed the independent XNOBrain profile template and refreshed Brain guidance."

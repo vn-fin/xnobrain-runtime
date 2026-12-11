@@ -342,7 +342,7 @@ fi
 chmod 0755 "$project_dir/runtime/agent-cli.sh"
 ln -sfn "$project_dir/runtime/agent-cli.sh" "$npm_prefix/bin/agent"
 
-# Install an independent seed for future profiles and refresh Big Brother's
+# Install an independent seed for future profiles and refresh Brain's
 # packaged guidance. Existing named profiles remain untouched.
 HERMES_ROOT_PROFILE="$hermes_home" HERMES_PROFILES_ROOT="$profiles_root" \
   bash "$project_dir/runtime/link-native-profiles.sh"

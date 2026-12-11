@@ -1,6 +1,6 @@
 <!-- Working overlay: authored here and copied to the profile root, never the
 user workspace. The Runtime conversation prompt adapter injects this file
-alongside workspace/AGENTS.md (including Big Brother and resumed sessions).
+alongside workspace/AGENTS.md (including Brain and resumed sessions).
 Do not copy product guidance here or use this file as the exported instructions
 field. -->
 
@@ -11,7 +11,7 @@ field. -->
 - Never create `.venv` or `venv` inside the workspace or any project within it.
 - Use exactly one uv-managed environment per profile under the shared Python
   root `/opt/data/python`: `/opt/data/python/.<profile-id>-venv`.
-  Big Brother uses `/opt/data/python/.big-brother-venv`; named profiles use
+  Brain uses `/opt/data/python/.big-brother-venv`; named profiles use
   their profile id, not a display name or project name. The Runtime supplies
   the current profile's exact path in session context.
 - Any environment outside the project must also use this shared root and uv.

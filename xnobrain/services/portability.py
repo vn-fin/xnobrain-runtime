@@ -17,17 +17,17 @@ from typing import Any, Mapping
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_APPROVAL_DEFAULT_MARKER,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
-    BIG_BROTHER_NATIVE_TOOLSETS,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ID,
+    BRAIN_APPROVAL_DEFAULT_MARKER,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
+    BRAIN_MODEL_DEFAULT_MARKER,
+    BRAIN_NATIVE_TOOLSETS,
+    BRAIN_SKILL_CATEGORY,
+    BRAIN_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     DEFAULT_PROFILE_MODEL,
-    LEGACY_BIG_BROTHER_TOOLSET,
+    LEGACY_BRAIN_TOOLSET,
 )
 from ..integrations import AgentAPIError, ConfigAPIError, LLMRouterAPIError
 from ..repositories import StoreError
@@ -133,7 +133,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 import yaml
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..repositories import FileRepository, StoreError
 
 logger = logging.getLogger(__name__)
@@ -323,7 +323,7 @@ class PortabilityService:
     ) -> dict[str, Any]:
         """Export only a profile with a durable matching verified owner."""
         self.repository._id(agent_id, "agent id")
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             raise StoreError("snapshot owner is unavailable", status=403, code="permission_denied")
         owner_path = self.repository.profile_path(agent_id) / ".community-profile-owner.json"
         try:
@@ -795,7 +795,7 @@ class PortabilityService:
             for item in manifest.get("agents", [])
             if (
                 self.root_profile.exists()
-                if item["id"] == BIG_BROTHER_AGENT_ID
+                if item["id"] == BRAIN_AGENT_ID
                 else self.repository.profile_path(item["id"]).exists()
             )
         ]
@@ -1028,7 +1028,7 @@ class PortabilityService:
         for agent_id in agent_ids:
             profile = (
                 self.root_profile
-                if agent_id == BIG_BROTHER_AGENT_ID
+                if agent_id == BRAIN_AGENT_ID
                 else self.repository.profile_path(agent_id)
             )
             if not profile.is_dir() or (shareable and profile.is_symlink()):
@@ -1080,7 +1080,7 @@ class PortabilityService:
                     not self._portable(
                         relative,
                         include_conversations,
-                        root_profile=agent_id == BIG_BROTHER_AGENT_ID,
+                        root_profile=agent_id == BRAIN_AGENT_ID,
                         managed_subtrees=managed_subtrees,
                     )
                     or (shareable and self._shareable_excluded(relative))
@@ -1863,8 +1863,8 @@ class PortabilityService:
                 metadata = {}
         metadata["name"] = target_id
         metadata["profile_name"] = target_id
-        if source_id == BIG_BROTHER_AGENT_ID:
-            metadata["display_name"] = "Big Brother (Imported)"
+        if source_id == BRAIN_AGENT_ID:
+            metadata["display_name"] = "Brain (Imported)"
             metadata["title"] = metadata["display_name"]
         metadata["updated_at"] = datetime.now(timezone.utc).isoformat()
         self.repository.atomic_json(metadata_path, metadata)
@@ -2141,13 +2141,13 @@ class PortabilityService:
         raise StoreError("could not allocate a cloned profile id", status=409, code="collision")
 
     def _available_profile_id(self, source: str) -> str:
-        if source == BIG_BROTHER_AGENT_ID:
+        if source == BRAIN_AGENT_ID:
             for _ in range(100):
-                candidate = f"big-brother-import-{uuid.uuid4().hex[:8]}"
+                candidate = f"brain-import-{uuid.uuid4().hex[:8]}"
                 if not self.repository.profile_path(candidate).exists():
                     return candidate
             raise StoreError(
-                "could not allocate an imported Big Brother profile id",
+                "could not allocate an imported Brain profile id",
                 status=409,
                 code="collision",
             )

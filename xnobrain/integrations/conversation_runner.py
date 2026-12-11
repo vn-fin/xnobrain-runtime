@@ -24,7 +24,7 @@ from ..feature_flags import (
     enabled as feature_enabled,
 )
 from .hermes_support import (
-    BIG_BROTHER_AGENT_ID,
+    BRAIN_AGENT_ID,
     LLM_ROUTER_DEFAULT_MODEL,
     MAX_TEXT_CHARS,
     AgentAPIError,
@@ -83,8 +83,8 @@ def _bind_social_channel_tools(
         return
     from ..repositories.channels import social_tools_enabled
 
-    # Big Brother starts with social tools on; every other agent starts off.
-    if not social_tools_enabled(profile_dir, default=str(prepared["name"]) == BIG_BROTHER_AGENT_ID):
+    # Brain starts with social tools on; every other agent starts off.
+    if not social_tools_enabled(profile_dir, default=str(prepared["name"]) == BRAIN_AGENT_ID):
         return
     from .channel_tools import bind_run as bind_channel_run
     from .zalo_bot_tools import bind_run as bind_zalo_bot_run
@@ -1020,7 +1020,7 @@ class ConversationRunnerMixin:
             and getattr(connect_principal, "channel_manage_agent_id", "") == name
         )
         integration_connect = organization_connect or (
-            name == BIG_BROTHER_AGENT_ID
+            name == BRAIN_AGENT_ID
             and bool(connect_principal or connect_host)
             and not getattr(connect_principal or connect_host, "organization_id", "")
         )
@@ -1614,8 +1614,8 @@ class ConversationRunnerMixin:
                 from .image_tools import install_image_tools
 
                 artifact_roots = [profile_dir / "cache"]
-                if name == BIG_BROTHER_AGENT_ID:
-                    # Big Brother already owns the root profile's tool artifacts.
+                if name == BRAIN_AGENT_ID:
+                    # Brain already owns the root profile's tool artifacts.
                     artifact_roots.append(profile_dir)
                 install_image_tools(agent, prepared["workspace_dir"], artifact_roots)
                 from .agent_maker_tools import install_tools as install_maker_tools

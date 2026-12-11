@@ -765,7 +765,7 @@ class LLMRouterConfigTests(unittest.TestCase):
         self.assertIn(expected_guidance, fake_agent._cached_system_prompt)
         self.assertNotIn("# Agent workspace", fake_agent._cached_system_prompt_static)
 
-    def test_big_brother_does_not_receive_agent_workspace_policy(self) -> None:
+    def test_brain_does_not_receive_agent_workspace_policy(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             root_profile = root / "root"
@@ -1347,13 +1347,13 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
             (root_profile / "home").mkdir()
             profile_template.mkdir()
             (root_profile / "config.yaml").write_text(
-                "model:\n  default: big-brother-model\n",
+                "model:\n  default: brain-model\n",
                 encoding="utf-8",
             )
-            (root_profile / "SOUL.md").write_text("Mutable Big Brother\n", encoding="utf-8")
-            (root_profile / "AGENTS.md").write_text("Mutable Big Brother rules\n", encoding="utf-8")
+            (root_profile / "SOUL.md").write_text("Mutable Brain\n", encoding="utf-8")
+            (root_profile / "AGENTS.md").write_text("Mutable Brain rules\n", encoding="utf-8")
             (root_profile / "memories" / "MEMORY.md").write_text(
-                "Big Brother private memory\n",
+                "Brain private memory\n",
                 encoding="utf-8",
             )
             (root_profile / "plugins" / "calendar" / "config.yaml").write_text(
@@ -2134,7 +2134,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 payload.index(b'"event":"run.completed"'),
             )
 
-    async def _run_big_brother_stream(self, root: Path, manager: AgentManager):
+    async def _run_brain_stream(self, root: Path, manager: AgentManager):
         async def run_session_agent(
             _prepared,
             *,
@@ -2162,7 +2162,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(manager, "_run_session_agent", side_effect=run_session_agent):
             return b"".join([event async for event in manager._chat_stream_events(prepared)])
 
-    async def test_conversation_stream_emits_big_brother_suggestions(self) -> None:
+    async def test_conversation_stream_emits_brain_suggestions(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             manager = AgentManager(
@@ -2174,7 +2174,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 return_value=["Connect Google Drive too", "Show my installed plugins"]
             )
             with patch.object(manager, "_suggest_next_messages", new=suggest):
-                payload = await self._run_big_brother_stream(root, manager)
+                payload = await self._run_brain_stream(root, manager)
 
             self.assertIn(b'"event":"run.suggestions"', payload)
             self.assertIn(
@@ -2196,7 +2196,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
             )
             suggest = AsyncMock(side_effect=asyncio.TimeoutError)
             with patch.object(manager, "_suggest_next_messages", new=suggest):
-                payload = await self._run_big_brother_stream(root, manager)
+                payload = await self._run_brain_stream(root, manager)
 
             self.assertNotIn(b'"event":"run.suggestions"', payload)
 
@@ -2518,7 +2518,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_runner_approves_memory_before_the_tool_saves(self) -> None:
         await self._assert_native_runner_workspace("news")
 
-    async def test_big_brother_runner_uses_file_api_workspace(self) -> None:
+    async def test_brain_runner_uses_file_api_workspace(self) -> None:
         await self._assert_native_runner_workspace("big-brother")
 
     async def _assert_native_runner_workspace(self, name: str) -> None:

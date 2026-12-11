@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..integrations.accounting_context import organization_inference
 from ..integrations.organization_team_executions import (
     OrganizationTeamExecutionClient,
@@ -65,7 +65,7 @@ class _ExecutionPlatform(TeamsServiceMixin):
         )
 
     def _enabled_team_skills(self, agent_id):
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             return super()._enabled_team_skills(agent_id)
         return []
 
@@ -80,7 +80,7 @@ class _ExecutionAgents:
         self.require_native_funding = False
 
     def list_skills(self, agent_id):
-        return self.local.list_skills(agent_id) if agent_id == BIG_BROTHER_AGENT_ID else {}
+        return self.local.list_skills(agent_id) if agent_id == BRAIN_AGENT_ID else {}
 
     def native_token(self, model):
         token = self.coordinator_tokens.get(model or self.native_default_model)
@@ -89,7 +89,7 @@ class _ExecutionAgents:
         return token
 
     async def chat(self, agent_id, request):
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             request = {
                 key: value
                 for key, value in request.items()
@@ -169,7 +169,7 @@ class _ExecutionRun(TeamRunService):
                 "utf-8", errors="ignore"
             )
         request = {**request, "message": context, "skills": []}
-        if agent_id != BIG_BROTHER_AGENT_ID:
+        if agent_id != BRAIN_AGENT_ID:
             if agent_id not in self.agents.members:
                 raise ServiceError(
                     "Room agent is outside the team", status=403, code="room_agent_not_runnable"
@@ -413,7 +413,7 @@ class _ExecutionRun(TeamRunService):
                 (team["synthesis_agent_id"], team.get("synthesis_model")),
                 *((step["agent_id"], step.get("model")) for step in workflow),
             ]
-        native_models = {model for agent, model in stages if agent == BIG_BROTHER_AGENT_ID}
+        native_models = {model for agent, model in stages if agent == BRAIN_AGENT_ID}
         if native_models and self.agents.require_native_funding:
             try:
                 for model in native_models:
@@ -424,7 +424,7 @@ class _ExecutionRun(TeamRunService):
                 )
                 raise ServiceError(str(error), status=503, code=code) from error
         elif native_models and self.analytics is not None:
-            await self.analytics.require_execution_budget(BIG_BROTHER_AGENT_ID)
+            await self.analytics.require_execution_budget(BRAIN_AGENT_ID)
 
     async def _persist(self, record):
         marker = record.get("pending_room_output")
@@ -476,7 +476,7 @@ class OrganizationTeamExecutions:
             raise ServiceError("invalid organization team member", status=400)
         team["synthesis_agent_id"] = team.get("synthesis_agent_id") or team["orchestrator_id"]
         members = {member["agent_id"]: member.get("enabled", True) for member in team["members"]}
-        members.setdefault(BIG_BROTHER_AGENT_ID, True)
+        members.setdefault(BRAIN_AGENT_ID, True)
         eligible = {agent_id for agent_id, enabled in members.items() if enabled}
         if not {team["orchestrator_id"], team["synthesis_agent_id"]} <= eligible:
             raise ServiceError("organization team role requires an enabled member", status=400)
@@ -584,12 +584,12 @@ class OrganizationTeamExecutions:
         if isinstance(agents, _ExecutionAgents):
             agents.coordinator_tokens = body.get("coordinator_tokens") or {}
             agents.native_default_model = body.get("native_default_model")
-            if not agents.native_default_model and team["orchestrator_id"] == BIG_BROTHER_AGENT_ID:
+            if not agents.native_default_model and team["orchestrator_id"] == BRAIN_AGENT_ID:
                 agents.native_default_model = team.get("coordinator_model")
             # Older non-Room dispatches could omit tokens for the two native roles.
             legacy_native_roles = (
-                team["orchestrator_id"] == team["synthesis_agent_id"] == BIG_BROTHER_AGENT_ID
-                and BIG_BROTHER_AGENT_ID not in agents.members
+                team["orchestrator_id"] == team["synthesis_agent_id"] == BRAIN_AGENT_ID
+                and BRAIN_AGENT_ID not in agents.members
                 and not body.get("native_default_model")
             )
             agents.require_native_funding = bool(

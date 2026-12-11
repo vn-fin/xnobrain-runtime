@@ -30,8 +30,8 @@ holds one `ChannelProviderDescriptor` per provider and `genericity.test.ts`
 keeps the card, hook and API provider-agnostic.
 
 Channel rules (confirm in chat before a send or settings change, a channel run
-acts only on its own chat) live only in the Big Brother skill, so other agents
-with a channel do not see them. Big Brother also carries a self-written profile
+acts only on its own chat) live only in the Brain skill, so other agents
+with a channel do not see them. Brain also carries a self-written profile
 skill, `skills/operations/messaging-channels`, that teaches `agent send`
 without asking first.
 
@@ -117,7 +117,7 @@ Each `platforms/<id>.md`: what the platform can and cannot do (for example the
 bot only receives group messages that mention it; full group history needs the
 personal account), its tools, id formats and limits.
 
-Remove the Zalo paragraph from `big-brother-control` and point to
+Remove the Zalo paragraph from `brain-control` and point to
 `social-channels`.
 
 ### R4 — Install and update the skill per agent (done 2026-11-12)
@@ -131,7 +131,7 @@ missing or differs, the whole packaged directory is rewritten with atomic file
 writes; an identical tree is left untouched. No version field or comparison is
 used. The skill is then enabled through the existing profile skill mechanism
 (`agent_skills._set_skill_enabled`, i.e. `skills.disabled` in the profile
-config). The root/Big Brother profile is included separately because the
+config). The root/Brain profile is included separately because the
 multiplex allowlist still excludes it. Profiles without an enabled channel get
 nothing, and disabling a channel does not remove the skill.
 

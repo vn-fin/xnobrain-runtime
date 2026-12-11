@@ -1,4 +1,4 @@
 interface:
-  display_name: "Big Brother Control"
+  display_name: "Brain Control"
   short_description: "Coordinate agents, skills, usage, and Kanban work"
   default_prompt: "Review platform activity and coordinate the next safe actions."

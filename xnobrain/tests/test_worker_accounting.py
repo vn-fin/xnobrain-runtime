@@ -88,7 +88,8 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
                 goal_max_turns=2,
                 max_runtime_seconds=30,
                 model_override="provider/model",
-                skills=["big-brother-control", "verify"],
+                # Tasks saved before the rename may still carry the former ID.
+                skills=["brain-control", "big-brother-control", "verify"],
             )
             kb = SimpleNamespace(
                 kanban_db_path=lambda **kw: profile / "kanban.db",
@@ -123,6 +124,7 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("synthetic", str(argv))
             self.assertEqual(argv[1:3], list(WORKER_CLI_ARGV))
             self.assertIn("-Q", argv)
+            self.assertNotIn("brain-control", argv)
             self.assertNotIn("big-brother-control", argv)
             self.assertIn("verify", argv)
             self.assertEqual(env["HERMES_KANBAN_CLAIM_LOCK"], "claim")

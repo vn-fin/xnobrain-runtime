@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from ..defaults import BIG_BROTHER_AGENT_ID, BIG_BROTHER_SKILL_ID
+from ..defaults import BRAIN_AGENT_ID, BRAIN_PROTECTED_SKILL_IDS
 from .base import ServiceError, iso
 
 _MAX_SKILL_FILE_BYTES = 200_000
@@ -22,7 +22,7 @@ _MAX_SUPPORT_BYTES = 1_048_576
 _MAX_DESCRIPTION_CHARS = 1_000
 _MAX_INVENTORY_CANDIDATES = 500
 _MAX_INVENTORY_BYTES = 8 * 1_048_576
-_PROTECTED_SKILLS = frozenset({BIG_BROTHER_SKILL_ID, "skill-optimizer"})
+_PROTECTED_SKILLS = BRAIN_PROTECTED_SKILL_IDS | {"skill-optimizer"}
 _TOKENIZER = "unicode-codepoint-estimate-v1"
 _WORKFLOW_REQUEST = (
     "Audit this agent’s effective skills in the locked work context. Inventory skills "
@@ -69,7 +69,7 @@ class SkillDoctorService:
         self.optimizations = platform.skill_optimizations
 
     def _profile(self, agent_id: str) -> Path:
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             raise ServiceError(
                 "protected system profile cannot be diagnosed here",
                 status=403,

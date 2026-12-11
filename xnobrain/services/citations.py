@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 import yaml
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from .base import ServiceError
 
 MAX_REF_CHARS = 320
@@ -623,7 +623,7 @@ def team_bundled_agent_ids(team: Mapping[str, Any]) -> list[str]:
     ]
     for raw in candidates:
         agent_id = str(raw or "").strip()
-        if not agent_id or agent_id == BIG_BROTHER_AGENT_ID or agent_id in seen:
+        if not agent_id or agent_id == BRAIN_AGENT_ID or agent_id in seen:
             continue
         seen.add(agent_id)
         ordered.append(agent_id)
