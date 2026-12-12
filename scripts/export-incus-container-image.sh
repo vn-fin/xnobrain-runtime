@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and export a compiled binary Incus system container image (.tar.zst)
+# Build and export an Incus system container image (.tar.zst)
 # directly from Dockerfile.incus-container using Docker Buildx layer caching.
 # Produces:
 #   <OUT_DIR>/xnobrain-runtime-<VERSION>-<ARCH>.tar.zst
@@ -12,6 +12,21 @@ repo_root="$(cd "${script_dir}/.." && pwd)"
 runtime_version="${RUNTIME_VERSION:?RUNTIME_VERSION is required}"
 source_revision="${SOURCE_REVISION:-$(git -C "$repo_root" rev-parse HEAD)}"
 run_env="${RUN_ENV:-prod}"
+delivery_mode="${RUNTIME_INCUS_DELIVERY_MODE:-compiled_binary}"
+case "$delivery_mode" in
+  compiled_binary)
+    payload_stage=nuitka-builder
+    variant=compiled-binary
+    ;;
+  prebuilt_source)
+    payload_stage=source-payload
+    variant=prebuilt-source
+    ;;
+  *)
+    echo "[export-incus-image] Unknown Runtime delivery mode: $delivery_mode" >&2
+    exit 1
+    ;;
+esac
 arch="${TARGET_ARCH:-x86_64}"
 platform="linux/amd64"
 if [[ "$arch" == "aarch64" || "$arch" == "arm64" ]]; then
@@ -26,7 +41,7 @@ cache_to="${BUILDX_CACHE_TO:-}"
 mkdir -p "$out_dir"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/xnobrain-incus-export.XXXXXX")"
 container_id=""
-image_tag="xnobrain-runtime-incus-export:${runtime_version}-${source_revision:0:12}"
+image_tag="xnobrain-runtime-incus-export:${runtime_version}-${source_revision:0:12}-${run_env}-${variant}"
 
 cleanup() {
   if [[ -n "$container_id" ]]; then
@@ -36,20 +51,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[export-incus-image] Building compiled binary image (${runtime_version} @ ${source_revision:0:12}, ${platform})..."
+echo "[export-incus-image] Building ${variant} image (${runtime_version} @ ${source_revision:0:12}, ${platform})..."
+image_args=(
+  --platform "$platform"
+  --file "${repo_root}/Dockerfile.incus-container"
+  --target final
+  --build-arg "SOURCE_REVISION=${source_revision}"
+  --build-arg "RUNTIME_VERSION=${runtime_version}"
+  --build-arg "RUN_ENV=${run_env}"
+  --build-arg "NUITKA_JOBS=${nuitka_jobs}"
+  --build-arg "RUNTIME_PAYLOAD_STAGE=${payload_stage}"
+  --tag "$image_tag"
+)
 if docker buildx version >/dev/null 2>&1; then
-  build_args=(
-    buildx build
-    --platform "$platform"
-    --file "${repo_root}/Dockerfile.incus-container"
-    --target final
-    --build-arg "SOURCE_REVISION=${source_revision}"
-    --build-arg "RUNTIME_VERSION=${runtime_version}"
-    --build-arg "RUN_ENV=${run_env}"
-    --build-arg "NUITKA_JOBS=${nuitka_jobs}"
-    --tag "$image_tag"
-    --load
-  )
+  build_args=(buildx build "${image_args[@]}" --load)
   if [[ -n "$cache_from" ]]; then
     build_args+=(--cache-from "$cache_from")
   fi
@@ -58,33 +73,28 @@ if docker buildx version >/dev/null 2>&1; then
   fi
   docker "${build_args[@]}" "$repo_root"
 else
-  DOCKER_BUILDKIT=1 docker build \
-    --platform "$platform" \
-    --file "${repo_root}/Dockerfile.incus-container" \
-    --target final \
-    --build-arg "SOURCE_REVISION=${source_revision}" \
-    --build-arg "RUNTIME_VERSION=${runtime_version}" \
-    --build-arg "RUN_ENV=${run_env}" \
-    --build-arg "NUITKA_JOBS=${nuitka_jobs}" \
-    --tag "$image_tag" \
-    "$repo_root"
+  DOCKER_BUILDKIT=1 docker build "${image_args[@]}" "$repo_root"
 fi
 
-echo "[export-incus-image] Verifying zero leaked Python source and systemd services inside compiled image..."
-leaked="$(
-  docker run --rm --entrypoint /bin/sh "$image_tag" -c \
-    "set -e
-    test \"\$(id -u xnobrain)\" = 1001
-    test \"\$(id -g xnobrain)\" = 1002
+echo "[export-incus-image] Verifying application payload and systemd services..."
+docker run --rm --entrypoint /bin/sh "$image_tag" -ec '
+    test "$(id -u xnobrain)" = 1001
+    test "$(id -g xnobrain)" = 1002
     test -x /usr/local/bin/xnobrain-gateway-entrypoint
     test -L /etc/systemd/system/multi-user.target.wants/xnobrain-gateway.service
     test -L /etc/systemd/system/multi-user.target.wants/xnobrain-runtime.service
-    find /opt/xnobrain-app/xnobrain -path '*/assets' -prune -o -name '*.py' ! -path '*/integrations/runtime_data_volume.py' -print | head -n 1"
-)"
-if [[ -n "$leaked" ]]; then
-  echo "[export-incus-image] ERROR: unexpected Python source file in compiled rootfs: $leaked" >&2
-  exit 1
-fi
+    test -f /opt/xnobrain-app/server.py
+    if [ "$1" = compiled_binary ]; then
+      leaked=$(find /opt/xnobrain-app/xnobrain -path "*/assets" -prune \
+        -o -name "*.py" ! -path "*/integrations/runtime_data_volume.py" -print -quit)
+      if [ -n "$leaked" ]; then
+        echo "Unexpected Python source file in compiled rootfs: $leaked" >&2
+        exit 1
+      fi
+    else
+      test -f /opt/xnobrain-app/xnobrain/__init__.py
+    fi
+' verify-payload "$delivery_mode"
 
 creation_date="$(date -u +%s)"
 serial="$(date -u +%Y%m%d_%H:%M)"
@@ -93,13 +103,13 @@ architecture: "${arch}"
 creation_date: ${creation_date}
 properties:
   architecture: "${arch}"
-  description: "XNOBrain Compiled Runtime ${runtime_version} (${source_revision:0:12})"
+  description: "XNOBrain Runtime ${runtime_version} (${source_revision:0:12}, ${variant})"
   os: "ubuntu"
   release: "noble"
   serial: "${serial}"
-  variant: "compiled-binary"
+  variant: "${variant}"
   xnobrain.runtime.architecture: "${arch}"
-  xnobrain.runtime.delivery_mode: "compiled_binary"
+  xnobrain.runtime.delivery_mode: "${delivery_mode}"
   xnobrain.runtime.environment: "${run_env}"
   xnobrain.runtime.instance_type: "container"
   xnobrain.runtime.source_revision: "${source_revision}"
@@ -162,7 +172,7 @@ cat > "$manifest_path" <<EOF
 {
   "schema_version": 1,
   "format": "incus_unified_tar_zst",
-  "delivery_mode": "compiled_binary",
+  "delivery_mode": "${delivery_mode}",
   "environment": "${run_env}",
   "version": "${runtime_version}",
   "source_revision": "${source_revision}",

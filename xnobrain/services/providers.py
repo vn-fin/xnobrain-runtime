@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from ..integrations import LLMRouterAPIError
 from ..integrations.provider_models import default_reasoning_level
 from .base import ServiceError
 from .constants import PROVIDER_DEFINITIONS, SUPPORTED_PROVIDERS
-from .helpers import cached_method
+
+PROVIDERS_CACHE_SECONDS = 30
+
+
+def _catalog_entry(item: dict[str, Any]) -> dict[str, Any]:
+    """One selectable model with its supported reasoning efforts."""
+
+    reasoning = [level for level in item.get("reasoning_levels", []) if level != "ultra"]
+    return {
+        "id": item["id"],
+        "reasoning": reasoning,
+        "default_reasoning": default_reasoning_level(reasoning),
+        "assignments": list(item.get("assignments", [])),
+    }
 
 
 class ProvidersServiceMixin:
@@ -19,10 +33,23 @@ class ProvidersServiceMixin:
     """
 
     async def providers(self) -> list[dict[str, Any]]:
-        providers, _router_available = await self._load_providers()
-        return providers
+        # The list carries each provider's model catalog, so it must follow
+        # assignment changes: reuse a router-backed result for a short window
+        # only, never for the life of the process.
+        cache = self._cache
+        hit, value = cache.get("providers")
+        if hit and time.monotonic() - value[0] < PROVIDERS_CACHE_SECONDS:
+            return value[1]
+        async with cache.async_lock("providers"):
+            hit, value = cache.get("providers")
+            if hit and time.monotonic() - value[0] < PROVIDERS_CACHE_SECONDS:
+                return value[1]
+            version = cache.version("providers")
+            providers, router_available = await self._load_providers()
+            if router_available:
+                cache.store("providers", (time.monotonic(), providers), version)
+            return providers
 
-    @cached_method("providers", cache_when=lambda result: result[1])
     async def _load_providers(self) -> tuple[list[dict[str, Any]], bool]:
         try:
             models = (await self.router.list_models())["data"]
@@ -64,6 +91,11 @@ class ProvidersServiceMixin:
                     "connection_count": 0,
                     "available_models": available_models,
                     "model_assignments": model_assignments,
+                    # Same entries as GET /providers/{id}/models, so one call
+                    # returns every connected provider's selectable models.
+                    "models": [
+                        _catalog_entry(item) for item in models if item.get("provider") == provider
+                    ],
                 }
             )
         return result, router_available
@@ -78,17 +110,7 @@ class ProvidersServiceMixin:
         return {
             "provider_id": provider,
             "default_model": str(items[0]["id"] if items else ""),
-            "models": [
-                {
-                    "id": item["id"],
-                    "reasoning": [level for level in item.get("reasoning_levels", []) if level != "ultra"],
-                    "default_reasoning": default_reasoning_level(
-                        level for level in item.get("reasoning_levels", []) if level != "ultra"
-                    ),
-                    "assignments": list(item.get("assignments", [])),
-                }
-                for item in items
-            ],
+            "models": [_catalog_entry(item) for item in items],
         }
 
     async def provider_model_reasoning(self, provider: str, model: str) -> dict[str, Any]:

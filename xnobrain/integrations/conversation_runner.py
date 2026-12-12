@@ -1621,6 +1621,9 @@ class ConversationRunnerMixin:
                 from .agent_maker_tools import install_tools as install_maker_tools
 
                 install_maker_tools(agent, conversation_id)
+                from .workflow_tools import install_tools as install_workflow_tools
+
+                install_workflow_tools(agent, conversation_id)
                 if integration_connect:
                     from .integration_connect_tools import install_tools as install_connect_tools
 
@@ -1790,6 +1793,21 @@ class ConversationRunnerMixin:
                     conversation_id,
                     run_id,
                     prepared["_agent_maker_principal"],
+                )
+            )
+        if (
+            not room_isolated
+            and prepared.get("_team_execution") is not True
+            and str(prepared["name"]) == BRAIN_AGENT_ID
+            and getattr(manager, "workflow_platform", None)
+        ):
+            from .workflow_tools import bind_run as bind_workflow_run
+
+            page_scope.enter_context(
+                bind_workflow_run(
+                    manager.workflow_platform,
+                    str(prepared["name"]),
+                    conversation_id,
                 )
             )
         if integration_connect and getattr(manager, "extensions", None):
