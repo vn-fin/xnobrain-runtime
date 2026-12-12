@@ -90,6 +90,52 @@ class ExtensionServiceTests(unittest.TestCase):
         self.assertFalse((self.profile / "config.yaml").exists())
         self.assertFalse((self.profile / "mcp.json").exists())
 
+    def test_catalog_install_reenables_an_imported_record_from_the_trusted_recipe(self):
+        state = extension_policy.load_state(self.profile)
+        state["mcp"]["context7"] = {
+            "server_name": "xnobrain-context7",
+            "enabled": False,
+            "auth_configured": False,
+            "endpoint_mode": "static",
+            "recipe_revision": 1,
+            "revision": 1,
+        }
+        extension_policy.save_state(self.profile, state)
+        trusted = TrustedRequestContext(
+            subject="person-1",
+            tenant_id="tenant-1",
+            catalog_recipe={
+                "id": "context7",
+                "recipe_revision": 1,
+                "installability": "installable",
+                "mcp": {
+                    "transport": "http",
+                    "endpoint_mode": "static",
+                    "url": "https://mcp.context7.com/mcp",
+                    "auth": {"kind": "none"},
+                },
+            },
+        )
+        with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
+            result = self.service.install_catalog(
+                "research",
+                {"catalog_id": "context7", "recipe_revision": 1, "fields": {}},
+                trusted,
+            )
+
+        self.assertTrue(result["configured"])
+        self.assertTrue(result["enabled"])
+        import yaml
+
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            config[extension_policy.MANAGED_MCP_KEY],
+            {"xnobrain-context7": {"url": "https://mcp.context7.com/mcp"}},
+        )
+        record = extension_policy.load_state(self.profile)["mcp"]["context7"]
+        self.assertTrue(record["enabled"])
+        self.assertEqual(record["revision"], 2)
+
     def test_hook_creation_is_pending_and_does_not_register_shell_hook(self):
         contract = {"valid_events": ["pre_tool_call"], "unsupported": []}
         with patch.object(extension_engine, "hook_events", return_value=contract):
@@ -336,3 +382,47 @@ class ExtensionServiceTests(unittest.TestCase):
             with self.assertRaises(AgentAPIError) as error:
                 extension_policy.trusted_required(self.profile, "xnobrain-runtime-updates")
             self.assertEqual(error.exception.code, "invalid_path")
+
+    def test_disconnect_catalog_remove_drops_disabled_and_connected_records(self):
+        state = self.service._state(self.profile)
+        state["mcp"]["deepwiki"] = {
+            "server_name": "xnobrain-deepwiki",
+            "enabled": False,
+            "endpoint_mode": "static",
+            "recipe_revision": 1,
+            "revision": 2,
+        }
+        state["mcp"]["context7"] = {
+            "server_name": "xnobrain-context7",
+            "enabled": True,
+            "endpoint_mode": "static",
+            "recipe_revision": 1,
+            "revision": 3,
+        }
+        self.service._save(self.profile, state)
+        (self.profile / "config.yaml").write_text(
+            f"{extension_policy.MANAGED_MCP_KEY}:\n"
+            "  xnobrain-context7:\n"
+            "    url: https://mcp.context7.com/mcp\n",
+            encoding="utf-8",
+        )
+
+        # Already disabled record fails without remove=True, and is removed cleanly with remove=True.
+        with self.assertRaises(ServiceError) as error:
+            self.service.disconnect_catalog("research", "deepwiki", self.trusted)
+        self.assertEqual(error.exception.status, 404)
+
+        removed_disabled = self.service.disconnect_catalog(
+            "research", "deepwiki", self.trusted, remove=True
+        )
+        self.assertTrue(removed_disabled["removed"])
+        self.assertNotIn("deepwiki", self.service._state(self.profile)["mcp"])
+
+        # Connected record is detached from config.yaml and removed from state when remove=True.
+        with patch.object(extension_engine, "mcp_disconnect") as mcp_disconnect:
+            removed_connected = self.service.disconnect_catalog(
+                "research", "context7", self.trusted, remove=True
+            )
+        self.assertTrue(removed_connected["removed"])
+        mcp_disconnect.assert_called_once_with(self.profile, "xnobrain-context7")
+        self.assertNotIn("context7", self.service._state(self.profile)["mcp"])

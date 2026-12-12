@@ -48,6 +48,7 @@ _MARKETPLACE_MANIFESTS = (
     Path(".claude-plugin") / "marketplace.json",
     Path(".agents") / "plugins" / "marketplace.json",
 )
+_MAX_MARKETPLACE_ENTRIES = 1000
 
 
 class ExtensionsService:
@@ -57,25 +58,66 @@ class ExtensionsService:
         self.store = ExtensionOperationStore(repository.data_dir)
         self.worker = ExtensionOperationWorker(self)
 
-    def _personal_identity(self, trusted: Any) -> str:
-        self._require_feature()
-        if not getattr(trusted, "subject", "") or not getattr(trusted, "tenant_id", ""):
+    def _personal_identity(
+        self,
+        trusted: Any,
+        agent_id: str | None = None,
+        *,
+        enforce_feature: bool = True,
+    ) -> str:
+        """Return the durable owner key for a verified workspace request.
+
+        Organization plugin management is accepted only for the agent named by
+        the Control-signed management header. Organization-wide plugin storage
+        such as marketplaces passes ``agent_id=None`` because Control already
+        requires an organization administrator for those paths.
+        """
+        if enforce_feature:
+            self._require_feature()
+        subject = str(getattr(trusted, "subject", "") or "")
+        tenant_id = str(getattr(trusted, "tenant_id", "") or "")
+        if not subject or not tenant_id:
             raise ServiceError(
                 "Verified personal identity required", status=401, code="identity_required"
             )
         ownership = dict(getattr(trusted, "ownership_context", None) or {})
-        if getattr(trusted, "organization_id", "") or ownership.get("owner_kind") == "organization":
-            raise ServiceError("Personal workspace required", status=403, code="permission_denied")
+        organization_id = str(getattr(trusted, "organization_id", "") or "")
+        if organization_id or ownership.get("owner_kind") == "organization":
+            if not organization_id:
+                raise ServiceError(
+                    "Organization workspace required", status=403, code="permission_denied"
+                )
+            if agent_id is not None and (
+                str(getattr(trusted, "channel_manage_agent_id", "") or "") != agent_id
+            ):
+                raise ServiceError(
+                    "Organization plugin management requires a signed agent grant",
+                    status=403,
+                    code="permission_denied",
+                )
+            if ownership.get("state", "active") != "active":
+                raise ServiceError(
+                    "Organization workspace is inactive", status=403, code="permission_denied"
+                )
+            return f"{tenant_id}\0organization:{organization_id}"
         if ownership.get("state", "active") != "active":
             raise ServiceError(
                 "Personal workspace is inactive", status=403, code="permission_denied"
             )
-        return f"{trusted.tenant_id}\0{trusted.subject}"
+        return f"{tenant_id}\0{subject}"
 
     def _profile(
-        self, agent_id: str, trusted: Any, *, recover_publication: bool = True
+        self,
+        agent_id: str,
+        trusted: Any,
+        *,
+        recover_publication: bool = True,
+        write_owner: bool = True,
+        enforce_feature: bool = True,
     ) -> tuple[Path, str]:
-        owner_key = self._personal_identity(trusted)
+        owner_key = self._personal_identity(
+            trusted, agent_id, enforce_feature=enforce_feature
+        )
         try:
             profile = Path(self.agents.profile_path(agent_id))
         except Exception as error:
@@ -93,6 +135,11 @@ class ExtensionsService:
             raise ServiceError(
                 "Profile ownership unavailable", status=403, code="permission_denied"
             )
+        ownership = dict(getattr(trusted, "ownership_context", None) or {})
+        organization_id = str(getattr(trusted, "organization_id", "") or "")
+        organization_request = bool(
+            organization_id or ownership.get("owner_kind") == "organization"
+        )
         if marker.exists():
             try:
                 owner = json.loads(marker.read_text(encoding="utf-8"))
@@ -100,15 +147,38 @@ class ExtensionsService:
                 raise ServiceError(
                     "Profile ownership unavailable", status=403, code="permission_denied"
                 ) from error
-            expected = {
-                "subject": trusted.subject,
-                "tenant_id": trusted.tenant_id,
-                "organization_id": "",
-            }
-            if owner != expected:
-                raise ServiceError(
-                    "Profile ownership unavailable", status=403, code="permission_denied"
-                )
+            if organization_request:
+                if not isinstance(owner, dict) or (
+                    owner.get("tenant_id") != trusted.tenant_id
+                    or owner.get("organization_id") != organization_id
+                ):
+                    raise ServiceError(
+                        "Profile ownership unavailable", status=403, code="permission_denied"
+                    )
+            else:
+                expected = {
+                    "subject": trusted.subject,
+                    "tenant_id": trusted.tenant_id,
+                    "organization_id": "",
+                }
+                if owner != expected:
+                    raise ServiceError(
+                        "Profile ownership unavailable", status=403, code="permission_denied"
+                    )
+        elif organization_request:
+            # The organization owns the agent profile, not the administrator who
+            # first manages it, so the marker never records the request subject
+            # as the durable owner. Read-only callers never claim the profile.
+            if not write_owner:
+                return profile, owner_key
+            self.repository.atomic_json(
+                marker,
+                {
+                    "subject": str(trusted.subject),
+                    "tenant_id": str(trusted.tenant_id),
+                    "organization_id": organization_id,
+                },
+            )
         if recover_publication:
             self._recover_publication(agent_id, profile)
             if (extension_policy.state_root(profile) / "mcp-recovery.json").exists():
@@ -128,6 +198,24 @@ class ExtensionsService:
         self._require_feature()
         profile, _owner = self._profile(agent_id, trusted, recover_publication=False)
         return profile
+
+    def authorize_read(self, agent_id: str, trusted: Any) -> bool:
+        """Authorize read-only profile access without repairing or writing it.
+
+        Uses the same ownership rule as every plugin and toolset read: verified
+        identity, active workspace, and profile-owner or organization-grant
+        match. The extension feature switch does not decide profile ownership,
+        so a channel-only run keeps its channel state while extension sections
+        report ``disabled``.
+        """
+        self._profile(
+            agent_id,
+            trusted,
+            recover_publication=False,
+            write_owner=False,
+            enforce_feature=False,
+        )
+        return True
 
     @staticmethod
     def _require_feature() -> None:
@@ -402,7 +490,7 @@ class ExtensionsService:
         if not isinstance(plugins, list):
             plugins = []
         entries, skipped = [], []
-        for item in plugins[:200]:
+        for item in plugins[:_MAX_MARKETPLACE_ENTRIES]:
             if not isinstance(item, dict):
                 skipped.append({"name": "", "reason": "invalid_source"})
                 continue
@@ -443,15 +531,19 @@ class ExtensionsService:
                     if not isinstance(repo, str):
                         raise ValueError("invalid_source")
                     entry_source, entry_ref, path = self._validate_git_source(
-                        f"https://github.com/{repo}.git", spec.get("sha") or spec.get("ref")
+                        f"https://github.com/{repo}.git",
+                        spec.get("sha") or spec.get("ref"),
+                        spec.get("path"),
                     )
                 elif isinstance(spec, dict) and spec.get("source") in {"url", "git-subdir"}:
                     if not isinstance(spec.get("url"), str):
                         raise ValueError("invalid_source")
+                    if spec.get("source") == "git-subdir" and not isinstance(spec.get("path"), str):
+                        raise ValueError("invalid_source")
                     entry_source, entry_ref, path = self._validate_git_source(
                         spec.get("url"),
                         spec.get("sha") or spec.get("ref"),
-                        spec.get("path") if spec.get("source") == "git-subdir" else None,
+                        spec.get("path"),
                     )
                 else:
                     raise ValueError("unsupported_source")
@@ -475,8 +567,14 @@ class ExtensionsService:
                     "ref": entry_ref or None,
                 }
             )
-        if len(plugins) > 200:
-            skipped.extend({"name": "", "reason": "entry_limit"} for _ in range(len(plugins) - 200))
+        for item in plugins[_MAX_MARKETPLACE_ENTRIES:]:
+            raw_name = item.get("name") if isinstance(item, dict) else ""
+            skipped.append(
+                {
+                    "name": str(raw_name)[:128] if isinstance(raw_name, str) else "",
+                    "reason": "entry_limit",
+                }
+            )
         return entries, skipped
 
     def list_marketplaces(self, trusted: Any) -> dict[str, Any]:
@@ -544,9 +642,19 @@ class ExtensionsService:
         return {"deleted": True}
 
     def list_plugins(
-        self, agent_id: str, trusted: Any, *, recover_publication: bool = True
+        self,
+        agent_id: str,
+        trusted: Any,
+        *,
+        recover_publication: bool = True,
+        read_only: bool = False,
     ) -> dict[str, Any]:
-        profile, _owner = self._profile(agent_id, trusted, recover_publication=recover_publication)
+        profile, _owner = self._profile(
+            agent_id,
+            trusted,
+            recover_publication=False if read_only else recover_publication,
+            write_owner=not read_only,
+        )
         state = self._state(profile)
         try:
             plugins = extension_engine.plugin_inventory(profile)
@@ -700,10 +808,6 @@ class ExtensionsService:
         from uuid import UUID
 
         profile, _ = self._profile(agent_id, trusted)
-        if trusted.organization_id:
-            raise ServiceError(
-                "Personal workspace required", status=422, code="mcp_workspace_unsupported"
-            )
         if not _PLUGIN_ID.fullmatch(str(plugin_id or "")):
             raise ServiceError("Unknown provider", status=422, code="invalid_provider")
         with self._lifecycle(agent_id):
@@ -803,18 +907,25 @@ class ExtensionsService:
     def _public_scan(scan: dict[str, Any]) -> dict[str, Any]:
         coverage = scan.get("coverage") or {}
         if not isinstance(coverage, dict):
+            complete = coverage == "complete_text"
             coverage = {
-                "files_scanned": int(scan.get("files", 0)),
-                "unsupported_files": []
-                if coverage == "complete_text"
-                else ["unscanned_or_nontext"],
+                "complete": complete,
+                "files_scanned": int(scan.get("files_scanned", scan.get("files", 0))),
+                "unsupported_files": scan.get(
+                    "unsupported_files", [] if complete else ["unscanned_or_nontext"]
+                ),
             }
+        unsupported_files = [
+            str(item) for item in coverage.get("unsupported_files", []) if isinstance(item, str)
+        ]
+        complete = bool(coverage.get("complete", not unsupported_files)) and not unsupported_files
         return {
             "status": scan.get("status", "BLOCKED"),
             "verdict": scan.get("verdict", "unknown"),
             "coverage": {
+                "complete": complete,
                 "files_scanned": int(coverage.get("files_scanned", 0)),
-                "unsupported_files": list(coverage.get("unsupported_files", [])),
+                "unsupported_files": unsupported_files,
             },
             "findings": [
                 {
@@ -853,7 +964,7 @@ class ExtensionsService:
     def install_catalog(self, agent_id: str, body: dict[str, Any], trusted: Any) -> dict[str, Any]:
         profile, _owner = self._profile(agent_id, trusted)
         self._set_mcp_grant(profile, trusted)
-        entry = self._catalog_entry(body, trusted)
+        entry = self._catalog_entry(body, trusted, agent_id)
         server_config, endpoint_mode, auth_configured = self._catalog_server_config(
             entry, body.get("fields", {}), body.get("connection_id")
         )
@@ -934,8 +1045,8 @@ class ExtensionsService:
             "auth_configured": auth_configured,
         }
 
-    def _catalog_entry(self, body: dict[str, Any], trusted: Any) -> dict[str, Any]:
-        self._personal_identity(trusted)
+    def _catalog_entry(self, body: dict[str, Any], trusted: Any, agent_id: str) -> dict[str, Any]:
+        self._personal_identity(trusted, agent_id)
         entry = getattr(trusted, "catalog_recipe", None)
         if not isinstance(entry, dict) or not entry:
             raise ServiceError(
@@ -1155,11 +1266,13 @@ class ExtensionsService:
             json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
-    def disconnect_catalog(self, agent_id: str, catalog_id: str, trusted: Any) -> dict[str, Any]:
+    def disconnect_catalog(
+        self, agent_id: str, catalog_id: str, trusted: Any, *, remove: bool = False
+    ) -> dict[str, Any]:
         profile, _owner = self._profile(agent_id, trusted)
         with self._lifecycle(agent_id):
-            self._detach_catalog(agent_id, profile, catalog_id, remove=False)
-        return {"agent_id": agent_id, "catalog_id": catalog_id, "enabled": False}
+            self._detach_catalog(agent_id, profile, catalog_id, remove=remove)
+        return {"agent_id": agent_id, "catalog_id": catalog_id, "enabled": False, "removed": remove}
 
     def _detach_catalog(
         self, agent_id: str, profile: Path, catalog_id: str, *, remove: bool
@@ -1330,6 +1443,7 @@ class ExtensionsService:
                         status=409,
                         code="plugin_approval_required",
                     )
+
             elif extension_policy.trusted_required(profile, plugin_id):
                 raise ServiceError(
                     "Required system plugin cannot be disabled", status=409, code="required_plugin"
@@ -1388,8 +1502,15 @@ class ExtensionsService:
             return None
         return config
 
-    def list_toolsets(self, agent_id: str, trusted: Any) -> dict[str, Any]:
-        profile, _owner = self._profile(agent_id, trusted)
+    def list_toolsets(
+        self, agent_id: str, trusted: Any, *, read_only: bool = False
+    ) -> dict[str, Any]:
+        profile, _owner = self._profile(
+            agent_id,
+            trusted,
+            recover_publication=not read_only,
+            write_owner=not read_only,
+        )
         try:
             toolsets = extension_engine.toolset_inventory(profile)
         except (ImportError, AttributeError, RuntimeError) as error:
@@ -2023,10 +2144,17 @@ class ExtensionOperationWorker:
                     "plugin_manifest_invalid",
                     "plugin_kind_unsupported",
                     "plugin_capability_forbidden",
+                    "plugin_components_unsupported",
+                    "plugin_code_blocked",
+                    "plugin_unexpected_entry",
+                    "plugin_stdio_mcp_blocked",
+                    "plugin_mcp_unsupported",
+                    "plugin_mcp_invalid",
                 }:
                     status = "BLOCKED"
                 else:
                     status = "FAILED"
+
                 # Expected errors carry fixed, public reasons; anything else stays generic.
                 message = "Operation failed"
                 if isinstance(error, (ServiceError, AgentAPIError)) and str(error):
@@ -2075,7 +2203,26 @@ class ExtensionOperationWorker:
             return
         from ..trusted_context import TrustedRequestContext
 
-        trusted = TrustedRequestContext(subject=subject, tenant_id=tenant_id)
+        if subject.startswith("organization:"):
+            organization_id = subject.partition(":")[2]
+            if not organization_id:
+                self.service.store.update(
+                    operation,
+                    status="FAILED",
+                    error={
+                        "code": "operation_identity_invalid",
+                        "message": "Operation identity is invalid",
+                    },
+                )
+                return
+            trusted = TrustedRequestContext(
+                subject=subject,
+                tenant_id=tenant_id,
+                organization_id=organization_id,
+                channel_manage_agent_id=agent_id,
+            )
+        else:
+            trusted = TrustedRequestContext(subject=subject, tenant_id=tenant_id)
         profile, _ = self.service._profile(agent_id, trusted, recover_publication=False)
         self.service._require_profile_generation(profile, inputs.get("profile_generation"))
         plugin_id = inputs["plugin_id"]
@@ -2351,6 +2498,7 @@ class ExtensionOperationWorker:
                     },
                 )
                 return
+
             shutil.copytree(stage, replacement, symlinks=False)
             with self.service._lifecycle(operation["agent_id"]):
                 self.service._require_profile_generation(profile, inputs.get("profile_generation"))

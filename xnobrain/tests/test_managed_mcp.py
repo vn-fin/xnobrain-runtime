@@ -3,12 +3,16 @@
 import asyncio
 import json
 import os
+import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from tools import mcp_tool
 
 from xnobrain.integrations import managed_mcp
 from xnobrain.integrations.extension_engine import profile_context
@@ -433,7 +437,7 @@ class ManagedMCPTests(unittest.TestCase):
             return parsed.hostname, "203.0.113.10"
 
         async def fake_start(task, config):
-            host = urlsplit(config["url"]).hostname
+            host = urlsplit(config.get("url", "")).hostname  # stdio has none
             starts.append((task.logical_name, host))
             if host in down_hosts:
                 raise ConnectionError("fixture server is down")
@@ -513,7 +517,7 @@ class ManagedMCPTests(unittest.TestCase):
         sessions, starts = {}, []
         profile = self.profiles[0]
         custom = {
-            "stdio": {"command": "npx", "args": ["some-server"]},
+            "mixed": {"command": "npx", "url": "https://mixed.example.test/mcp"},
             "plain": {"url": "http://plain.example.test/mcp"},
             "private": {"url": "https://admin.internal/mcp"},
             "oauth": {"url": "https://oauth.example.test/mcp", "auth": "oauth"},
@@ -527,7 +531,7 @@ class ManagedMCPTests(unittest.TestCase):
             self.assertEqual(
                 managed_mcp.profile_custom_mcp_status(profile, self.generations[0]),
                 {
-                    "stdio": "rejected",
+                    "mixed": "rejected",
                     "plain": "rejected",
                     "private": "rejected",
                     "oauth": "rejected",
@@ -571,19 +575,26 @@ class ManagedMCPTests(unittest.TestCase):
                 {"docs": self._server("down.example.test")},
             )
 
-    def test_removed_custom_server_is_stopped(self):
+    def test_disabled_custom_server_is_stopped_until_reenabled(self):
         sessions, starts = {}, []
         profile = self.profiles[0]
+        generation = self.generations[0]
+        configured = self._server("ok.example.test")
         with self._custom_patches(sessions, starts):
-            managed_mcp.sync_profile_mcp(
-                profile, self.generations[0], {}, {"ok": self._server("ok.test")}
-            )
-            self.assertEqual(len(self._call_installed(profile)), 1)
-            managed_mcp.sync_profile_mcp(profile, self.generations[0], {}, {})
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {"ok": configured})
+            self.assertEqual(self._call_installed(profile), ["token-a@ok.example.test"])
+
+            disabled = {"ok": {**configured, "enabled": False}}
+            managed_mcp.sync_profile_mcp(profile, generation, {}, disabled)
             self.assertEqual(self._call_installed(profile), [])
-            self.assertEqual(
-                managed_mcp.profile_custom_mcp_status(profile, self.generations[0]), {}
-            )
+            self.assertEqual(managed_mcp.native_mcp_status(profile, disabled), {"ok": "disabled"})
+
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {"ok": configured})
+            self.assertEqual(self._call_installed(profile), ["token-a@ok.example.test"])
+
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {})
+            self.assertEqual(self._call_installed(profile), [])
+            self.assertEqual(managed_mcp.profile_custom_mcp_status(profile, generation), {})
 
     def test_native_status_reports_each_server_for_the_saved_config(self):
         sessions, starts = {}, []
@@ -593,6 +604,7 @@ class ManagedMCPTests(unittest.TestCase):
             "down": self._server("down.example.test"),
             "private": {"url": "https://admin.internal/mcp"},
             "stdio": {"command": "npx"},
+            "mixed": {"command": "npx", "url": "https://mixed.example.test/mcp"},
             "off": {**self._server("off.example.test"), "enabled": False},
         }
         self.assertEqual(
@@ -601,7 +613,8 @@ class ManagedMCPTests(unittest.TestCase):
                 "ok": "pending",
                 "down": "pending",
                 "private": "pending",
-                "stdio": "rejected",
+                "stdio": "pending",
+                "mixed": "rejected",
                 "off": "disabled",
             },
         )
@@ -613,7 +626,8 @@ class ManagedMCPTests(unittest.TestCase):
                 "ok": "connected",
                 "down": "unavailable",
                 "private": "rejected",
-                "stdio": "rejected",
+                "stdio": "connected",
+                "mixed": "rejected",
                 "off": "disabled",
             },
         )
@@ -625,6 +639,139 @@ class ManagedMCPTests(unittest.TestCase):
             managed_mcp.native_mcp_status(self.profiles[1], {"ok": custom["ok"]}),
             {"ok": "pending"},
         )
+
+    def _stdio_server(self, directory, marker):
+        script = Path(directory) / "echo_server.py"
+        script.write_text(
+            "import os\n"
+            "from mcp.server.fastmcp import FastMCP\n"
+            "app = FastMCP('echo')\n"
+            "@app.tool()\n"
+            "def who() -> str:\n"
+            "    return os.environ['STDIO_MARKER']\n"
+            "import sys\n"
+            "print('stderr-' + os.environ['STDIO_MARKER'], file=sys.stderr, flush=True)\n"
+            "app.run('stdio')\n"
+        )
+        return {
+            "command": sys.executable,
+            "args": [str(script)],
+            "env": {"STDIO_MARKER": marker, "PATH": os.environ.get("PATH", "")},
+        }
+
+    def _who(self, profile):
+        """Call the stdio fixture's ``who`` tool through the profile's registry scope."""
+        from tools.registry import registry
+
+        agent = SimpleNamespace(tools=[], valid_tool_names=set(), enabled_toolsets=[])
+        scope = managed_mcp._profile_scope(profile)
+        names = [n for n in managed_mcp.install_tools(agent, profile) if n.endswith("__who")]
+        return [
+            json.loads(registry.get_entry(n, scope=scope).handler({}, context=None))["result"]
+            for n in names
+        ]
+
+    def test_stdio_custom_servers_run_profile_scoped_and_stop_on_removal(self):
+        profile_a, profile_b = self.profiles
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(mcp_tool, "_trust_gate_check", return_value=None),
+        ):
+            for profile, generation, marker in (
+                (profile_a, self.generations[0], "from-a"),
+                (profile_b, self.generations[1], "from-b"),
+            ):
+                server = self._stdio_server(directory, marker)
+                result = managed_mcp.sync_profile_mcp(profile, generation, {}, {"echo": server})
+                self.assertEqual(result, {"connected": ["custom:echo"]})
+                status = managed_mcp.profile_mcp_status(profile, generation)["custom:echo"]
+                self.assertEqual(status["status"], "connected")
+                self.assertEqual(self._who(profile), [marker])
+            managed_mcp.sync_profile_mcp(profile_a, self.generations[0], {}, {})
+            self.assertEqual(self._who(profile_a), [])
+            self.assertEqual(self._who(profile_b), ["from-b"])
+
+    def test_stdio_idle_timeout_defaults_and_explicit_values_are_kept(self):
+        profile = self.profiles[0]
+        stdio = {"command": "npx"}
+        resolve = lambda config: managed_mcp._resolved_config(profile, config, stdio=True)
+        self.assertEqual(resolve(stdio)["idle_timeout_seconds"], 600)
+        self.assertEqual(resolve({**stdio, "idle_timeout_seconds": 5})["idle_timeout_seconds"], 5)
+        nested = resolve({**stdio, "lifecycle": {"idle_timeout_seconds": 7}})
+        self.assertNotIn("idle_timeout_seconds", nested)
+
+    def test_idle_stopped_stdio_server_is_restarted_on_the_next_sync_and_call(self):
+        profile, generation = self.profiles[0], self.generations[0]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(mcp_tool, "_trust_gate_check", return_value=None),
+        ):
+            server = {**self._stdio_server(directory, "idle"), "idle_timeout_seconds": 1}
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {"echo": server})
+            task = next(iter(managed_mcp._MANAGED_TASKS.values()))
+            deadline = time.monotonic() + 15
+            while task.session is not None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertIsNone(task.session)
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {"echo": server})
+            self.assertEqual(self._who(profile), ["idle"])
+            self.assertIsNotNone(task.session)
+
+    def test_profile_disconnect_stops_only_that_profiles_stdio_server(self):
+        from xnobrain.integrations.extension_engine import mcp_disconnect
+
+        profile_a, profile_b = self.profiles
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(mcp_tool, "_trust_gate_check", return_value=None),
+        ):
+            for profile, generation, marker in (
+                (profile_a, self.generations[0], "from-a"),
+                (profile_b, self.generations[1], "from-b"),
+            ):
+                server = self._stdio_server(directory, marker)
+                managed_mcp.sync_profile_mcp(profile, generation, {}, {"echo": server})
+            mcp_disconnect(profile_a)
+            self.assertEqual(managed_mcp.profile_mcp_status(profile_a, self.generations[0]), {})
+            self.assertEqual(self._who(profile_b), ["from-b"])
+
+    def test_stdio_stderr_goes_to_each_profiles_own_log(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(mcp_tool, "_trust_gate_check", return_value=None),
+        ):
+            for profile, generation, marker in (
+                (self.profiles[0], self.generations[0], "one"),
+                (self.profiles[1], self.generations[1], "two"),
+            ):
+                server = self._stdio_server(directory, marker)
+                managed_mcp.sync_profile_mcp(profile, generation, {}, {"echo": server})
+                self._who(profile)
+            for profile, marker in ((self.profiles[0], "one"), (self.profiles[1], "two")):
+                deadline = time.monotonic() + 10
+                log = profile / "logs" / "mcp-stderr.log"
+                while time.monotonic() < deadline and not (
+                    log.exists() and f"stderr-{marker}" in log.read_text()
+                ):
+                    time.sleep(0.1)
+                self.assertIn(f"stderr-{marker}", log.read_text())
+                other = "two" if marker == "one" else "one"
+                self.assertNotIn(f"stderr-{other}", log.read_text())
+
+    def test_plugin_stdio_and_mixed_servers_stay_rejected(self):
+        profile = self.profiles[0]
+        stdio = {"command": "npx"}
+        with self.assertRaises(ValueError):
+            managed_mcp._resolved_config(profile, stdio, interpolate=False)
+        with self.assertRaises(ValueError):
+            managed_mcp._resolved_config(profile, stdio)
+        for mixed in (
+            {**stdio, "url": "https://a.example.test/mcp"},
+            {**stdio, "xnobrain_connection_id": "7f0f6f8e-6f43-4c63-a0a5-8bb9c1d6f8a1"},
+        ):
+            with self.assertRaises(ValueError):
+                managed_mcp._resolved_config(profile, mixed, stdio=True)
+        self.assertTrue(managed_mcp._unsupported_in_chat({**stdio, "url": "https://a.test/mcp"}))
 
     def test_http_client_factory_accepts_the_sdk_keyword_arguments(self):
         import inspect

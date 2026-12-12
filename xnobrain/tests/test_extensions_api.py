@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import tempfile
@@ -24,6 +26,8 @@ from xnobrain.routes import setup_routes
 from xnobrain.services.base import ServiceError
 from xnobrain.services.extensions import ExtensionsService
 from xnobrain.trusted_context import (
+    CHANNEL_MANAGE_AGENT_HEADER,
+    CHANNEL_MANAGE_SIGNATURE_HEADER,
     TRUSTED_CATALOG_RECIPE_HEADER,
     TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
     TRUSTED_CONVERSATION_CONTEXT_HEADER,
@@ -115,6 +119,36 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             result[TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER] = catalog_recipe_signature(
                 TOKEN, subject, tenant, organization, encoded
             )
+        return result
+
+    def organization_headers(
+        self,
+        method,
+        path,
+        *,
+        agent="research",
+        subject="admin-1",
+        tenant="organization-org-1",
+        organization="org-1",
+        forged=False,
+    ):
+        material = "\n".join(
+            (
+                "organization-channel-management-v1",
+                method,
+                path,
+                subject,
+                tenant,
+                organization,
+                agent,
+            )
+        )
+        signature = hmac.new(TOKEN.encode(), material.encode(), hashlib.sha256).hexdigest()
+        if forged:
+            signature = "0" * 64
+        result = self.headers(subject=subject, tenant=tenant, organization=organization)
+        result[CHANNEL_MANAGE_AGENT_HEADER] = agent
+        result[CHANNEL_MANAGE_SIGNATURE_HEADER] = signature
         return result
 
     async def test_managed_provider_mapping_contract(self):
@@ -275,6 +309,146 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             headers=self.headers(ownership={"owner_kind": "personal", "state": "revoked"}),
         )
         self.assertEqual(inactive.status_code, 403)
+
+    async def test_organization_extension_calls_require_the_signed_agent_grant(self):
+        path = f"{API_PREFIX}/agents-extension-operations/research"
+        organization = self.headers(
+            subject="admin-1", tenant="organization-org-1", organization="org-1"
+        )
+        missing = await self.client.get(path, headers=organization)
+        self.assertEqual(missing.status_code, 403, missing.text)
+        self.assertEqual(missing.json()["error"]["code"], "permission_denied")
+
+        forged = await self.client.get(
+            path, headers=self.organization_headers("GET", path, forged=True)
+        )
+        self.assertEqual(forged.status_code, 403, forged.text)
+
+        other_agent = await self.client.get(
+            path, headers=self.organization_headers("GET", path, agent="writer")
+        )
+        self.assertEqual(other_agent.status_code, 403, other_agent.text)
+
+        accepted = await self.client.get(path, headers=self.organization_headers("GET", path))
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        marker = json.loads(
+            (self.profile / ".community-profile-owner.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(marker["tenant_id"], "organization-org-1")
+        self.assertEqual(marker["organization_id"], "org-1")
+
+    async def test_organization_install_operation_processes_for_the_org_owner(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        path = f"{API_PREFIX}/agents-extension-operations/research"
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            created = await self.client.post(
+                path,
+                headers=self.organization_headers("POST", path),
+                json={
+                    "kind": "install",
+                    "plugin_id": "sample",
+                    "source": "https://example.org/sample.git",
+                    "idempotency_key": "org-install",
+                },
+            )
+            self.assertEqual(created.status_code, 202, created.text)
+            operation = self.extensions.store.claim_next()
+            self.assertIsNotNone(operation)
+            await asyncio.to_thread(self.extensions.worker._process, operation)
+        detail_path = f"{path}/{operation['operation_id']}"
+        detail = await self.client.get(
+            detail_path, headers=self.organization_headers("GET", detail_path)
+        )
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json()["data"]["status"], "COMPLETED", detail.text)
+        self.assertTrue((self.profile / "plugins" / "sample").is_dir())
+
+    async def test_organization_provider_connection_is_bound_to_the_signed_agent(self):
+        definition = {
+            "schema_version": 1,
+            "id": "kiotviet",
+            "revision": 1,
+            "version": "1.0.0",
+            "name": {"en": "KiotViet"},
+            "description": {"en": "Test provider"},
+            "tools": [
+                {
+                    "name": "get_product",
+                    "mode": "read",
+                    "description": "Get a product by ID",
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                }
+            ],
+            "connection_fields": [
+                {
+                    "name": "token",
+                    "kind": "text",
+                    "secret": True,
+                    "required": True,
+                    "max_length": 128,
+                    "label": {"en": "Access token"},
+                }
+            ],
+            "skill": {
+                "name": "kiotviet",
+                "path": "skills/kiotviet/SKILL.md",
+                "description": "Look up products",
+            },
+        }
+        plugin_dir = self.profile / "plugins" / "kiotviet"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "provider.json").write_text(json.dumps(definition), encoding="utf-8")
+        extension_policy.save_state(
+            self.profile,
+            {
+                "plugins": {
+                    "kiotviet": {
+                        "native_package": {
+                            "schema_version": 1,
+                            "definition_revision": 1,
+                            "package_sha256": "a" * 64,
+                        }
+                    }
+                },
+                "hooks": {},
+                "mcp": {},
+                "revision": 1,
+            },
+        )
+        path = f"{API_PREFIX}/agents-plugins/research/plugins/kiotviet/provider-connection"
+        payload = {"connection_id": "00000000-0000-4000-8000-000000000001"}
+        organization = self.headers(
+            subject="admin-1", tenant="organization-org-1", organization="org-1"
+        )
+        denied = await self.client.put(path, json=payload, headers=organization)
+        self.assertEqual(denied.status_code, 403, denied.text)
+
+        forged = await self.client.put(
+            path, json=payload, headers=self.organization_headers("PUT", path, forged=True)
+        )
+        self.assertEqual(forged.status_code, 403, forged.text)
+
+        other_agent = await self.client.put(
+            path, json=payload, headers=self.organization_headers("PUT", path, agent="writer")
+        )
+        self.assertEqual(other_agent.status_code, 403, other_agent.text)
+
+        saved = await self.client.put(
+            path, json=payload, headers=self.organization_headers("PUT", path)
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        state = extension_policy.load_state(self.profile)
+        self.assertEqual(state["provider_connections"]["kiotviet"], payload)
+        marker = json.loads(
+            (self.profile / ".community-profile-owner.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(marker["organization_id"], "org-1")
+        self.assertEqual(marker["tenant_id"], "organization-org-1")
 
     async def test_plugin_mcp_mapping_rejects_stale_revision(self):
         state = extension_engine.load_state(self.profile)

@@ -143,6 +143,77 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-mcp-grant", repr(persisted))
         self.assertEqual(self.capacity.mcp_grants[record["id"]], "private-mcp-grant")
 
+    async def _dispatch_signed_run(self, trusted, context, conversation_id):
+        """Queue one signed run and dispatch it through the coordinator."""
+        stored = {
+            **{k: v for k, v in context.items() if k != "channel_platform"},
+            "agent_id": "agent-one",
+            "conversation_id": conversation_id,
+            "actor_user_id": trusted.subject,
+            "actor_tenant_id": trusted.tenant_id,
+        }
+        self.repository.create_conversation_context(
+            self.repository.live_profile_path("agent-one"),
+            stored,
+        )
+        record = await self.service.start_run(
+            "agent-one",
+            conversation_id,
+            {"input": "Connect Notion"},
+            ownership_context=stored,
+            trusted_context=trusted,
+        )
+        self.client.register.return_value = {**self.offer, "state": "offered"}
+        self.client.observe.return_value = {**self.offer, "state": "offered"}
+        row = next(row for row in self.capacity.store.pending() if row["id"] == record["id"])
+        await self.capacity._tick(row)
+        for _ in range(200):
+            if self.agents.received.get("run_id") == record["id"]:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.agents.received.get("run_id"), record["id"])
+        return record
+
+    async def test_organization_management_grant_restores_connect_principal(self):
+        trusted = TrustedRequestContext(
+            subject="owner",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id="agent-one",
+        )
+        await self._dispatch_signed_run(trusted, self._organization_context(), "session-one")
+        self.assertEqual(self.agents.received["_channel_connect_principal"], trusted)
+        self.assertNotIn("_agent_maker_principal", self.agents.received)
+        self.assertNotIn("_custom_page_principal", self.agents.received)
+
+    async def test_organization_run_without_grant_does_not_restore_maker_principal(self):
+        trusted = TrustedRequestContext(
+            subject="owner",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+        )
+        await self._dispatch_signed_run(trusted, self._organization_context(), "session-one")
+        self.assertNotIn("_agent_maker_principal", self.agents.received)
+
+    async def test_organization_run_with_other_agent_grant_is_not_restored(self):
+        trusted = TrustedRequestContext(
+            subject="owner",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id="other-agent",
+        )
+        await self._dispatch_signed_run(trusted, self._organization_context(), "session-one")
+        self.assertNotIn("_agent_maker_principal", self.agents.received)
+
+    async def test_personal_run_still_restores_maker_principal(self):
+        from xnobrain.services.conversations import ConversationsServiceMixin
+
+        trusted = TrustedRequestContext(subject="owner", tenant_id="tenant")
+        await self._dispatch_signed_run(
+            trusted, ConversationsServiceMixin._personal_context(), "session-one"
+        )
+        self.assertEqual(self.agents.received["_agent_maker_principal"], trusted)
+
     async def test_interrupted_room_admission_does_not_persist_or_replay_curated_input(self):
         conversation = f"{SESSION_PREFIX}queued"
         record = await self.service.start_run(

@@ -118,7 +118,13 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             202,
         ),
         "extensions_plugin_disconnect": (
-            lambda: service.disconnect_catalog(path["agent_id"], path["plugin_id"], context()),
+            lambda: service.disconnect_catalog(
+                path["agent_id"],
+                path["plugin_id"],
+                context(),
+                remove=str(request.query_params.get("remove", "")).strip().lower()
+                in {"1", "true", "yes"},
+            ),
             "extension disconnected",
             200,
         ),

@@ -2,21 +2,29 @@
 
 from typing import Any, Callable
 
+from ...trusted_context import from_request
+
 Operation = tuple[Callable[[], Any], str, int]
 
 
 def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Operation]:
     path = request.path_params
     service = handler.service.mcp
+    context = from_request(request)
     return {
         "mcp_get": (
-            lambda: service.get(path["agent_id"]),
+            lambda: service.get(path["agent_id"], context),
             "MCP config retrieved successfully",
             200,
         ),
         "mcp_put": (
-            lambda: service.update(path["agent_id"], body),
+            lambda: service.update(path["agent_id"], body, context),
             "MCP config updated successfully",
+            200,
+        ),
+        "mcp_patch": (
+            lambda: service.mutate(path["agent_id"], body, context),
+            "MCP server updated successfully",
             200,
         ),
     }

@@ -6,6 +6,9 @@ from pathlib import Path
 
 from xnobrain.integrations.hermes_support import AgentAPIError
 from xnobrain.integrations.mcp import MCPIntegrationMixin
+from xnobrain.services.base import ServiceError
+from xnobrain.services.mcp import MCPService
+from xnobrain.trusted_context import TrustedRequestContext
 
 
 class _MCPAdapter(MCPIntegrationMixin):
@@ -111,6 +114,29 @@ class MCPValidationTests(unittest.TestCase):
                 self.adapter.update_mcp("agent", servers)
             self.assertEqual(self.adapter.config, {})
 
+    def test_stdio_idle_timeout_round_trips_and_is_bounded(self) -> None:
+        for extra in ({"idle_timeout_seconds": 30}, {"lifecycle": {"idle_timeout_seconds": 86400}}):
+            with self.subTest(extra=extra):
+                self.adapter.update_mcp("agent", {"local": {"command": "npx", **extra}})
+                self.assertEqual(
+                    self.adapter.get_mcp("agent")["servers"]["local"], {"command": "npx", **extra}
+                )
+        url = "https://example.com/mcp"
+        invalid = (
+            {"command": "npx", "idle_timeout_seconds": 0},
+            {"command": "npx", "idle_timeout_seconds": 86401},
+            {"command": "npx", "idle_timeout_seconds": True},
+            {"command": "npx", "idle_timeout_seconds": "5"},
+            {"command": "npx", "lifecycle": {"idle_timeout_seconds": -1}},
+            {"command": "npx", "lifecycle": {"other": 1}},
+            {"command": "npx", "lifecycle": 5},
+            {"url": url, "idle_timeout_seconds": 30},
+            {"url": url, "lifecycle": {"idle_timeout_seconds": 30}},
+        )
+        for entry in invalid:
+            with self.subTest(entry=entry), self.assertRaises(AgentAPIError):
+                self.adapter.update_mcp("agent", {"bad": entry})
+
     def test_shadow_servers_are_hidden_and_preserved_on_edit(self) -> None:
         self.adapter.config = {
             "mcp_servers": {"plugin__docs": {"enabled": False, "xnobrain_plugin_shadow": True}}
@@ -124,6 +150,69 @@ class MCPValidationTests(unittest.TestCase):
         self.assertTrue(
             self.adapter.config["mcp_servers"]["plugin__docs"]["xnobrain_plugin_shadow"]
         )
+
+    def test_masked_env_is_kept_on_stdio_edit(self) -> None:
+        self.adapter.update_mcp(
+            "agent",
+            {"local": {"command": "npx", "env": {"API_KEY": "secret", "MODE": "a"}}},
+        )
+        masked = self.adapter.get_mcp("agent")["servers"]["local"]
+        self.assertEqual(masked["env"], {"API_KEY": "***", "MODE": "***"})
+        masked["args"] = ["-y"]
+        masked["env"]["MODE"] = "b"
+        self.adapter.update_mcp("agent", {"local": masked})
+        saved = self.adapter.config["mcp_servers"]["local"]
+        self.assertEqual(saved["env"], {"API_KEY": "secret", "MODE": "b"})
+        self.assertEqual(self.adapter.get_mcp("agent")["servers"]["local"]["env"]["API_KEY"], "***")
+
+    def test_masked_value_without_saved_counterpart_is_rejected(self) -> None:
+        self.adapter.update_mcp("agent", {"local": {"command": "npx", "env": {"A": "x"}}})
+        before = dict(self.adapter.config)
+        cases = (
+            {"local": {"command": "npx", "env": {"NEW_KEY": "***"}}},
+            {"renamed": {"command": "npx", "env": {"A": "***"}}},
+            {"remote": {"url": "https://example.com/mcp", "headers": {"Authorization": "***"}}},
+            {"local": {"url": "https://example.com/mcp", "headers": {"A": "***"}}},
+        )
+        for servers in cases:
+            with self.subTest(servers=servers), self.assertRaises(AgentAPIError) as raised:
+                self.adapter.update_mcp("agent", servers)
+            self.assertEqual(raised.exception.code, "invalid_mcp_config")
+            self.assertEqual(self.adapter.config, before)
+
+    def test_remote_literal_headers_are_unchanged(self) -> None:
+        remote = {"url": "https://example.com/mcp", "headers": {"X-Key": "literal"}}
+        self.adapter.update_mcp("agent", {"remote": remote})
+        self.assertEqual(self.adapter.config["mcp_servers"]["remote"], remote)
+        self.assertEqual(
+            self.adapter.get_mcp("agent")["servers"]["remote"]["headers"], {"X-Key": "***"}
+        )
+
+
+class MCPOrganizationGrantTests(unittest.TestCase):
+    def test_organization_mcp_management_requires_the_signed_agent(self):
+        organization = TrustedRequestContext(
+            subject="admin-1",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+        )
+        with self.assertRaises(ServiceError) as raised:
+            MCPService._require_organization_grant("research", organization)
+        self.assertEqual(raised.exception.status, 403)
+        self.assertEqual(raised.exception.code, "permission_denied")
+
+        signed = TrustedRequestContext(
+            subject="admin-1",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+            channel_manage_agent_id="research",
+        )
+        MCPService._require_organization_grant("research", signed)
+        with self.assertRaises(ServiceError):
+            MCPService._require_organization_grant("writer", signed)
+
+        personal = TrustedRequestContext(subject="person-1", tenant_id="tenant-1")
+        MCPService._require_organization_grant("research", personal)
 
 
 if __name__ == "__main__":

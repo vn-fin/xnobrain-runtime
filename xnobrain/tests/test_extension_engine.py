@@ -166,6 +166,48 @@ class ExtensionEngineTests(unittest.TestCase):
             self.assertEqual(engine.mcp_status(profile), [])
             engine.mcp_disconnect(profile, "xnobrain-context7")
 
+    def test_imported_catalog_record_without_declaration_reports_disabled(self):
+        from xnobrain.integrations import managed_mcp
+
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            save_state(
+                profile,
+                {
+                    "plugins": {},
+                    "hooks": {},
+                    "mcp": {
+                        "context7": {
+                            "server_name": "xnobrain-context7",
+                            "enabled": False,
+                            "auth_configured": False,
+                            "endpoint_mode": "static",
+                            "recipe_revision": 1,
+                            "revision": 1,
+                        }
+                    },
+                    "profile_generation": "a" * 32,
+                    "revision": 1,
+                },
+            )
+            with patch.object(managed_mcp, "profile_mcp_status", return_value={}):
+                rows = engine.mcp_status(profile)
+            self.assertEqual(
+                rows,
+                [
+                    {
+                        "catalog_id": "context7",
+                        "server_name": "xnobrain-context7",
+                        "enabled": False,
+                        "configured": False,
+                        "auth_configured": False,
+                        "revision": 1,
+                        "connected": False,
+                        "status": "disabled",
+                    }
+                ],
+            )
+
     def test_control_proxy_probe_uses_managed_task_status(self):
         from xnobrain.integrations import managed_mcp
 
@@ -881,7 +923,7 @@ class ExtensionEngineTests(unittest.TestCase):
             )
             self.assertEqual(engine.scan_plugin(plugin)["scan"]["status"], "BLOCKED")
 
-    def test_cached_bytecode_is_included_in_hash_and_blocks_approval(self):
+    def test_cached_bytecode_is_hashed_and_never_survives_scan_or_approval(self):
         with tempfile.TemporaryDirectory() as root:
             plugin = self.plugin(self.profile(root))
             previous = tree_digest(plugin)
@@ -889,7 +931,18 @@ class ExtensionEngineTests(unittest.TestCase):
             cache.mkdir()
             (cache / "__init__.cpython-311.pyc").write_bytes(b"binary-cache")
             self.assertNotEqual(tree_digest(plugin), previous)
-            self.assertEqual(engine.scan_plugin(plugin)["scan"]["status"], "BLOCKED")
+            # Source-backed generated caches are dropped before scanning, so the
+            # reviewed digest covers source only and no bytecode can execute.
+            engine.scan_plugin(plugin)
+            self.assertFalse(cache.exists())
+            self.assertEqual(tree_digest(plugin), previous)
+            # Bytecode without source fails closed instead of being dropped.
+            cache.mkdir()
+            (cache / "hidden.cpython-311.pyc").write_bytes(b"binary-cache")
+            with self.assertRaises(AgentAPIError) as error:
+                engine.scan_plugin(plugin)
+            self.assertEqual(error.exception.code, "plugin_unsafe")
+            self.assertTrue(cache.exists())
 
     def test_discovery_subprocess_does_not_inherit_service_credentials(self):
         with tempfile.TemporaryDirectory() as root:

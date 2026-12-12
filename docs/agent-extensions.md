@@ -8,10 +8,17 @@ personal workspace. XNORouter remains a separate service.
 ## Exposure and authority
 
 `FT_ENABLE_AGENT_EXTENSIONS` defaults to true; malformed values disable the new
-routes. The UI consumes `VITE_FT_ENABLE_AGENT_EXTENSIONS`. Control and Runtime
-reject extension management in organization contexts. A feature switch grants
-no ownership. All profile and operation calls require a Control-verified subject
-and tenant; an imported profile's durable owner marker must match.
+routes. The UI consumes `VITE_FT_ENABLE_AGENT_EXTENSIONS`. In an organization
+workspace, Control accepts extension management only for an organization
+administrator, and only for the exact organization agent named by
+`x-xnobrain-channel-manage-agent` with a matching
+`x-xnobrain-channel-manage-signature`. Runtime verifies that signature again and
+requires the agent in the header to equal the agent in the route. Personal
+workspaces keep the existing Control-verified subject and tenant rule. A
+feature switch grants no ownership. All profile and operation calls require a
+Control-verified subject and tenant; an imported profile's durable owner marker
+must match, and organization profiles record the organization (never `""`) in
+that marker.
 
 The Plugins destination is `/plugins?agent=<id>&tab=catalog|installed|hooks`.
 `panel=tools` opens per-agent capabilities on the existing agent route. Source
@@ -71,8 +78,7 @@ the separate `xnobrain_managed_mcp_servers` config key and run through
   to the active conversation run on each request; management calls use a
   10-minute fallback grant. The key never enters the profile. Header placeholders
   for other managed servers resolve only from the profile's own secret scope.
-  Direct public HTTPS transport uses the pinned Hermes SSRF-safe client;
-  stdio remains unsupported.
+  Direct public HTTPS transport uses the pinned Hermes SSRF-safe client.
 - Before each native conversation run, `refresh_profile_mcp` reconciles the
   profile's sessions, then `managed_mcp.install_tools` adds the connected
   tools to that agent. Native runs never call Hermes `discover_mcp_tools()`.
@@ -84,9 +90,26 @@ server and a catalog server with the same name both stay connected. Entries
 recorded as legacy catalog servers in the profile state are skipped. A
 profile with custom servers and no generation gets one on first use.
 
-Custom servers follow the catalog transport rules: public HTTPS only, no
-query string, no stdio `command`, no OAuth, and placeholders resolved only
-from the profile's secrets. They fail open per server, unlike catalog servers:
+Custom HTTP servers follow the catalog transport rules: public HTTPS only, no
+query string, no OAuth, and placeholders resolved only from the profile's
+secrets. A custom server with a `command` runs as a local stdio process
+instead, with the same `${VAR}` resolution. Stdio servers run as the Runtime
+user with no sandbox and no command allowlist, because each workspace is the
+user's own server. Their keys are literal values in the server's `env`, which
+the API masks as `***`. An entry that has both `command` and `url`, or
+`command` and a Control connection, is rejected, as is OAuth.
+
+A stdio server stops after 600 seconds without a tool call unless its entry
+sets `idle_timeout_seconds` (or `lifecycle.idle_timeout_seconds`); the next
+tool call starts it again, and it stays registered while stopped. Remote HTTP
+and catalog servers have no idle stop. Each stdio server writes its stderr to
+its own profile's `logs/mcp-stderr.log` (Hermes opens one process-wide log, so
+the Runtime routes it per profile while a task runs, without editing Hermes).
+Deleting an agent stops its MCP sessions, including stdio processes, before
+the profile directory is removed; a failure there is logged without detail and
+does not block the deletion.
+
+Custom servers fail open per server, unlike catalog servers:
 
 - An invalid entry is skipped as `rejected`.
 - An unreachable entry is skipped as `unavailable`.
@@ -94,6 +117,10 @@ from the profile's secrets. They fail open per server, unlike catalog servers:
 - An unavailable server is retried after 30 seconds. The wait doubles after
   each failure, up to 10 minutes, and resets when the server config changes.
   One dead server therefore never blocks or slows every turn.
+
+Deleting an agent stops its MCP sessions before the profile directory is
+removed; a failure there is logged without detail and does not block the
+deletion.
 
 `GET` and `PUT /agents-mcp/{agent_id}` return `chat_status`, which maps each
 profile-defined server to one of these states:
@@ -103,14 +130,30 @@ profile-defined server to one of these states:
 - `pending`: no native turn has loaded this config yet.
 - `disabled`: the entry has `enabled: false`.
 
-Stdio, `http://`, query-string and OAuth entries report `rejected` right away,
+Control can use `PATCH /agents-mcp/{agent_id}` with the signed organization
+management grant for that exact agent. The body names one case-sensitive
+server and specifies an action:
+
+| Action | Fields besides `name` and `action` | Behavior |
+| --- | --- | --- |
+| `create` | `server` with an HTTPS `url` and optional `xnobrain_connection_id` | Creates the custom entry. An occupied name returns `409 mcp_server_exists`. |
+| `set_enabled` | Boolean `enabled` | Changes only the enabled state and keeps connection metadata. A missing entry returns `404 mcp_server_not_found`. |
+| `remove` | None | Removes the entry. Repeating removal of an absent entry succeeds. |
+
+PATCH returns the same redacted projection as GET. Each mutation uses the
+profile lifecycle gate and a single atomic `config.yaml` replacement.
+`config.yaml` is the source for both execution and inventory. The legacy
+`mcp.json` output of PUT remains available to existing PUT clients. Catalog
+and plugin-managed entries have their own operations.
+
+Mixed `command`+`url`, `http://`, query-string and OAuth entries report `rejected` right away,
 without waiting for a turn. Private addresses need DNS, so they report
 `rejected` only after a native turn has loaded them. Statuses live in memory,
 so a Runtime restart resets them to `pending`. The MCP settings page shows the
 state next to each saved server. Logs name
 only the server, never its URL, headers or secrets. The model sees the tools
-as `mcp__xnb_<id>__<tool>` with the server's descriptions. Stdio, OAuth and
-private-network servers still work in the one-shot CLI path described below.
+as `mcp__xnb_<id>__<tool>` with the server's descriptions. OAuth and
+private-network servers still work only in the one-shot CLI path described below.
 
 `mcp_profile_isolation_supported()` returns true when the engine exposes the
 scoped registry API and task hooks this adapter needs, and fails closed
@@ -122,10 +165,15 @@ and agent tool injection.
 Limits: catalog MCP tools are available only in native conversation runs.
 The one-shot `chat` endpoint (team runs and delegated executions) and Kanban
 workers run the Hermes CLI as a separate per-profile subprocess. That
-subprocess runs native discovery over `mcp_servers` only, including stdio and
-OAuth entries. Catalog tools are absent there, not leaked. Catalog API keys are
+subprocess runs native discovery over `mcp_servers` only, including stdio and OAuth entries.
+Catalog tools are absent there, not leaked. Catalog API keys are
 stored by Control and never copied to Runtime profile files; shareable exports
-and imports therefore contain no catalog key.
+and imports therefore contain no catalog key. An import keeps each managed
+catalog install's recipe record but not its endpoint, headers or Control
+connection, because an archive must not choose where the agent connects. The
+install returns disabled with `auth_configured: false`; enabling it from the
+Library or the Brain connect card re-resolves the endpoint from Control's
+catalog recipe like a fresh install.
 
 Eighteen OAuth recipes are installable alongside seven non-OAuth remote recipes.
 Cobrain remains unsupported, four desktop integrations are unsupported, and the
@@ -157,8 +205,11 @@ Hermes' native one-shot path.
 Public HTTPS Git installation is staged outside Hermes discovery, records the
 resolved commit, scans every supported text file without honoring a supplied
 `.skillignore`, and publishes the plugin disabled. Optional `ref` selects a branch
-or tag. Unsupported binary/bytecode files, incomplete scans and dangerous
-findings block activation. The scanner is a review aid, not a Python sandbox.
+or tag. The review includes the scanned file count and any unsupported paths.
+High or critical findings and incomplete coverage block approval and execution.
+Policy failures also block publication, including unsupported executable kinds,
+invalid package declarations, private MCP endpoints, and unsafe artifact files.
+The scanner helps with review and does not sandbox Python.
 
 Before the digest and scan, the clone drops top-level content the plugin loader
 never reads: `.github/`, `.gitlab/`, `.circleci/`, `tests/`, `test/`, `docs/`,
@@ -166,8 +217,14 @@ never reads: `.github/`, `.gitlab/`, `.circleci/`, `tests/`, `test/`, `docs/`,
 SECURITY/CODE_OF_CONDUCT/ROADMAP/AGENTS/CLAUDE markdown, `conftest.py`,
 `pytest.ini`, `tox.ini`, `.pre-commit-config.yaml`, `.editorconfig`, and
 `.gitattributes`. Documentation examples and CI scripts therefore no longer
-block a plugin, and those files are absent from the installed artifact. A
-symlink with one of these names is kept so the digest still rejects it.
+block a plugin, and those files are absent from the installed artifact. After
+pruning, relative symlinks in a cloned Git tree that resolve strictly inside the
+selected plugin directory (for example `.cursor/skills -> ../skills`) are
+materialized into regular files or directories before `tree_digest` runs, so the
+final installed tree contains no symlinks. Absolute or escaping symlinks,
+missing targets, cycles, special files, and expansions beyond the node/file/byte
+limits fail closed with `plugin_unsafe` or `plugin_scan_incomplete`. ZIP archive
+uploads continue to reject symlinks during archive header inspection.
 
 Approval binds the exact artifact digest and record revision. Enable and native
 or CLI execution check that approval and current bytes still match. Mutations
@@ -472,11 +529,15 @@ upload.
 
 Personal workspace owners can register up to 20 public Git marketplaces. Runtime
 clones each repository synchronously, reads a bounded Claude or Codex marketplace
-manifest, and stores its parsed entries below `DATA_DIR/extensions/marketplaces.json`.
-Each marketplace is capped at 200 manifest entries. Unsupported package managers,
-invalid names, and invalid Git sources appear in `skipped` with a reason code.
-Relative entries are installed from the marketplace repository at the exact commit
-that was read, with their validated subdirectory passed as `path`.
+manifest (up to 1 MiB), and stores its parsed entries below
+`DATA_DIR/extensions/marketplaces.json`. Each marketplace is capped at 1,000
+manifest entries; any excess entries are recorded in `skipped` with reason
+`entry_limit` (preserving each entry's name when present). Unsupported package
+managers (`npm`, command sources), invalid names, and invalid Git sources appear
+in `skipped` with a reason code. Relative and `local` entries are installed from
+the marketplace repository at the exact commit that was read, with their
+validated subdirectory passed as `path`; `github`, `url`, and `git-subdir`
+source objects preserve any declared `path` subdirectory.
 
 - `GET /plugins/marketplaces` returns `{ "marketplaces": [...] }`.
 - `POST /plugins/marketplaces` accepts `{ "source": "owner/repo[#ref]" }` and returns
@@ -487,6 +548,18 @@ that was read, with their validated subdirectory passed as `path`.
 Marketplace discovery does not install code. The UI submits a selected entry to the
 existing extension install operation with its source, path, and pinned ref. It therefore
 uses the same scan, approval, and enable lifecycle as any other Git install.
+
+When converting a Claude Code plugin (`.claude-plugin/plugin.json`), Runtime
+normalizes custom `skills` paths declared in the manifest when they resolve
+safely inside the package root, and accepts both wrapped
+`{"mcpServers": {"name": {...}}}` and direct `{"name": {...}}` shapes in
+`.mcp.json`. Remote HTTP transports (`http`, `streamable-http`,
+`streamable_http`, `streamablehttp`, or URL entries without a `command`) are
+normalized to `streamable-http` and may include public HTTPS query strings (for
+example `https://mcp.context7.com/mcp?client=claude-code-plugin`). Unsupported
+entries (such as `stdio`/`sse` MCP servers, hooks, agents, commands, or invalid
+skill paths) are dropped and listed in `dropped_components`. A package with no
+supported skills or remote HTTPS MCP servers is rejected.
 
 ## MCP credentials for plugins and custom servers
 
@@ -510,23 +583,42 @@ headers during sync. Stdio entries remain unchanged.
 ## Connect card from Brain chat
 
 Brain signed runs expose the read-only `xnobrain_integration_connect` tool
-(toolset `xnobrain_integration_connect`). It accepts `kind`
-(`catalog_mcp`, `plugin_mcp`, `custom_mcp`, or `channel`), an optional target
-`agent_id` (default `big-brother`), the matching `catalog_id` or `plugin_id` +
-`server_name`, an optional public HTTPS `url` for `custom_mcp`, and an optional
-`reason`. For `channel`, it also accepts `platform` (`zalo` or `zalo_bot`) and
-no MCP fields. It has no field for headers, keys, tokens, environment, QR
-callback values, or other secrets, and it never installs, enables a channel,
-reads or saves channel credentials, or changes settings. It validates the target
-agent, the catalog entry or installed plugin MCP server, the custom URL, or the
-owned Personal channel target, then returns the connect request plus an
-instruction to finish credentials in the card. For `catalog_mcp`, Runtime
+(toolset `xnobrain_integration_connect`). It accepts `kind` (`catalog_mcp`,
+`plugin_mcp`, `custom_mcp`, `manage_mcp`, `channel`, `toolset`, or
+`library_plugin`), an optional target `agent_id` (default `big-brother`), the
+matching `catalog_id` or `plugin_id` + `server_name`, an optional public HTTPS
+`url` for `custom_mcp`, a `toolset` id plus `enabled` for `toolset`, and an
+optional `reason`. For `channel`, it also accepts `platform` (`zalo` or
+`zalo_bot`) and no MCP fields. It has no field for headers, keys, tokens,
+environment, QR callback values, or other secrets, and it never installs,
+enables a channel, reads or saves channel credentials, or changes settings. It
+validates the target agent, the catalog entry or installed plugin MCP server,
+the custom URL, the mutable/available toolset, the catalog-or-installed Library
+plugin, or the owned Personal channel target, then returns the connect request
+plus an instruction to finish credentials in the card. For `catalog_mcp`, Runtime
 fetches the plugin catalog from Control's internal
 `/xnobrain/api/control/internal/v1/plugins/catalog` endpoint using the run's
 scoped MCP grant and checks Runtime's own `ExtensionsService.capabilities()` for
 engine MCP isolation support. If Control's catalog cannot be reached or the
 grant is missing, the tool fails closed with `catalog_unavailable` without
 leaking the grant.
+
+Toolset and Library plugin cards follow the same read-only rule. `kind='toolset'`
+validates `toolset` through `ExtensionsService.list_toolsets(read_only=True)` and
+fails with `toolset_unknown`, `toolset_not_mutable`, or `toolset_unavailable`
+before returning the current and desired state plus the toolset revision. The
+agent's social channel tools are not a toolset; naming them returns
+`social_tools_use_channel` and must be handled through `kind='channel'`.
+`kind='library_plugin'` resolves the identifier against installed plugins and
+Control's executable (`kind: native`, installable) catalog entries, returning
+`library_plugin_unknown` or `library_plugin_unavailable` otherwise. The returned
+request carries `plugin_id`, `source` (`bundled:<id>` when not yet installed),
+and the current installed, approval, and scan state. When present, `source` must
+equal `bundled:` + `plugin_id`; the card rebuilds it from the plugin id rather
+than trusting the event text. Neither kind installs,
+scans, approves, enables, or toggles anything; the card performs every step and
+the user confirms it. Neither kind carries credentials in its arguments or
+events.
 
 The first web channel connect does not require an existing `owner.json` or an
 already-enabled channel. A verified signed Personal principal is checked
@@ -584,6 +676,48 @@ A channel request uses a reduced, secret-free shape:
 }
 ```
 
+A toolset request carries no auth kind and no MCP fields:
+
+```json
+{
+  "event": "integration.connect_requested",
+  "request": {
+    "id": "7a2d...",
+    "kind": "toolset",
+    "agent_id": "big-brother",
+    "display_name": "Web",
+    "toolset": "web",
+    "enabled": true,
+    "current_enabled": false,
+    "revision": 3,
+    "reason": "You asked to enable web."
+  }
+}
+```
+
+A Library plugin request carries install, approval, and scan state, never a
+credential:
+
+```json
+{
+  "event": "integration.connect_requested",
+  "request": {
+    "id": "8b3e...",
+    "kind": "library_plugin",
+    "agent_id": "big-brother",
+    "display_name": "Figma",
+    "plugin_id": "figma",
+    "source": "bundled:figma",
+    "installed": false,
+    "enabled": false,
+    "approval_required": false,
+    "approved": false,
+    "scan_status": "NOT_SCANNED",
+    "reason": "You asked to install Figma."
+  }
+}
+```
+
 The same JSON is in the stored tool message so history replay rebuilds the
 card without new persistence. Malformed or failed results emit nothing. Gateway
 turns cannot render a React card: the Runtime drains this event and returns a
@@ -611,6 +745,31 @@ just before `run.completed` because the durable-run relay stops appending
 events after a terminal status; that ordering is what lets suggestions reach
 the UI.
 
+## Read-only integration status
+
+The same signed runs expose `xnobrain_integration_status` (toolset
+`xnobrain_integration_status`), installed together with the connect tool. It
+takes an optional `agent_id` resolved and authorized by the connect tool's own
+target helper, an optional `sections` subset (`channels`, `mcp`, `plugins`,
+`toolsets`, `catalog`, `actions`), and an optional short `catalog_query`. It
+returns compact JSON under `status`: the personal or organization authority and
+target agent, per-registry channel state plus the social-tools owner switch,
+managed catalog MCP servers and raw `mcp_servers` entries flagged `unmanaged`
+with `chat_status`, installed plugins with approval and declared MCP state,
+toolsets, Control catalog availability and up to five query matches, and the
+connect kinds that currently apply plus the card to use for toolset and Library
+plugin changes (the Tools-tab and Plugins-page paths remain only as a fallback
+when those kinds are unavailable). URL query strings are stripped; headers, environment values, tokens, and
+OAuth data are never returned. It authorizes the target once, before any
+section, with a read-only profile check that applies the same owner-or-grant
+rule as extension reads and never claims the owner marker; a missing extensions
+service fails the whole call with `integration_status_authority_unavailable`.
+It calls `list_plugins` with
+`recover_publication=False` and a read-only profile resolution that never
+claims the owner marker. A disabled feature reports `disabled` and each section
+reports its own `error` without hiding the others. The bundled
+`brain-integrations` skill is installed at startup for Brain only.
+
 ## XNO-hosted platform MCP
 
 Catalog entries whose recipe declares `auth.kind = platform` and
@@ -625,10 +784,12 @@ sends only the current Control MCP grant; Control injects the hosted server's
 credential, which never reaches Runtime. Without `RUNTIME_CONTROL_URL`, the
 install fails with `503 mcp_unavailable`.
 
-Organization workspaces (`RUNTIME_WORKSPACE_OWNER_KIND=organization`) cannot
-install catalog entries, so with `FT_ENABLE_XNO_MCP` on (the default) and a
-Control URL configured, Runtime adds `xnobrain-xno-financial-statements` to
-each profile's managed servers in memory as an optional server. It is not
-written to the profile, and an installed server of the same name wins. Like
-other Control-proxied servers, it reports `needs_sign_in` until a chat run
-supplies a grant.
+Organization workspaces (`RUNTIME_WORKSPACE_OWNER_KIND=organization`) install
+catalog entries for the exact organization agent authorized by the signed
+management header; the stored connection still belongs to the organization, so
+it survives administrator changes while only that agent's runs can use it. With
+`FT_ENABLE_XNO_MCP` on (the default) and a Control URL configured, Runtime also
+adds `xnobrain-xno-financial-statements` to each profile's managed servers in
+memory as an optional server. It is not written to the profile, and an installed
+server of the same name wins. Like other Control-proxied servers, it reports
+`needs_sign_in` until a chat run supplies a grant.

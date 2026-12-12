@@ -1,5 +1,7 @@
 """MCP integration methods for the Hermes runtime adapter."""
 
+from pathlib import Path
+
 from .hermes_support import (
     AgentAPIError,
     Any,
@@ -61,7 +63,8 @@ class MCPIntegrationMixin:
         except Exception:
             return {}
 
-    def update_mcp(self, raw_name: Any, servers: Mapping[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _validated_mcp_servers(servers: Mapping[str, Any]) -> dict[str, Any]:
         from urllib.parse import urlparse
 
         def validate_string_map(path: str, value: Any) -> list[str]:
@@ -88,10 +91,13 @@ class MCPIntegrationMixin:
                 "env",
                 "url",
                 "headers",
+                "enabled",
                 "tools",
                 "xnobrain_connection_id",
                 "xnobrain_platform_id",
             }
+            if "command" in entry:
+                allowed |= {"idle_timeout_seconds", "lifecycle"}
             for key in entry:
                 if key not in allowed:
                     issues.append(f"{name}.{key} is not supported")
@@ -113,6 +119,9 @@ class MCPIntegrationMixin:
                 if "headers" in entry or "command" in entry or "xnobrain_connection_id" in entry:
                     issues.append(f"{name}.xnobrain_platform_id requires a url without headers")
 
+            if "enabled" in entry and not isinstance(entry["enabled"], bool):
+                issues.append(f"{name}.enabled must be a boolean")
+
             command = entry.get("command")
             url = entry.get("url")
             has_command = isinstance(command, str) and bool(command.strip())
@@ -122,8 +131,12 @@ class MCPIntegrationMixin:
             elif "command" in entry and not has_command:
                 issues.append(f"{name}.command must be a non-empty string")
             elif has_url:
-                parsed = urlparse(url)
-                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                try:
+                    parsed = urlparse(url)
+                    absolute = parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+                except ValueError:
+                    absolute = False
+                if not absolute:
                     issues.append(f"{name}.url must be an absolute HTTP(S) URL")
             if "url" in entry and not isinstance(url, str):
                 issues.append(f"{name}.url must be a non-empty string")
@@ -132,6 +145,28 @@ class MCPIntegrationMixin:
             for field in ("env", "headers"):
                 if field in entry:
                     issues.extend(validate_string_map(f"{name}.{field}", entry[field]))
+            idle_values = []
+            if "idle_timeout_seconds" in entry and "command" in entry:
+                idle_values.append((f"{name}.idle_timeout_seconds", entry["idle_timeout_seconds"]))
+            if "lifecycle" in entry and "command" in entry:
+                lifecycle = entry["lifecycle"]
+                if not isinstance(lifecycle, Mapping):
+                    issues.append(f"{name}.lifecycle must be an object")
+                else:
+                    for key in lifecycle:
+                        if key != "idle_timeout_seconds":
+                            issues.append(f"{name}.lifecycle.{key} is not supported")
+                    if "idle_timeout_seconds" in lifecycle:
+                        idle_values.append(
+                            (
+                                f"{name}.lifecycle.idle_timeout_seconds",
+                                lifecycle["idle_timeout_seconds"],
+                            )
+                        )
+            for path, value in idle_values:
+                # Matches managed_mcp's stdio idle stop: whole seconds, at most one day.
+                if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 86400:
+                    issues.append(f"{path} must be an integer between 1 and 86400")
             if "tools" in entry:
                 tools = entry["tools"]
                 if not isinstance(tools, Mapping):
@@ -145,7 +180,6 @@ class MCPIntegrationMixin:
                             issues.extend(validate_string_list(f"{name}.tools.{key}", tools[key]))
             return issues
 
-        profile_dir = self._require_profile(self._agent_name(raw_name))
         cleaned = copy.deepcopy(dict(servers))
         issues: list[str] = []
         for server_name, server in cleaned.items():
@@ -162,8 +196,44 @@ class MCPIntegrationMixin:
                 code="invalid_mcp_config",
             )
 
+        return cleaned
+
+    def update_mcp(self, raw_name: Any, servers: Mapping[str, Any]) -> dict[str, Any]:
+        profile_dir = self._require_profile(self._agent_name(raw_name))
+        cleaned = self._validated_mcp_servers(servers)
         config = self._read_config(profile_dir)
         existing = config.get("mcp_servers") or {}
+        # GET masks literal env/header values as "***"; a stdio server echoing it back
+        # keeps the saved value. Anything else masked has nothing to restore.
+        stale: list[str] = []
+        for server_name, server in cleaned.items():
+            saved = existing.get(server_name) if isinstance(existing, Mapping) else None
+            if isinstance(saved, dict) and "enabled" in saved:
+                server.setdefault("enabled", saved["enabled"])
+            for field in ("env", "headers"):
+                values = server.get(field)
+                if not isinstance(values, dict):
+                    continue
+                for key, value in values.items():
+                    if value != "***":
+                        continue
+                    kept = saved.get(field) if isinstance(saved, Mapping) else None
+                    if (
+                        "command" in server
+                        and isinstance(saved, Mapping)
+                        and "command" in saved
+                        and isinstance(kept, Mapping)
+                        and isinstance(kept.get(key), str)
+                    ):
+                        values[key] = kept[key]
+                    else:
+                        stale.append(f"{server_name}.{field}.{key}")
+        if stale:
+            raise AgentAPIError(
+                "Hidden value (***) has no saved counterpart; enter the value again: "
+                + ", ".join(stale),
+                code="invalid_mcp_config",
+            )
         # Plugin shadows are hidden from get_mcp, so keep them and only refuse overwrites.
         shadows = (
             {
@@ -180,13 +250,7 @@ class MCPIntegrationMixin:
                 status=422,
                 code="mcp_server_managed",
             )
-        from .extension_policy import load_state
-
-        managed_names = {
-            record.get("server_name")
-            for record in load_state(profile_dir).get("mcp", {}).values()
-            if isinstance(record, dict)
-        }
+        managed_names = self._catalog_mcp_names(profile_dir)
         if any(name in managed_names for name in cleaned):
             raise AgentAPIError(
                 "Managed MCP entries cannot be edited",
@@ -194,8 +258,60 @@ class MCPIntegrationMixin:
                 code="mcp_server_managed",
             )
         cleaned.update(shadows)
-        if cleaned:
-            config["mcp_servers"] = cleaned
+        if isinstance(existing, Mapping):
+            cleaned.update((name, existing[name]) for name in managed_names if name in existing)
+        return self._save_mcp_config(raw_name, profile_dir, config, cleaned)
+
+    def mutate_mcp(self, raw_name: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+        profile_dir = self._require_profile(self._agent_name(raw_name))
+        config = self._read_config(profile_dir)
+        servers = config.get("mcp_servers")
+        if servers is not None and not isinstance(servers, dict):
+            raise AgentAPIError("Profile MCP config is invalid", code="invalid_mcp_config")
+        servers = copy.deepcopy(servers or {})
+        name = body["name"]
+        current = servers.get(name)
+        if name in self._catalog_mcp_names(profile_dir) or (
+            isinstance(current, dict) and current.get("xnobrain_plugin_shadow")
+        ):
+            raise AgentAPIError(
+                "Managed MCP entries cannot be edited", status=422, code="mcp_server_managed"
+            )
+        action = body["action"]
+        if action == "create":
+            if name in servers:
+                raise AgentAPIError(
+                    "MCP server already exists", status=409, code="mcp_server_exists"
+                )
+            entry = body["server"]
+            if not entry["url"].startswith("https://"):
+                raise AgentAPIError("MCP server URL must use HTTPS", code="invalid_mcp_config")
+            servers.update(self._validated_mcp_servers({name: entry}))
+        elif action == "set_enabled":
+            if not isinstance(current, dict):
+                raise AgentAPIError("MCP server not found", status=404, code="mcp_server_not_found")
+            current["enabled"] = body["enabled"]
+        elif name not in servers:
+            return self.get_mcp(raw_name)
+        else:
+            del servers[name]
+        return self._save_mcp_config(raw_name, profile_dir, config, servers)
+
+    @staticmethod
+    def _catalog_mcp_names(profile_dir: Path) -> set[str]:
+        from .extension_policy import load_state
+
+        return {
+            name
+            for record in load_state(profile_dir).get("mcp", {}).values()
+            if isinstance(record, dict) and isinstance(name := record.get("server_name"), str)
+        }
+
+    def _save_mcp_config(
+        self, raw_name: Any, profile_dir: Path, config: dict[str, Any], servers: dict[str, Any]
+    ) -> dict[str, Any]:
+        if servers:
+            config["mcp_servers"] = servers
         else:
             config.pop("mcp_servers", None)
         self._write_yaml_atomic(profile_dir / "config.yaml", config)
