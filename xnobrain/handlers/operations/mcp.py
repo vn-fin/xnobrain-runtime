@@ -22,4 +22,9 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "MCP config updated successfully",
             200,
         ),
+        "mcp_patch": (
+            lambda: service.mutate(path["agent_id"], body, context),
+            "MCP server updated successfully",
+            200,
+        ),
     }

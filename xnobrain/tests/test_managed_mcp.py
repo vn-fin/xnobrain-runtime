@@ -575,19 +575,26 @@ class ManagedMCPTests(unittest.TestCase):
                 {"docs": self._server("down.example.test")},
             )
 
-    def test_removed_custom_server_is_stopped(self):
+    def test_disabled_custom_server_is_stopped_until_reenabled(self):
         sessions, starts = {}, []
         profile = self.profiles[0]
+        generation = self.generations[0]
+        configured = self._server("ok.example.test")
         with self._custom_patches(sessions, starts):
-            managed_mcp.sync_profile_mcp(
-                profile, self.generations[0], {}, {"ok": self._server("ok.test")}
-            )
-            self.assertEqual(len(self._call_installed(profile)), 1)
-            managed_mcp.sync_profile_mcp(profile, self.generations[0], {}, {})
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {"ok": configured})
+            self.assertEqual(self._call_installed(profile), ["token-a@ok.example.test"])
+
+            disabled = {"ok": {**configured, "enabled": False}}
+            managed_mcp.sync_profile_mcp(profile, generation, {}, disabled)
             self.assertEqual(self._call_installed(profile), [])
-            self.assertEqual(
-                managed_mcp.profile_custom_mcp_status(profile, self.generations[0]), {}
-            )
+            self.assertEqual(managed_mcp.native_mcp_status(profile, disabled), {"ok": "disabled"})
+
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {"ok": configured})
+            self.assertEqual(self._call_installed(profile), ["token-a@ok.example.test"])
+
+            managed_mcp.sync_profile_mcp(profile, generation, {}, {})
+            self.assertEqual(self._call_installed(profile), [])
+            self.assertEqual(managed_mcp.profile_custom_mcp_status(profile, generation), {})
 
     def test_native_status_reports_each_server_for_the_saved_config(self):
         sessions, starts = {}, []

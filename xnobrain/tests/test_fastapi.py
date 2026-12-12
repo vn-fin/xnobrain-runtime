@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -33,6 +34,15 @@ from xnobrain.integrations import AgentManager, GlobalConfigManager, LLMRouterAP
 from xnobrain.services import ServiceError
 from xnobrain.services.workspace_preview import WorkspacePreview
 from xnobrain.services.workspace_upload import WORKSPACE_UPLOAD_CHUNK_BYTES
+from xnobrain.trusted_context import (
+    CHANNEL_MANAGE_AGENT_HEADER,
+    CHANNEL_MANAGE_SIGNATURE_HEADER,
+    TRUSTED_ORGANIZATION_HEADER,
+    TRUSTED_SIGNATURE_HEADER,
+    TRUSTED_SUBJECT_HEADER,
+    TRUSTED_TENANT_HEADER,
+    principal_signature,
+)
 
 
 class FakeRouter:
@@ -1010,6 +1020,92 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(config["memory"]["write_approval"])
         self.assertGreaterEqual(
             len(self.composition.service.repository.list_snapshots(agent_id, "config")), 2
+        )
+
+    async def test_organization_mcp_mutations_keep_other_servers_and_credentials(self):
+        path = f"/xnobrain/api/runtime/v1/agents-mcp/{BRAIN_AGENT_ID}"
+        token, subject, tenant, org = "fixture-token", "admin", "organization-org", "org"
+        principal = {
+            TRUSTED_SUBJECT_HEADER: subject,
+            TRUSTED_TENANT_HEADER: tenant,
+            TRUSTED_ORGANIZATION_HEADER: org,
+            TRUSTED_SIGNATURE_HEADER: principal_signature(token, subject, tenant, org),
+        }
+
+        def headers(agent: str) -> dict[str, str]:
+            material = "\n".join(
+                ("organization-channel-management-v1", "PATCH", path, subject, tenant, org, agent)
+            )
+            return {
+                **principal,
+                CHANNEL_MANAGE_AGENT_HEADER: agent,
+                CHANNEL_MANAGE_SIGNATURE_HEADER: hmac.new(
+                    token.encode(), material.encode(), hashlib.sha256
+                ).hexdigest(),
+            }
+
+        saved_remote = {"url": "https://remote.example/mcp", "headers": {"X-Key": "fixture-key"}}
+        config_path = self.root / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["mcp_servers"] = {"remote": saved_remote}
+        config_path.write_text(yaml.safe_dump(config))
+        server = {
+            "url": "https://custom.example/mcp",
+            "xnobrain_connection_id": "00000000-0000-4000-8000-000000000001",
+        }
+        create = {"name": "Custom", "action": "create", "server": server}
+        with patch.dict(os.environ, {"RUNTIME_INTERNAL_SERVICE_TOKEN": token}):
+            async with self.client() as client:
+                personal = {
+                    TRUSTED_SUBJECT_HEADER: subject,
+                    TRUSTED_TENANT_HEADER: tenant,
+                    TRUSTED_SIGNATURE_HEADER: principal_signature(token, subject, tenant),
+                }
+                for denied_headers in ({}, personal, principal, headers("other-agent")):
+                    denied = await client.patch(path, json=create, headers=denied_headers)
+                    self.assertEqual(denied.status_code, 403, denied.text)
+
+                signed = headers(BRAIN_AGENT_ID)
+                created = await client.patch(path, json=create, headers=signed)
+                self.assertEqual(created.status_code, 200, created.text)
+                self.assertEqual(
+                    created.json()["data"]["servers"]["remote"]["headers"], {"X-Key": "***"}
+                )
+                duplicate = await client.patch(path, json=create, headers=signed)
+                self.assertEqual(duplicate.status_code, 409, duplicate.text)
+                self.assertEqual(duplicate.json()["error"]["code"], "mcp_server_exists")
+
+                for enabled in (False, True):
+                    toggled = await client.patch(
+                        path,
+                        json={"name": "Custom", "action": "set_enabled", "enabled": enabled},
+                        headers=signed,
+                    )
+                    self.assertEqual(toggled.status_code, 200, toggled.text)
+                    self.assertEqual(
+                        toggled.json()["data"]["servers"]["Custom"], {**server, "enabled": enabled}
+                    )
+                    if not enabled:
+                        self.assertEqual(
+                            toggled.json()["data"]["chat_status"]["Custom"], "disabled"
+                        )
+
+                for _ in range(2):
+                    removed = await client.patch(
+                        path, json={"name": "Custom", "action": "remove"}, headers=signed
+                    )
+                    self.assertEqual(removed.status_code, 200, removed.text)
+                    self.assertNotIn("Custom", removed.json()["data"]["servers"])
+
+                missing = await client.patch(
+                    path,
+                    json={"name": "Custom", "action": "set_enabled", "enabled": True},
+                    headers=signed,
+                )
+                self.assertEqual(missing.status_code, 404, missing.text)
+
+        self.assertEqual(
+            yaml.safe_load(config_path.read_text())["mcp_servers"], {"remote": saved_remote}
         )
 
     async def test_agent_skill_memory_mcp_and_snapshots_are_profile_local(self):

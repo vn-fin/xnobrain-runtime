@@ -130,6 +130,22 @@ profile-defined server to one of these states:
 - `pending`: no native turn has loaded this config yet.
 - `disabled`: the entry has `enabled: false`.
 
+Control can use `PATCH /agents-mcp/{agent_id}` with the signed organization
+management grant for that exact agent. The body names one case-sensitive
+server and specifies an action:
+
+| Action | Fields besides `name` and `action` | Behavior |
+| --- | --- | --- |
+| `create` | `server` with an HTTPS `url` and optional `xnobrain_connection_id` | Creates the custom entry. An occupied name returns `409 mcp_server_exists`. |
+| `set_enabled` | Boolean `enabled` | Changes only the enabled state and keeps connection metadata. A missing entry returns `404 mcp_server_not_found`. |
+| `remove` | None | Removes the entry. Repeating removal of an absent entry succeeds. |
+
+PATCH returns the same redacted projection as GET. Each mutation uses the
+profile lifecycle gate and a single atomic `config.yaml` replacement.
+`config.yaml` is the source for both execution and inventory. The legacy
+`mcp.json` output of PUT remains available to existing PUT clients. Catalog
+and plugin-managed entries have their own operations.
+
 Mixed `command`+`url`, `http://`, query-string and OAuth entries report `rejected` right away,
 without waiting for a turn. Private addresses need DNS, so they report
 `rejected` only after a native turn has loaded them. Statuses live in memory,

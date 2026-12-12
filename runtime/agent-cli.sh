@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Refuse MCP credentials on the command line when an agent launched this CLI.
-# shortcut: an agent can still edit config files directly; the connect card is the supported path.
+# Catch accidental MCP credential entry in agent-launched commands. This CLI
+# check is advisory. The product connect card owns credential handling.
 if [[ -n "${HERMES_SESSION_ID:-}" ]]; then
   mcp_add=false
   mcp_seen=false
