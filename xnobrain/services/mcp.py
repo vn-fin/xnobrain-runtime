@@ -63,6 +63,8 @@ class MCPService:
             )
         self._require_organization_grant(agent_id, trusted)
         with self._mutation_gate(agent_id):
+            if self.agents._agent_name(agent_id) != agent_id:
+                raise ServiceError("Agent not found", status=404, code="agent_not_found")
             self._snapshot_config(agent_id, self.profile_path(agent_id))
             return self.agents.mutate_mcp(agent_id, body)
 

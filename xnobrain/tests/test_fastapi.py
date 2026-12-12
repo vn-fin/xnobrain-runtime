@@ -1032,9 +1032,17 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             TRUSTED_SIGNATURE_HEADER: principal_signature(token, subject, tenant, org),
         }
 
-        def headers(agent: str) -> dict[str, str]:
+        def headers(agent: str, runtime_path: str = path) -> dict[str, str]:
             material = "\n".join(
-                ("organization-channel-management-v1", "PATCH", path, subject, tenant, org, agent)
+                (
+                    "organization-channel-management-v1",
+                    "PATCH",
+                    runtime_path,
+                    subject,
+                    tenant,
+                    org,
+                    agent,
+                )
             )
             return {
                 **principal,
@@ -1064,6 +1072,12 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                 for denied_headers in ({}, personal, principal, headers("other-agent")):
                     denied = await client.patch(path, json=create, headers=denied_headers)
                     self.assertEqual(denied.status_code, 403, denied.text)
+
+                alias_path = "/xnobrain/api/runtime/v1/agents-mcp/default"
+                alias = await client.patch(
+                    alias_path, json=create, headers=headers("default", alias_path)
+                )
+                self.assertEqual(alias.status_code, 404, alias.text)
 
                 signed = headers(BRAIN_AGENT_ID)
                 created = await client.patch(path, json=create, headers=signed)
