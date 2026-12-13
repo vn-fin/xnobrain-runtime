@@ -1039,6 +1039,27 @@ def hook_revoke(
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 
 
+def _catalog_server_name(
+    catalog_id: str, record: dict[str, Any], servers: dict[str, Any]
+) -> str:
+    """Return the managed config key for one catalog record.
+
+    The stored ``server_name`` is authoritative, but a profile migrated from
+    the old logical naming can hold ``notion`` while its declaration and the
+    live managed task use ``xnobrain-notion``. Resolve against the actual
+    declarations so the probe and the status projection always read the same
+    managed server.
+    """
+    stored = record.get("server_name")
+    for name in (stored, f"xnobrain-{catalog_id}"):
+        if isinstance(name, str) and name in servers:
+            return name
+    for name, server in servers.items():
+        if isinstance(server, dict) and server.get("xnobrain_catalog_id") == catalog_id:
+            return name
+    return stored if isinstance(stored, str) and stored else f"xnobrain-{catalog_id}"
+
+
 def mcp_status(profile: Path) -> list[dict[str, Any]]:
     from .managed_mcp import profile_mcp_status
 
@@ -1048,7 +1069,7 @@ def mcp_status(profile: Path) -> list[dict[str, Any]]:
     live = profile_mcp_status(profile, generation) if _GENERATION.fullmatch(generation) else {}
     rows = []
     for catalog_id, record in load_state(profile)["mcp"].items():
-        name = record.get("server_name")
+        name = _catalog_server_name(catalog_id, record, servers)
         server = servers.get(name)
         status = live.get(name, {})
         configured = isinstance(server, dict)
@@ -1276,11 +1297,23 @@ def mcp_profile_isolation_supported() -> bool:
     )
 
 
-def mcp_probe(profile: Path, server_name: str) -> dict[str, Any]:
+def mcp_probe(profile: Path, catalog_id: str) -> dict[str, Any]:
+    """Return the live managed status for one catalog integration.
+
+    Callers pass the catalog id. The managed config key is resolved from the
+    stored record and the profile declarations, so a stale stored name can
+    never miss the live task that ``sync_profile_mcp`` registered.
+    """
+    unavailable = {"connected": False, "status": "unavailable", "tools_count": 0}
     try:
-        server = (read_config(profile).get(MANAGED_MCP_KEY) or {}).get(server_name)
+        record = (load_state(profile).get("mcp") or {}).get(catalog_id)
+        servers = read_config(profile).get(MANAGED_MCP_KEY) or {}
     except Exception:
-        return {"connected": False, "status": "unavailable", "tools_count": 0}
+        return unavailable
+    if not isinstance(record, dict) or not isinstance(servers, dict):
+        return unavailable
+    server_name = _catalog_server_name(catalog_id, record, servers)
+    server = servers.get(server_name)
     if is_control_proxy(server):
         # Control-proxied servers use a private http:// URL that is rebuilt
         # from the in-memory grant; public HTTPS validation is meaningless here.
@@ -1295,11 +1328,11 @@ def mcp_probe(profile: Path, server_name: str) -> dict[str, Any]:
                 status = None
             if isinstance(status, dict):
                 return status
-        return {"connected": False, "status": "unavailable", "tools_count": 0}
+        return unavailable
     try:
         return _query(profile, "mcp", {"server_name": server_name})
     except Exception:
-        return {"connected": False, "status": "unavailable", "tools_count": 0}
+        return unavailable
 
 
 def mcp_disconnect(profile: Path, server_name: str | None = None) -> None:

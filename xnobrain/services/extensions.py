@@ -2362,7 +2362,7 @@ class ExtensionOperationWorker:
                 raise ServiceError(
                     "Catalog integration is not configured", status=404, code="not_found"
                 )
-            result = extension_engine.mcp_probe(profile, record["server_name"])
+            result = extension_engine.mcp_probe(profile, plugin_id)
             if self.service.store.cancelled(operation):
                 self.service.store.update(operation, status="CANCELLED")
                 return

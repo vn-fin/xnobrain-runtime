@@ -232,7 +232,7 @@ class ExtensionEngineTests(unittest.TestCase):
                 {
                     "plugins": {},
                     "hooks": {},
-                    "mcp": {},
+                    "mcp": {"docs": {"server_name": "xnobrain-docs"}},
                     "profile_generation": "a" * 32,
                     "revision": 1,
                 },
@@ -249,11 +249,68 @@ class ExtensionEngineTests(unittest.TestCase):
                 patch.object(engine, "_query") as query,
                 patch.object(engine, "public_https") as https,
             ):
-                result = engine.mcp_probe(profile, "xnobrain-docs")
+                result = engine.mcp_probe(profile, "docs")
             self.assertEqual(result, status["xnobrain-docs"])
             live.assert_called_once_with(profile, "a" * 32)
             query.assert_not_called()
             https.assert_not_called()
+
+    def test_catalog_probe_resolves_stale_record_name_to_live_server(self):
+        from xnobrain.integrations import managed_mcp
+
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            connection_id = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+            (profile / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "xnobrain_managed_mcp_servers": {
+                            "xnobrain-notion": {
+                                "url": "http://control.internal/xnobrain/api/control/"
+                                f"internal/v1/mcp/{connection_id}",
+                                "xnobrain_connection_id": connection_id,
+                            }
+                        }
+                    }
+                )
+            )
+            save_state(
+                profile,
+                {
+                    "plugins": {},
+                    "hooks": {},
+                    # A record migrated from the old logical naming still stores
+                    # "notion" while the declaration and live task are canonical.
+                    "mcp": {"notion": {"server_name": "notion", "enabled": True}},
+                    "profile_generation": "a" * 32,
+                    "revision": 1,
+                },
+            )
+            scope = managed_mcp._profile_scope(profile)
+            task = SimpleNamespace(
+                session=object(),
+                _ready=SimpleNamespace(is_set=lambda: True),
+                _registered_tool_names=["mcp__notion__search", "mcp__notion__fetch"],
+                _connection_generation=1,
+            )
+            key = (scope, "a" * 32, "xnobrain-notion")
+            managed_mcp._MANAGED_TASKS[key] = task
+            try:
+                rows = engine.mcp_status(profile)
+                with patch.object(engine, "_query") as query:
+                    result = engine.mcp_probe(profile, "notion")
+            finally:
+                managed_mcp._MANAGED_TASKS.pop(key, None)
+            expected = {
+                "connected": True,
+                "status": "connected",
+                "tools_count": 2,
+                "generation": 1,
+            }
+            self.assertEqual(result, expected)
+            self.assertEqual(rows[0]["server_name"], "xnobrain-notion")
+            self.assertTrue(rows[0]["connected"])
+            query.assert_not_called()
 
     def test_refresh_routes_profile_mcp_servers_through_scoped_adapter(self):
         from xnobrain.integrations import managed_mcp
