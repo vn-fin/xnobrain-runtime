@@ -471,23 +471,18 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_plugin_mcp_reconnect_stores_fresh_grant(self):
         from xnobrain.integrations import control_grants, managed_mcp
 
-        scope = managed_mcp._profile_scope(self.profile)
-        key = (scope, "a" * 32, "xnobrain-docs")
-        managed_mcp._CUSTOM_STATUS[key] = {
-            "status": "needs_sign_in",
-            "retry_after": 10**12,
-            "failures": 3,
-        }
-        self.addCleanup(managed_mcp._CUSTOM_STATUS.pop, key, None)
         loop_thread = threading.get_ident()
-        refresh_threads = []
+        reconnect_threads = []
         with (
             patch.object(control_grants, "set") as set_grant,
             patch.object(
-                extension_engine,
-                "refresh_profile_mcp",
-                side_effect=lambda _profile: refresh_threads.append(threading.get_ident()),
-            ) as refresh,
+                managed_mcp,
+                "reconnect_profile_mcp",
+                side_effect=lambda _profile, _catalog: (
+                    reconnect_threads.append(threading.get_ident()) or "reconnected"
+                ),
+            ) as reconnect,
+            patch.object(extension_engine, "mcp_status", return_value=[]),
         ):
             response = await self.client.post(
                 f"{API_PREFIX}/agents-plugins/research/mcp/reconnect",
@@ -496,10 +491,28 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         set_grant.assert_called_once()
         self.assertEqual(set_grant.call_args.args[1], "fresh-grant")
-        refresh.assert_called_once()
-        self.assertNotEqual(refresh_threads, [loop_thread])
-        self.assertNotIn("retry_after", managed_mcp._CUSTOM_STATUS[key])
-        self.assertNotIn("failures", managed_mcp._CUSTOM_STATUS[key])
+        reconnect.assert_called_once()
+        self.assertNotEqual(reconnect_threads, [loop_thread])
+        payload = response.json()["data"]
+        self.assertTrue(payload["reconnected"])
+        self.assertEqual(payload["status"], "reconnected")
+
+    async def test_plugin_mcp_reconnect_pending_while_a_turn_is_running(self):
+        from xnobrain.integrations import managed_mcp
+
+        with (
+            patch.object(managed_mcp, "reconnect_profile_mcp", return_value="pending"),
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            response = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/mcp/reconnect",
+                headers=self.headers(),
+                params={"catalog_id": "notion"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()["data"]
+        self.assertFalse(payload["reconnected"])
+        self.assertEqual(payload["status"], "pending")
 
     async def test_plugin_mcp_reconnect_returns_fresh_generation(self):
         from xnobrain.integrations import extension_engine, managed_mcp
@@ -517,7 +530,9 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             }
         ]
         with (
-            patch.object(managed_mcp, "reconnect_profile_mcp") as reconnect,
+            patch.object(
+                managed_mcp, "reconnect_profile_mcp", return_value="reconnected"
+            ) as reconnect,
             patch.object(extension_engine, "mcp_status", return_value=servers),
         ):
             response = await self.client.post(
@@ -529,6 +544,7 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reconnect.call_args.args[1], "notion")
         payload = response.json()["data"]
         self.assertTrue(payload["reconnected"])
+        self.assertEqual(payload["status"], "reconnected")
         self.assertEqual(payload["catalog_servers"][0]["connection_generation"], 2)
 
     async def test_plugin_mcp_mapping_stores_connection_for_current_revision(self):

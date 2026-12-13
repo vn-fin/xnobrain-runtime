@@ -186,8 +186,11 @@ The browser posts `{state, code}` (or `{state, error}` when authorization is
 denied) to Control's `/xnobrain/api/control/v1/mcp/oauth/callback`, then calls
 Runtime `POST /agents-plugins/{agent_id}/mcp/reconnect` so servers parked on
 `needs_sign_in` reconnect with the fresh grant Control attaches. Reconnect
-clears the retry backoff for those servers and reruns the profile MCP sync
-immediately, without waiting for the next chat turn. Runtime has
+prepares and swaps only the named catalog server under the agent lifecycle
+gate: an in-flight turn returns `status: "pending"` (and `reconnected: false`)
+without stopping the live session, and unrelated servers are never restarted.
+A successful reconnect clears that server's retry backoff and advances its
+connection generation, without waiting for the next chat turn. Runtime has
 no OAuth start or callback routes and stores no catalog OAuth tokens or DCR
 client data. Runtime startup removes legacy `xnobrain-*` token files and catalog
 MCP entries that contain plaintext headers or `auth: oauth`; users reconnect

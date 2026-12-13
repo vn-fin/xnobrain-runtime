@@ -916,7 +916,7 @@ class ExtensionsService:
             catalog_id = str(body.get("catalog_id") or "").strip()
         from ..integrations.managed_mcp import reconnect_profile_mcp
 
-        reconnect_profile_mcp(profile, catalog_id or None)
+        status = reconnect_profile_mcp(profile, catalog_id or None)
         from ..integrations.extension_engine import mcp_status
 
         servers = [
@@ -934,7 +934,8 @@ class ExtensionsService:
         ]
         return {
             "agent_id": agent_id,
-            "reconnected": True,
+            "reconnected": status == "reconnected",
+            "status": status,
             "catalog_servers": servers,
         }
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import yaml
 from tools import mcp_tool
 
 from xnobrain.integrations import managed_mcp
@@ -41,6 +42,13 @@ def _tool(name):
         description=f"Fixture tool {name}",
         inputSchema={"type": "object", "properties": {}},
         annotations=SimpleNamespace(readOnlyHint=True),
+    )
+
+
+def _write_managed_config(profile: Path, servers: dict) -> None:
+    (profile / "config.yaml").write_text(
+        yaml.safe_dump({"xnobrain_managed_mcp_servers": servers}, sort_keys=False),
+        encoding="utf-8",
     )
 
 
@@ -386,24 +394,27 @@ class ManagedMCPTests(unittest.TestCase):
         key = managed_mcp._task_key(
             managed_mcp._profile_scope(profile), generation, "xnobrain-notion"
         )
-        from xnobrain.integrations import extension_engine
-
         with (
-            patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal"}),
-            self._custom_patches(sessions, starts),
-            patch.object(
-                extension_engine,
-                "refresh_profile_mcp",
-                side_effect=lambda target: managed_mcp.sync_profile_mcp(
-                    target, generation, catalog
-                ),
+            patch.dict(
+                os.environ,
+                {"RUNTIME_CONTROL_URL": "http://control.internal", "DATA_DIR": ""},
             ),
+            self._custom_patches(sessions, starts),
         ):
             managed_mcp.sync_profile_mcp(profile, generation, catalog)
+            _write_managed_config(profile, catalog)
             first = managed_mcp._MANAGED_TASKS[key]
             self.assertEqual(first._connection_generation, 1)
 
-            managed_mcp.reconnect_profile_mcp(profile, "notion")
+            managed_mcp._CUSTOM_STATUS[key] = {
+                "status": "needs_sign_in",
+                "generation": 1,
+                "retry_after": 10**12,
+                "failures": 3,
+            }
+            self.assertEqual(managed_mcp.reconnect_profile_mcp(profile, "notion"), "reconnected")
+            self.assertNotIn("retry_after", managed_mcp._CUSTOM_STATUS[key])
+            self.assertNotIn("failures", managed_mcp._CUSTOM_STATUS[key])
 
             self.assertIsNot(managed_mcp._MANAGED_TASKS[key], first)
             second = managed_mcp._MANAGED_TASKS[key]
@@ -411,6 +422,80 @@ class ManagedMCPTests(unittest.TestCase):
             self.assertEqual(len(starts), 2)
             status = managed_mcp.profile_mcp_status(profile, generation)
             self.assertEqual(status["xnobrain-notion"]["generation"], 2)
+
+    def test_reconnect_never_prepares_or_restarts_an_unrelated_server(self):
+        sessions, starts = {}, []
+        profile = self.profiles[0]
+        generation = self.generations[0]
+        notion = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+        catalog = {
+            "xnobrain-notion": {
+                "url": f"http://control.internal/xnobrain/api/control/internal/v1/mcp/{notion}",
+                "xnobrain_connection_id": notion,
+            }
+        }
+        scope = managed_mcp._profile_scope(profile)
+        key = managed_mcp._task_key(scope, generation, "xnobrain-notion")
+        unrelated = managed_mcp._task_key(scope, generation, "xnobrain-linear")
+        with (
+            patch.dict(
+                os.environ,
+                {"RUNTIME_CONTROL_URL": "http://control.internal", "DATA_DIR": ""},
+            ),
+            self._custom_patches(sessions, starts),
+        ):
+            managed_mcp.sync_profile_mcp(profile, generation, catalog)
+            first = managed_mcp._MANAGED_TASKS[key]
+            # An unrelated catalog server cannot be prepared for native turns.
+            _write_managed_config(
+                profile,
+                {**catalog, "xnobrain-linear": {"url": "http://linear.invalid/mcp"}},
+            )
+
+            self.assertEqual(managed_mcp.reconnect_profile_mcp(profile, "notion"), "reconnected")
+
+            self.assertIsNot(managed_mcp._MANAGED_TASKS[key], first)
+            self.assertEqual([name for name, _host in starts], ["xnobrain-notion"] * 2)
+            self.assertNotIn(unrelated, managed_mcp._MANAGED_TASKS)
+
+    def test_reconnect_returns_pending_while_a_turn_uses_the_agent(self):
+        from xnobrain.repositories.custom_page_locks import ExecutionLease
+
+        sessions, starts = {}, []
+        profile = self.profiles[0]
+        generation = self.generations[0]
+        notion = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+        catalog = {
+            "xnobrain-notion": {
+                "url": f"http://control.internal/xnobrain/api/control/internal/v1/mcp/{notion}",
+                "xnobrain_connection_id": notion,
+            }
+        }
+        key = managed_mcp._task_key(
+            managed_mcp._profile_scope(profile), generation, "xnobrain-notion"
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"RUNTIME_CONTROL_URL": "http://control.internal", "DATA_DIR": ""},
+            ),
+            self._custom_patches(sessions, starts),
+        ):
+            managed_mcp.sync_profile_mcp(profile, generation, catalog)
+            _write_managed_config(profile, catalog)
+            first = managed_mcp._MANAGED_TASKS[key]
+
+            lease = ExecutionLease(profile.parent, profile.name)
+            try:
+                self.assertEqual(managed_mcp.reconnect_profile_mcp(profile, "notion"), "pending")
+            finally:
+                lease.close()
+
+            self.assertIs(managed_mcp._MANAGED_TASKS[key], first)
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(managed_mcp.reconnect_profile_mcp(profile, "notion"), "reconnected")
+            self.assertIsNot(managed_mcp._MANAGED_TASKS[key], first)
+            self.assertEqual(len(starts), 2)
 
     def test_reconnecting_control_proxy_task_is_not_replaced(self):
         sessions, starts = {}, []

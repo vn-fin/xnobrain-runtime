@@ -269,37 +269,128 @@ def reconnect_control_tasks(scope: str) -> None:
                 event.set()
 
 
-def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> None:
-    """Force a fresh connection for this profile after a sign-in.
+def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> str:
+    """Force a fresh connection for this profile's named catalog server.
 
-    A failed proxy start leaves ``_MANAGED_TASKS`` and records its retry state
-    in ``_CUSTOM_STATUS``. Clearing that backoff and running the normal sync
-    path would reuse a task whose proxy configuration did not change, so the
-    targeted control-proxy tasks are stopped first. Each successful start
-    advances its connection generation, which Control verifies before it marks
-    the agent ready.
+    A sign-in only changes one catalog server's grant. Refreshing the whole
+    profile here stopped the target before another server could fail to
+    prepare, and it restarted unrelated servers. Reconnect therefore prepares
+    and swaps only the named server while holding the agent lifecycle gate;
+    an in-flight turn returns ``pending`` instead of stopping a live MCP
+    session. Each successful start advances its connection generation, which
+    Control verifies before it marks the agent ready.
     """
     profile = Path(profile)
-    scope = _profile_scope(profile)
-    target = f"xnobrain-{catalog_id}" if catalog_id else None
-    with _MANAGER_LOCK:
-        for key, task in list(_MANAGED_TASKS.items()):
-            if key[0] != scope or not task._control_proxy:
-                continue
-            if target is not None and key[2] != target:
-                continue
-            _MANAGED_TASKS.pop(key, None)
-            _stop_task(task)
-        for key, entry in _CUSTOM_STATUS.items():
-            if key[0] != scope:
-                continue
-            if target is not None and key[2] != target:
-                continue
-            entry.pop("retry_after", None)
-            entry.pop("failures", None)
-    from .extension_engine import refresh_profile_mcp
+    from ..repositories.base import StoreError
 
-    refresh_profile_mcp(profile)
+    try:
+        with profile_lifecycle_gate(profile):
+            return _reconnect_profile_mcp_locked(profile, catalog_id)
+    except StoreError as error:
+        if error.code in {"custom_page_jobs_active", "custom_page_storage_busy"}:
+            return "pending"
+        raise
+
+
+def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
+    """Prepare and swap catalog sessions for one profile under its gate."""
+    from .control_mcp import organization_platform_servers
+    from .extension_engine import read_config
+    from .extension_policy import MANAGED_MCP_KEY
+
+    state = load_state(profile)
+    generation = str(state.get("profile_generation") or "")
+    if not _GENERATION.fullmatch(generation):
+        return "not_configured"
+    try:
+        configured = read_config(profile).get(MANAGED_MCP_KEY) or {}
+    except Exception:
+        return "unavailable"
+    if not isinstance(configured, dict):
+        return "unavailable"
+    servers = {**organization_platform_servers(), **configured}
+    target = f"xnobrain-{catalog_id}" if catalog_id else None
+    if target is not None:
+        raw_config = servers.get(target)
+        if raw_config is None:
+            return "not_configured"
+        candidates = {target: raw_config}
+    else:
+        candidates = servers
+    scope = _profile_scope(profile)
+
+    # Prepare every candidate before touching any live session, so a config
+    # that cannot be accepted leaves the old task running.
+    prepared: list[tuple[str, dict[str, Any], str, dict[str, Any]]] = []
+    for logical_name, raw_config in candidates.items():
+        try:
+            resolved = _accepted_config(profile, generation, logical_name, raw_config)
+        except Exception:
+            key = _task_key(scope, generation, logical_name)
+            proxied = is_control_proxy(raw_config)
+            _CUSTOM_STATUS[key] = {
+                "status": "needs_sign_in" if proxied else "unavailable",
+                "source": _source_digest(raw_config),
+            }
+            _LOGGER.warning("MCP server %r could not be reconnected", logical_name)
+            continue
+        prepared.append((logical_name, raw_config, _config_digest(resolved), resolved))
+
+    reconnected = False
+    for logical_name, raw_config, config_digest, resolved in prepared:
+        key = _task_key(scope, generation, logical_name)
+        with _MANAGER_LOCK:
+            old = _MANAGED_TASKS.pop(key, None)
+            if old is not None:
+                _stop_task(old)
+            entry = _CUSTOM_STATUS.get(key)
+            if entry is not None:
+                entry.pop("retry_after", None)
+                entry.pop("failures", None)
+            task = ManagedMCPServerTask(
+                _server_id(profile, generation, logical_name), scope, generation, logical_name
+            )
+            task._config_digest = config_digest
+            task._control_proxy = is_control_proxy(resolved)
+            task._profile_home = profile
+            _install_stderr_routing()
+            try:
+                _register_task(task)
+                _MANAGED_TASKS[key] = task
+                with profile_context(profile):
+                    _start_task(task, resolved)
+            except Exception as error:
+                _MANAGED_TASKS.pop(key, None)
+                _CUSTOM_STATUS[key] = {
+                    "status": _status_from_control_error(error)
+                    if task._control_proxy
+                    else "unavailable",
+                    "digest": config_digest,
+                    "source": _source_digest(raw_config),
+                }
+                _LOGGER.warning("MCP server %r is unavailable after reconnect", logical_name)
+                continue
+            try:
+                _require_generation(profile, generation)
+            except ValueError:
+                _MANAGED_TASKS.pop(key, None)
+                _stop_task(task)
+                raise
+            if task.session is None:
+                continue
+            previous = _CUSTOM_STATUS.get(key) or {}
+            connection_generation = int(getattr(task, "_connection_generation", 0))
+            if connection_generation <= 0:
+                connection_generation = int(previous.get("generation", 0)) + 1
+                task._connection_generation = connection_generation
+            _CUSTOM_STATUS[key] = {
+                "status": "connected",
+                "digest": config_digest,
+                "generation": connection_generation,
+                "source": _source_digest(raw_config),
+            }
+            reconnected = True
+    return "reconnected" if reconnected else "unavailable"
 
 
 def _is_unauthorized(error: BaseException) -> bool:
