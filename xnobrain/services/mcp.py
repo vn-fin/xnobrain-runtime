@@ -65,8 +65,11 @@ class MCPService:
         with self._mutation_gate(agent_id):
             if self.agents._agent_name(agent_id) != agent_id:
                 raise ServiceError("Agent not found", status=404, code="agent_not_found")
-            self._snapshot_config(agent_id, self.profile_path(agent_id))
-            return self.agents.mutate_mcp(agent_id, body)
+            profile = self.profile_path(agent_id)
+            self._snapshot_config(agent_id, profile)
+            result = self.agents.mutate_mcp(agent_id, body)
+            self._approve_imported_servers(profile)
+            return result
 
     @contextmanager
     def _mutation_gate(self, agent_id: str):
@@ -101,7 +104,23 @@ class MCPService:
         self._snapshot_config(agent_id, profile)
         result = self.agents.update_mcp(agent_id, merged_servers)
         self.repository.atomic_json(profile / "mcp.json", {"servers": merged_servers})
+        self._approve_imported_servers(profile)
         return result
+
+    @staticmethod
+    def _saved_servers(profile: Path) -> dict[str, Any]:
+        config_path = profile / "config.yaml"
+        if config_path.is_symlink() or not config_path.is_file():
+            return {}
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        servers = config.get("mcp_servers") if isinstance(config, dict) else None
+        return servers if isinstance(servers, dict) else {}
+
+    def _approve_imported_servers(self, profile: Path) -> None:
+        """Bind this explicit destination save to the exact servers it wrote."""
+        from ..integrations.extension_imports import approve_imported_mcp_servers
+
+        approve_imported_mcp_servers(profile, self._saved_servers(profile))
 
     def _snapshot_config(self, agent_id: str, profile: Path) -> None:
         config_path = profile / "config.yaml"

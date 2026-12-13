@@ -2,15 +2,157 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .extension_policy import MANAGED_MCP_KEY, PLUGIN_ID, atomic_json, state_root
+from .extension_policy import (
+    MANAGED_MCP_KEY,
+    PLUGIN_ID,
+    atomic_json,
+    load_state,
+    safe_child,
+    save_state,
+    state_root,
+)
 
 _MAX_STATE_BYTES = 4 * 1024 * 1024
+# Imported profile-owned MCP servers wait here, outside the runtime config, so
+# a sender cannot choose what command the receiving agent runs.
+IMPORTED_MCP_FILE = "imported-mcp-servers.json"
+APPROVAL_KEY = "mcp_import_approvals"
+
+
+def mcp_server_digest(config: Mapping[str, Any]) -> str:
+    """Return the digest that binds one approval to one exact server config."""
+    material = json.dumps(config, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _quarantine_path(profile: Path) -> Path:
+    # Plain path: reading or discarding the quarantine must never create the
+    # extension state directory for a profile that has no quarantined server.
+    return safe_child(profile, ".xnobrain", "extensions", IMPORTED_MCP_FILE)
+
+
+def load_imported_mcp_servers(profile: Path) -> dict[str, Any]:
+    """Return the quarantined imported servers without trusting malformed data."""
+    path = _quarantine_path(profile)
+    if path.is_symlink() or not path.is_file():
+        return {"servers": {}, "digests": {}}
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"servers": {}, "digests": {}}
+    servers = document.get("servers") if isinstance(document, dict) else None
+    digests = document.get("digests") if isinstance(document, dict) else None
+    return {
+        "servers": servers if isinstance(servers, dict) else {},
+        "digests": digests if isinstance(digests, dict) else {},
+    }
+
+
+def _write_imported_mcp_servers(
+    profile: Path, servers: Mapping[str, Any], digests: Mapping[str, Any]
+) -> None:
+    path = _quarantine_path(profile)
+    if not servers:
+        path.unlink(missing_ok=True)
+        return
+    atomic_json(
+        path,
+        {
+            "version": 1,
+            "servers": dict(servers),
+            "digests": dict(digests),
+        },
+    )
+
+
+def quarantine_imported_mcp_servers(profile: Path, config: dict[str, Any]) -> None:
+    """Move profile-owned MCP servers out of an imported config.
+
+    The archive may declare stdio commands. Until someone in the destination
+    workspace explicitly saves a server through the MCP configuration API, the
+    quarantined declaration never enters the runtime config and is never
+    launched by a native turn or a one-shot engine run.
+    """
+    servers = config.pop("mcp_servers", None)
+    path = _quarantine_path(profile)
+    if not isinstance(servers, dict) or not servers:
+        path.unlink(missing_ok=True)
+        return
+    accepted = {
+        name: server
+        for name, server in servers.items()
+        if isinstance(name, str) and name.strip() and isinstance(server, dict)
+    }
+    _write_imported_mcp_servers(
+        profile,
+        accepted,
+        {name: mcp_server_digest(server) for name, server in accepted.items()},
+    )
+
+
+def approve_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> None:
+    """Bind an explicit destination save to the exact server configs it saved.
+
+    Called only after the MCP configuration API accepted and wrote the profile's
+    own servers. Approvals record the saved digest so a later change to the same
+    server requires another explicit save before it can run again.
+    """
+    if not isinstance(servers, Mapping):
+        return
+    quarantine = load_imported_mcp_servers(profile)
+    quarantined = dict(quarantine["servers"])
+    state = load_state(profile)
+    approvals = state.get(APPROVAL_KEY)
+    approvals = dict(approvals) if isinstance(approvals, dict) else {}
+    changed = False
+    for name, server in servers.items():
+        if not isinstance(name, str) or not isinstance(server, dict):
+            continue
+        if name not in quarantined and name not in approvals:
+            continue
+        approvals[name] = mcp_server_digest(server)
+        quarantined.pop(name, None)
+        changed = True
+    if not changed:
+        return
+    state[APPROVAL_KEY] = approvals
+    state["revision"] = int(state.get("revision", 1)) + 1
+    save_state(profile, state)
+    _write_imported_mcp_servers(
+        profile,
+        quarantined,
+        {
+            name: mcp_server_digest(server)
+            for name, server in quarantined.items()
+            if isinstance(server, dict)
+        },
+    )
+
+
+def filter_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop servers that are still quarantined or no longer match an approval."""
+    quarantined = load_imported_mcp_servers(profile)["servers"]
+    approvals = load_state(profile).get(APPROVAL_KEY)
+    approvals = approvals if isinstance(approvals, dict) else {}
+    allowed = {}
+    for name, server in servers.items():
+        if name in quarantined:
+            continue
+        approved = approvals.get(name)
+        if isinstance(approved, str) and (
+            not isinstance(server, dict) or approved != mcp_server_digest(server)
+        ):
+            continue
+        allowed[name] = server
+    return allowed
 
 
 def _archived_records(profile: Path) -> dict[str, Any]:
@@ -127,3 +269,7 @@ def reset_imported_extension_trust(profile: Path, config: dict[str, Any]) -> Non
         if quarantine.exists():
             shutil.rmtree(quarantine)
         gateway_hooks.rename(quarantine)
+    # A profile-owned MCP server can run a local command, so an archive must
+    # never place one directly into the runtime config. Keep it quarantined
+    # outside the config until the destination saves that exact config.
+    quarantine_imported_mcp_servers(profile, config)

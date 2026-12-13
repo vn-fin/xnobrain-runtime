@@ -373,7 +373,14 @@ Persistent disabled toolsets remain an upper bound on per-run selections.
 Profile state is below `.xnobrain/extensions/state.json`; actual Hermes plugin
 artifacts remain under `plugins/<id>`. Mutable records are atomic and private.
 Import removes executable approval state and native shell-hook consent; imported
-plugin files remain inert until the receiving Runtime reviews them.
+plugin files remain inert until the receiving Runtime reviews them. An import
+also removes the publisher's profile-owned `mcp_servers` from `config.yaml` and
+keeps them quarantined in `.xnobrain/extensions/imported-mcp-servers.json`
+(name, config and digest), because a stdio entry runs a local command. Nothing
+quarantined ever launches. Saving a server through the destination's MCP
+configuration API is the approval: Runtime records the exact saved digest in the
+extension state, and a later config change no longer matches it, so the server
+stays inactive until it is saved again.
 
 The durable queue is `DATA_DIR/extension-operations/<agent-hash>.json`, with one
 pending/running operation per agent. Operations return 202 and expose sanitized

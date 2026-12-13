@@ -1072,8 +1072,15 @@ def mcp_status(profile: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _custom_mcp_servers(config: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
-    """Return the profile's own ``mcp_servers``, minus legacy catalog entries."""
+def _custom_mcp_servers(
+    profile: Path, config: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the profile's own ``mcp_servers``, minus legacy catalog entries.
+
+    Imported servers stay quarantined outside the config, and a server whose
+    saved config no longer matches its destination approval is withheld until
+    someone saves it again.
+    """
     servers = config.get("mcp_servers")
     if not isinstance(servers, dict):
         return {}
@@ -1082,12 +1089,15 @@ def _custom_mcp_servers(config: dict[str, Any], state: dict[str, Any]) -> dict[s
         for record in (state.get("mcp") or {}).values()
         if isinstance(record, dict)
     }
-    return {
+    custom = {
         name: server
         for name, server in servers.items()
         if name not in catalog_names
         and not (isinstance(server, dict) and server.get("xnobrain_plugin_shadow"))
     }
+    from .extension_imports import filter_imported_mcp_servers
+
+    return filter_imported_mcp_servers(profile, custom)
 
 
 def portable_plugin_mcp_names(profile: Path, plugin_id: str) -> list[str]:
@@ -1180,7 +1190,7 @@ def refresh_profile_mcp(profile: Path) -> None:
     config = read_config(profile)
     servers = config.get(MANAGED_MCP_KEY) or {}
     state = load_state(profile)
-    custom = _custom_mcp_servers(config, state)
+    custom = _custom_mcp_servers(profile, config, state)
     custom = {
         name: server
         for name, server in custom.items()

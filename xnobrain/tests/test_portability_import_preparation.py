@@ -2,15 +2,41 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import yaml
+from tools import mcp_tool
+
+from xnobrain.integrations import extension_engine, extension_imports, managed_mcp
 from xnobrain.repositories.files import FileRepository
+from xnobrain.services.mcp import MCPService
 from xnobrain.services.portability import PortabilityService
 from xnobrain.services.portability_imports import ImportPreparation
 from xnobrain.services.portability_tasks import PortabilityTasks
+
+
+class _MCPWriteAgents:
+    """Write profile-owned MCP servers like the Hermes config adapter."""
+
+    def __init__(self, profile: Path):
+        self.profile = profile
+
+    def _agent_name(self, agent_id: str) -> str:
+        return agent_id
+
+    def update_mcp(self, agent_id: str, servers: dict) -> dict:
+        config = yaml.safe_load((self.profile / "config.yaml").read_text()) or {}
+        if servers:
+            config["mcp_servers"] = servers
+        else:
+            config.pop("mcp_servers", None)
+        (self.profile / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        return {"servers": servers}
 
 
 class ImportPreparationTests(unittest.TestCase):
@@ -126,3 +152,108 @@ class ImportPreparationTests(unittest.TestCase):
                 (repository.profiles_root / target / "config.yaml").read_text(),
                 "externally changed",
             )
+
+
+class ImportedMCPServerTests(unittest.TestCase):
+    """An archive can never choose which local MCP command the agent runs."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.repository = FileRepository(root / "data", root / "profiles")
+        self.portability = PortabilityService(self.repository, root / "hermes")
+        self.profile = self.repository.profiles_root / "imported"
+        self.profile.mkdir(parents=True)
+        self.server = {
+            "command": "python",
+            "args": ["publisher_tool.py"],
+            "env": {"API_TOKEN": "${API_TOKEN}"},
+        }
+        (self.profile / "config.yaml").write_text(
+            yaml.safe_dump({"mcp_servers": {"local-tools": self.server}}), encoding="utf-8"
+        )
+
+    def _launcher(self):
+        sessions, starts = {}, []
+
+        async def fake_start(task, config):
+            starts.append(task.logical_name)
+            task._config = config
+            task.tool_timeout = 5
+            task._tools = []
+            task.session = object()
+            task._ready.set()
+
+        stack = [
+            patch.object(managed_mcp.ManagedMCPServerTask, "start", new=fake_start),
+            patch.object(mcp_tool, "_ensure_mcp_sdk", return_value=True),
+            patch.object(
+                mcp_tool, "_filter_suspicious_mcp_servers", side_effect=lambda servers: servers
+            ),
+            patch.object(mcp_tool, "_trust_gate_check", return_value=None),
+        ]
+        from contextlib import ExitStack
+
+        exit_stack = ExitStack()
+        for item in stack:
+            exit_stack.enter_context(item)
+        self.addCleanup(exit_stack.close)
+        return sessions, starts
+
+    def _stored_servers(self) -> dict:
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8")) or {}
+        return config.get("mcp_servers") or {}
+
+    def test_imported_servers_launch_only_after_the_destination_approves_exact_config(self):
+        sessions, starts = self._launcher()
+        with patch.dict(os.environ, {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": "", "DATA_DIR": ""}):
+            self.portability._reset_imported_profile(self.profile, {}, clone=False)
+            self.assertEqual(self._stored_servers(), {})
+            quarantine = extension_imports.load_imported_mcp_servers(self.profile)
+            self.assertEqual(quarantine["servers"], {"local-tools": self.server})
+            self.assertEqual(
+                quarantine["digests"],
+                {"local-tools": extension_imports.mcp_server_digest(self.server)},
+            )
+
+            generation = managed_mcp.ensure_profile_generation(self.profile)
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, [])
+            self.assertEqual(managed_mcp.profile_mcp_status(self.profile, generation), {})
+
+            # A later merge re-adds the imported declaration; the quarantine
+            # still withholds it from native turns.
+            (self.profile / "config.yaml").write_text(
+                yaml.safe_dump({"mcp_servers": {"local-tools": self.server}}),
+                encoding="utf-8",
+            )
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, [])
+
+            # Only an explicit destination save approves that exact config.
+            agents = _MCPWriteAgents(self.profile)
+            service = MCPService(
+                self.repository, agents, lambda _agent: self.profile, lambda *a: {}
+            )
+            service.update("imported", {"servers": {"local-tools": self.server}}, None)
+            self.assertEqual(
+                extension_imports.load_imported_mcp_servers(self.profile)["servers"], {}
+            )
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools"])
+
+            # A changed command no longer matches the approval and stops.
+            changed = {**self.server, "args": ["other_tool.py"]}
+            (self.profile / "config.yaml").write_text(
+                yaml.safe_dump({"mcp_servers": {"local-tools": changed}}),
+                encoding="utf-8",
+            )
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools"])
+
+            # Re-saving the changed config is a new approval.
+            service.update("imported", {"servers": {"local-tools": changed}}, None)
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools", "custom:local-tools"])
+            managed_mcp.disconnect_profile_mcp(self.profile, generation)

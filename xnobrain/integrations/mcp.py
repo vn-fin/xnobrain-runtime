@@ -58,7 +58,7 @@ class MCPIntegrationMixin:
             from .extension_policy import load_state
             from .managed_mcp import native_mcp_status
 
-            custom = _custom_mcp_servers(dict(config), load_state(profile_dir))
+            custom = _custom_mcp_servers(profile_dir, dict(config), load_state(profile_dir))
             return native_mcp_status(profile_dir, custom)
         except Exception:
             return {}
