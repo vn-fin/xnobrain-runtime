@@ -372,6 +372,46 @@ class ManagedMCPTests(unittest.TestCase):
             self.assertEqual(len(starts), 2)
             self.assertIsNot(managed_mcp._MANAGED_TASKS[key], parked)
 
+    def test_force_reconnect_rebuilds_a_connected_control_proxy_task(self):
+        sessions, starts = {}, []
+        profile = self.profiles[0]
+        generation = self.generations[0]
+        connection_id = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+        catalog = {
+            "xnobrain-notion": {
+                "url": f"http://control.internal/xnobrain/api/control/internal/v1/mcp/{connection_id}",
+                "xnobrain_connection_id": connection_id,
+            }
+        }
+        key = managed_mcp._task_key(
+            managed_mcp._profile_scope(profile), generation, "xnobrain-notion"
+        )
+        from xnobrain.integrations import extension_engine
+
+        with (
+            patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "http://control.internal"}),
+            self._custom_patches(sessions, starts),
+            patch.object(
+                extension_engine,
+                "refresh_profile_mcp",
+                side_effect=lambda target: managed_mcp.sync_profile_mcp(
+                    target, generation, catalog
+                ),
+            ),
+        ):
+            managed_mcp.sync_profile_mcp(profile, generation, catalog)
+            first = managed_mcp._MANAGED_TASKS[key]
+            self.assertEqual(first._connection_generation, 1)
+
+            managed_mcp.reconnect_profile_mcp(profile, "notion")
+
+            self.assertIsNot(managed_mcp._MANAGED_TASKS[key], first)
+            second = managed_mcp._MANAGED_TASKS[key]
+            self.assertEqual(second._connection_generation, 2)
+            self.assertEqual(len(starts), 2)
+            status = managed_mcp.profile_mcp_status(profile, generation)
+            self.assertEqual(status["xnobrain-notion"]["generation"], 2)
+
     def test_reconnecting_control_proxy_task_is_not_replaced(self):
         sessions, starts = {}, []
         profile = self.profiles[0]

@@ -1060,6 +1060,8 @@ def mcp_status(profile: Path) -> list[dict[str, Any]]:
                 "configured": configured,
                 "auth_configured": bool(record.get("auth_configured")),
                 "revision": record.get("revision", 1),
+                "recipe_revision": int(record.get("recipe_revision", 0)),
+                "connection_generation": int(status.get("generation", 0)),
                 "connected": status.get("connected", False),
                 # A record with no declaration was stopped or arrived from an
                 # import; it is installed but needs a fresh Control recipe

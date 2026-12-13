@@ -73,7 +73,9 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "extensions_plugin_mcp_reconnect": (
-            lambda: service.reconnect_plugin_mcp(path["agent_id"], context()),
+            lambda: service.reconnect_plugin_mcp(
+                path["agent_id"], context(), dict(request.query_params)
+            ),
             "plugin MCP reconnect requested",
             200,
         ),

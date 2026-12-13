@@ -739,6 +739,8 @@ class ExtensionsService:
                     "connected": bool(status.get("connected", False)),
                     "status": status.get("status", "configured"),
                     "revision": int(record.get("revision", 1)),
+                    "recipe_revision": int(record.get("recipe_revision", 0)),
+                    "connection_generation": int(status.get("connection_generation", 0)),
                 }
             )
         return {"agent_id": agent_id, "plugins": result, "mcp_servers": mcp_rows}
@@ -888,14 +890,43 @@ class ExtensionsService:
             "deleted": True,
         }
 
-    def reconnect_plugin_mcp(self, agent_id: str, trusted: Any) -> dict[str, Any]:
-        """Wake proxy MCP tasks parked on sign-in; Control attaches a fresh grant."""
+    def reconnect_plugin_mcp(
+        self, agent_id: str, trusted: Any, body: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Force a fresh proxy connection and report the safe catalog state.
+
+        Control sends the catalog id it is reconnecting. The response contains
+        only public status and the connection generation, which Control compares
+        with its pre-reconnect read before it marks the agent ready.
+        """
         profile, _ = self._profile(agent_id, trusted)
         self._set_mcp_grant(profile, trusted)
+        catalog_id = ""
+        if isinstance(body, dict):
+            catalog_id = str(body.get("catalog_id") or "").strip()
         from ..integrations.managed_mcp import reconnect_profile_mcp
 
-        reconnect_profile_mcp(profile)
-        return {"agent_id": agent_id, "reconnecting": True}
+        reconnect_profile_mcp(profile, catalog_id or None)
+        from ..integrations.extension_engine import mcp_status
+
+        servers = [
+            {
+                "catalog_id": str(row.get("catalog_id", "")),
+                "server_name": str(row.get("server_name", "")),
+                "connected": bool(row.get("connected", False)),
+                "status": str(row.get("status", "")),
+                "auth_configured": bool(row.get("auth_configured", False)),
+                "revision": int(row.get("revision", 0)),
+                "recipe_revision": int(row.get("recipe_revision", 0)),
+                "connection_generation": int(row.get("connection_generation", 0)),
+            }
+            for row in mcp_status(profile)
+        ]
+        return {
+            "agent_id": agent_id,
+            "reconnected": True,
+            "catalog_servers": servers,
+        }
 
     @staticmethod
     def _safe_names(values: Any) -> list[str]:

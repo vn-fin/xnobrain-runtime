@@ -501,6 +501,36 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("retry_after", managed_mcp._CUSTOM_STATUS[key])
         self.assertNotIn("failures", managed_mcp._CUSTOM_STATUS[key])
 
+    async def test_plugin_mcp_reconnect_returns_fresh_generation(self):
+        from xnobrain.integrations import extension_engine, managed_mcp
+
+        servers = [
+            {
+                "catalog_id": "notion",
+                "server_name": "xnobrain-notion",
+                "connected": True,
+                "status": "connected",
+                "auth_configured": True,
+                "revision": 2,
+                "recipe_revision": 1,
+                "connection_generation": 2,
+            }
+        ]
+        with (
+            patch.object(managed_mcp, "reconnect_profile_mcp") as reconnect,
+            patch.object(extension_engine, "mcp_status", return_value=servers),
+        ):
+            response = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/mcp/reconnect",
+                headers={**self.headers(), "X-XNOBrain-MCP-Grant": "fresh-grant"},
+                params={"catalog_id": "notion"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(reconnect.call_args.args[1], "notion")
+        payload = response.json()["data"]
+        self.assertTrue(payload["reconnected"])
+        self.assertEqual(payload["catalog_servers"][0]["connection_generation"], 2)
+
     async def test_plugin_mcp_mapping_stores_connection_for_current_revision(self):
         from hermes_cli.plugins import _portable_skill_namespace
 

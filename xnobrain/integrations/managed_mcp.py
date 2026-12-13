@@ -269,20 +269,34 @@ def reconnect_control_tasks(scope: str) -> None:
                 event.set()
 
 
-def reconnect_profile_mcp(profile: Path) -> None:
-    """Retry every sign-in-parked server for this profile after a fresh grant.
+def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> None:
+    """Force a fresh connection for this profile after a sign-in.
 
     A failed proxy start leaves ``_MANAGED_TASKS`` and records its retry state
     in ``_CUSTOM_STATUS``. Clearing that backoff and running the normal sync
-    path reconnects immediately instead of waiting for the next chat turn.
+    path would reuse a task whose proxy configuration did not change, so the
+    targeted control-proxy tasks are stopped first. Each successful start
+    advances its connection generation, which Control verifies before it marks
+    the agent ready.
     """
     profile = Path(profile)
     scope = _profile_scope(profile)
+    target = f"xnobrain-{catalog_id}" if catalog_id else None
     with _MANAGER_LOCK:
+        for key, task in list(_MANAGED_TASKS.items()):
+            if key[0] != scope or not task._control_proxy:
+                continue
+            if target is not None and key[2] != target:
+                continue
+            _MANAGED_TASKS.pop(key, None)
+            _stop_task(task)
         for key, entry in _CUSTOM_STATUS.items():
-            if key[0] == scope and entry.get("status") == "needs_sign_in":
-                entry.pop("retry_after", None)
-                entry.pop("failures", None)
+            if key[0] != scope:
+                continue
+            if target is not None and key[2] != target:
+                continue
+            entry.pop("retry_after", None)
+            entry.pop("failures", None)
     from .extension_engine import refresh_profile_mcp
 
     refresh_profile_mcp(profile)
@@ -875,7 +889,14 @@ def sync_profile_mcp(
                 if task.session is not None:
                     connected.append(key[2])
                     if key in optional:
-                        _CUSTOM_STATUS[key] = {"status": "connected", "digest": config_digest}
+                        status_previous = _CUSTOM_STATUS.get(key) or {}
+                        connection_generation = int(getattr(task, "_connection_generation", 0))
+                        if connection_generation <= 0:
+                            connection_generation = int(status_previous.get("generation", 0)) + 1
+                            task._connection_generation = connection_generation
+                        _CUSTOM_STATUS[key] = {
+                            "status": "connected", "digest": config_digest, "generation": connection_generation
+                        }
             # Remember which saved config each status describes, so a status
             # is never shown for a config that changed after this turn.
             for key, source in sources.items():
@@ -1063,6 +1084,7 @@ def profile_mcp_status(profile: Path, generation: str) -> dict[str, dict[str, An
                 if task.session is not None and task._ready.is_set()
                 else "unavailable",
                 "tools_count": len(task._registered_tool_names),
+                "generation": int(getattr(task, "_connection_generation", 0)),
             }
             for logical_name, task in tasks.items()
         }
@@ -1072,6 +1094,7 @@ def profile_mcp_status(profile: Path, generation: str) -> dict[str, dict[str, An
                     "connected": False,
                     "status": str(entry.get("status") or "unavailable"),
                     "tools_count": 0,
+                    "generation": int(entry.get("generation", 0)),
                 }
                 for key, entry in _CUSTOM_STATUS.items()
                 if key[0] == scope
