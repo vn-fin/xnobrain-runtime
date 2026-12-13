@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from .hermes_support import AgentAPIError
+from .profile_yaml import load_profile_yaml
 
 PLUGIN_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
 REQUIRED_PLUGINS = frozenset({"xnobrain-runtime-updates"})
@@ -603,7 +604,7 @@ def trusted_required(profile: Path, name: str) -> bool:
 def read_config(profile: Path) -> dict[str, Any]:
     path = safe_child(profile, "config.yaml")
     try:
-        config = yaml.safe_load(path.read_text()) if path.is_file() else {}
+        config = load_profile_yaml(path.read_text()) if path.is_file() else {}
     except (OSError, ValueError, yaml.YAMLError):
         fail("Agent configuration is unavailable", "invalid_agent_config", 503)
     if config is None:

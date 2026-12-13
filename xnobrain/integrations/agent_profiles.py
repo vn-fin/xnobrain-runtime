@@ -35,6 +35,7 @@ from .hermes_support import (
     tempfile,
     yaml,
 )
+from .profile_yaml import load_profile_yaml
 
 
 class AgentProfilesMixin:
@@ -353,8 +354,7 @@ class AgentProfilesMixin:
         path = profile_dir / "config.yaml"
         if not path.is_file():
             return {}
-        with path.open("r", encoding="utf-8") as file:
-            data = yaml.safe_load(file) or {}
+        data = load_profile_yaml(path.read_text(encoding="utf-8")) or {}
         return data if isinstance(data, dict) else {}
 
     def _ensure_router_profile(self, profile_dir: Path, model: Any = None) -> None:
