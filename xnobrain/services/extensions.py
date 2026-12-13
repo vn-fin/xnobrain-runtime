@@ -1331,7 +1331,7 @@ class ExtensionsService:
         profile, _owner = self._profile(agent_id, trusted)
         with self._lifecycle(agent_id):
             resolved_kind = self._detach_catalog(
-                agent_id, profile, catalog_id, remove=remove, kind=kind
+                agent_id, profile, catalog_id, remove=remove, kind=kind, trusted=trusted
             )
         return {
             "agent_id": agent_id,
@@ -1341,6 +1341,77 @@ class ExtensionsService:
             "removed": remove,
         }
 
+    def _read_managed_mcp_config(
+        self, profile: Path
+    ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+        self._recover_mcp_mirror(profile)
+        config_path = profile / "config.yaml"
+        if config_path.is_symlink():
+            raise ServiceError("Unsafe profile config", status=409, code="invalid_profile")
+        config = (
+            yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            if config_path.is_file()
+            else {}
+        )
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise ServiceError(
+                "Profile config is invalid", status=409, code="invalid_profile_config"
+            )
+        servers = config.get(extension_policy.MANAGED_MCP_KEY) or {}
+        if not isinstance(servers, dict):
+            raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
+        return config_path, config, servers
+
+    @staticmethod
+    def _is_owned_catalog_entry(catalog_id: str, entry: Any, trusted: Any = None) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("xnobrain_catalog_id") == catalog_id:
+            return True
+        if entry.get("xnobrain_platform_id") == catalog_id:
+            return True
+        connection_id = entry.get("xnobrain_connection_id")
+        if isinstance(connection_id, str) and connection_id.strip():
+            if entry.get("xnobrain_platform_id") not in (None, catalog_id):
+                return False
+            if entry.get("xnobrain_catalog_id") not in (None, catalog_id):
+                return False
+            return True
+        recipe = getattr(trusted, "catalog_recipe", None)
+        if isinstance(recipe, dict) and recipe.get("id") == catalog_id:
+            mcp = recipe.get("mcp")
+            recipe_url = mcp.get("url") if isinstance(mcp, dict) else None
+            if (
+                isinstance(recipe_url, str)
+                and recipe_url
+                and entry.get("url") == recipe_url
+                and "command" not in entry
+            ):
+                return True
+        return False
+
+    def _detach_orphan_mcp_entry(
+        self, agent_id: str, profile: Path, catalog_id: str, *, trusted: Any = None
+    ) -> None:
+        """Remove an orphaned managed MCP config entry only when catalog ownership is proven."""
+        config_path, config, servers = self._read_managed_mcp_config(profile)
+        server_name = extension_engine.catalog_server_name(catalog_id, None, servers)
+        if server_name not in servers:
+            return
+        if not self._is_owned_catalog_entry(catalog_id, servers.get(server_name), trusted):
+            raise ServiceError(
+                "Managed MCP server ownership cannot be verified",
+                status=409,
+                code="mcp_ownership_unknown",
+            )
+        self._snapshot_config(agent_id, profile)
+        servers.pop(server_name, None)
+        config[extension_policy.MANAGED_MCP_KEY] = servers
+        self.repository.atomic_yaml(config_path, config)
+        extension_engine.mcp_disconnect(profile, server_name)
+
     def _detach_catalog(
         self,
         agent_id: str,
@@ -1349,6 +1420,7 @@ class ExtensionsService:
         *,
         remove: bool,
         kind: str | None = None,
+        trusted: Any = None,
     ) -> str:
         """Stop a catalog connection; ``remove`` also forgets its record.
 
@@ -1363,25 +1435,11 @@ class ExtensionsService:
         record = state["mcp"].get(catalog_id)
         if not record:
             if kind == "mcp":
+                self._detach_orphan_mcp_entry(agent_id, profile, catalog_id, trusted=trusted)
                 return "mcp"
             self._detach_native_entry(agent_id, profile, catalog_id, remove=remove)
             return "native"
-        self._recover_mcp_mirror(profile)
-        config_path = profile / "config.yaml"
-        if config_path.is_symlink():
-            raise ServiceError("Unsafe profile config", status=409, code="invalid_profile")
-        config = (
-            yaml.safe_load(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-        )
-        if config is None:
-            config = {}
-        if not isinstance(config, dict):
-            raise ServiceError(
-                "Profile config is invalid", status=409, code="invalid_profile_config"
-            )
-        servers = config.get(extension_policy.MANAGED_MCP_KEY) or {}
-        if not isinstance(servers, dict):
-            raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
+        config_path, config, servers = self._read_managed_mcp_config(profile)
         server_name = extension_engine.catalog_server_name(catalog_id, record, servers)
         connected = server_name in servers
         if not connected and not remove:

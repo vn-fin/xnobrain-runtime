@@ -607,3 +607,130 @@ class ExtensionServiceTests(unittest.TestCase):
         plugin = next(item for item in listed["plugins"] if item["id"] == "sample")
         self.assertEqual(plugin["kind"], "native")
         self.assertEqual(listed["mcp_servers"][0]["kind"], "mcp")
+
+    def test_disconnect_catalog_mcp_orphan_after_snapshot_restore_cleans_owned_entry(self):
+        plugin_id = "notion"
+        artifact = self.profile / "plugins" / plugin_id
+        artifact.mkdir(parents=True)
+        (artifact / "plugin.yaml").write_text("name: notion\nversion: 1.0.0\n")
+        connection_id = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+        state = self.service._state(self.profile)
+        state["plugins"][plugin_id] = {"revision": 1, "commit": "a" * 40}
+        state["mcp"][plugin_id] = {
+            "server_name": "xnobrain-notion",
+            "enabled": True,
+            "revision": 1,
+        }
+        self.service._save(self.profile, state)
+        (self.profile / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "plugins": {"enabled": [plugin_id], "disabled": []},
+                    extension_policy.MANAGED_MCP_KEY: {
+                        "xnobrain-notion": {
+                            "url": "https://control.invalid/xnobrain/api/control/internal/v1/mcp/"
+                            + connection_id,
+                            "xnobrain_connection_id": connection_id,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Normal remove deletes the record and config entry.
+        with patch.object(extension_engine, "mcp_disconnect"):
+            first = self.service.disconnect_catalog(
+                "research", plugin_id, self.trusted, remove=True, kind="mcp"
+            )
+        self.assertEqual(first["kind"], "mcp")
+        self.assertNotIn(plugin_id, self.service._state(self.profile)["mcp"])
+
+        # Fake snapshot restore brings the owned managed config entry back without a record.
+        (self.profile / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "plugins": {"enabled": [plugin_id], "disabled": []},
+                    extension_policy.MANAGED_MCP_KEY: {
+                        "xnobrain-notion": {
+                            "url": "https://control.invalid/xnobrain/api/control/internal/v1/mcp/"
+                            + connection_id,
+                            "xnobrain_connection_id": connection_id,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Removing again with kind="mcp" removes and stops the orphaned owned entry
+        # without touching the same-id plugin.
+        with patch.object(extension_engine, "mcp_disconnect") as mcp_disconnect:
+            second = self.service.disconnect_catalog(
+                "research", plugin_id, self.trusted, remove=True, kind="mcp"
+            )
+        self.assertEqual(second["kind"], "mcp")
+        self.assertTrue(second["removed"])
+        mcp_disconnect.assert_called_once_with(self.profile, "xnobrain-notion")
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(config.get(extension_policy.MANAGED_MCP_KEY), {})
+        self.assertEqual(config["plugins"]["enabled"], [plugin_id])
+        self.assertTrue(artifact.is_dir())
+        self.assertIn(plugin_id, self.service._state(self.profile)["plugins"])
+
+        # Reinstall now succeeds without a 409 conflict.
+        trusted = TrustedRequestContext(
+            subject="person-1",
+            tenant_id="tenant-1",
+            catalog_recipe={
+                "id": "notion",
+                "recipe_revision": 1,
+                "installability": "installable",
+                "mcp": {
+                    "transport": "http",
+                    "endpoint_mode": "static",
+                    "url": "https://mcp.notion.com/mcp",
+                    "auth": {"kind": "none"},
+                },
+            },
+        )
+        with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
+            reinstalled = self.service.install_catalog(
+                "research",
+                {"catalog_id": "notion", "recipe_revision": 1, "fields": {}},
+                trusted,
+            )
+        self.assertTrue(reinstalled["configured"])
+
+    def test_disconnect_catalog_mcp_orphan_unowned_entry_returns_409_and_keeps_plugins(self):
+        plugin_id = "notion"
+        artifact = self.profile / "plugins" / plugin_id
+        artifact.mkdir(parents=True)
+        (artifact / "plugin.yaml").write_text("name: notion\nversion: 1.0.0\n")
+        state = self.service._state(self.profile)
+        state["plugins"][plugin_id] = {"revision": 1, "commit": "a" * 40}
+        self.service._save(self.profile, state)
+        (self.profile / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "plugins": {"enabled": [plugin_id], "disabled": []},
+                    extension_policy.MANAGED_MCP_KEY: {
+                        "xnobrain-notion": {"url": "https://unknown.example/mcp"}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.object(extension_engine, "mcp_disconnect") as mcp_disconnect:
+            with self.assertRaises(ServiceError) as error:
+                self.service.disconnect_catalog(
+                    "research", plugin_id, self.trusted, remove=True, kind="mcp"
+                )
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(error.exception.code, "mcp_ownership_unknown")
+        mcp_disconnect.assert_not_called()
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("xnobrain-notion", config[extension_policy.MANAGED_MCP_KEY])
+        self.assertEqual(config["plugins"]["enabled"], [plugin_id])
+        self.assertTrue(artifact.is_dir())

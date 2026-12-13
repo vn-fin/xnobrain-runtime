@@ -98,6 +98,38 @@ def quarantine_imported_mcp_servers(profile: Path, config: dict[str, Any]) -> No
     )
 
 
+def _save_import_approvals(
+    profile: Path,
+    state: dict[str, Any],
+    approvals: dict[str, Any],
+    quarantined: dict[str, Any],
+) -> None:
+    state[APPROVAL_KEY] = approvals
+    state["revision"] = int(state.get("revision", 1)) + 1
+    save_state(profile, state)
+    _write_imported_mcp_servers(
+        profile,
+        quarantined,
+        {
+            name: mcp_server_digest(server)
+            for name, server in quarantined.items()
+            if isinstance(server, dict)
+        },
+    )
+
+
+def approve_imported_mcp_server(profile: Path, name: str, server: Mapping[str, Any]) -> None:
+    """Explicitly approve one imported MCP server for its exact config digest."""
+    quarantine = load_imported_mcp_servers(profile)
+    quarantined = dict(quarantine["servers"])
+    state = load_state(profile)
+    approvals = state.get(APPROVAL_KEY)
+    approvals = dict(approvals) if isinstance(approvals, dict) else {}
+    approvals[name] = mcp_server_digest(server)
+    quarantined.pop(name, None)
+    _save_import_approvals(profile, state, approvals, quarantined)
+
+
 def approve_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> None:
     """Bind an explicit destination save to the exact server configs it saved.
 
@@ -123,18 +155,7 @@ def approve_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> N
         changed = True
     if not changed:
         return
-    state[APPROVAL_KEY] = approvals
-    state["revision"] = int(state.get("revision", 1)) + 1
-    save_state(profile, state)
-    _write_imported_mcp_servers(
-        profile,
-        quarantined,
-        {
-            name: mcp_server_digest(server)
-            for name, server in quarantined.items()
-            if isinstance(server, dict)
-        },
-    )
+    _save_import_approvals(profile, state, approvals, quarantined)
 
 
 def filter_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> dict[str, Any]:

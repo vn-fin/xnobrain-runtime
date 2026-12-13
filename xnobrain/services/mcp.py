@@ -3,7 +3,7 @@
 import copy
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Mapping
 
 import yaml
 
@@ -67,10 +67,61 @@ class MCPService:
                 raise ServiceError("Agent not found", status=404, code="agent_not_found")
             profile = self.profile_path(agent_id)
             self._snapshot_config(agent_id, profile)
-            result = self.agents.mutate_mcp(agent_id, body)
-            if body.get("action") != "delete" and isinstance(body.get("name"), str):
-                self._approve_imported_servers(profile, names=(body["name"],))
-            return result
+            return self.agents.mutate_mcp(agent_id, body)
+
+    def approve_imported(
+        self, agent_id: str, name: str, body: Mapping[str, Any], trusted: Any = None
+    ) -> dict[str, Any]:
+        """Explicitly approve a quarantined or modified imported MCP server by digest."""
+        from ..integrations.extension_imports import (
+            approve_imported_mcp_server,
+            load_imported_mcp_servers,
+            mcp_server_digest,
+        )
+
+        self._require_organization_grant(agent_id, trusted)
+        server_name = str(name or "").strip()
+        digest = str(body.get("digest") or "").strip() if isinstance(body, Mapping) else ""
+        if not server_name or not digest:
+            raise ServiceError(
+                "Server name and approval digest are required",
+                status=422,
+                code="invalid_mcp_config",
+            )
+        with self._mutation_gate(agent_id):
+            if self.agents._agent_name(agent_id) != agent_id:
+                raise ServiceError("Agent not found", status=404, code="agent_not_found")
+            profile = self.profile_path(agent_id)
+            saved = self._saved_servers(profile)
+            quarantined = load_imported_mcp_servers(profile)["servers"]
+            if server_name in saved:
+                server = saved[server_name]
+                needs_write = False
+            elif server_name in quarantined:
+                server = quarantined[server_name]
+                needs_write = True
+            else:
+                raise ServiceError(
+                    "Imported MCP server not found", status=404, code="not_found"
+                )
+            if not isinstance(server, dict) or mcp_server_digest(server) != digest:
+                raise ServiceError(
+                    "Imported MCP server digest mismatch",
+                    status=409,
+                    code="mcp_digest_mismatch",
+                )
+            if needs_write:
+                self._snapshot_config(agent_id, profile)
+                merged = {**saved, server_name: copy.deepcopy(server)}
+                self.agents.update_mcp(agent_id, merged)
+                self.repository.atomic_json(profile / "mcp.json", {"servers": merged})
+            approve_imported_mcp_server(profile, server_name, server)
+            return {
+                "agent_id": agent_id,
+                "name": server_name,
+                "digest": digest,
+                "approved": True,
+            }
 
     @contextmanager
     def _mutation_gate(self, agent_id: str):
@@ -102,20 +153,9 @@ class MCPService:
                     "Invalid MCP proxy configuration", status=422, code="invalid_mcp_config"
                 )
             server.pop("headers", None)  # merged_servers is a deep copy
-        before = self._saved_servers(profile)
         self._snapshot_config(agent_id, profile)
         result = self.agents.update_mcp(agent_id, merged_servers)
         self.repository.atomic_json(profile / "mcp.json", {"servers": merged_servers})
-        saved = self._saved_servers(profile)
-        from ..integrations.extension_imports import load_imported_mcp_servers
-
-        quarantined = load_imported_mcp_servers(profile)["servers"]
-        changed_names = [
-            name
-            for name, server in saved.items()
-            if before.get(name) != server or name in quarantined
-        ]
-        self._approve_imported_servers(profile, names=changed_names)
         return result
 
     @staticmethod
@@ -126,18 +166,6 @@ class MCPService:
         config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
         servers = config.get("mcp_servers") if isinstance(config, dict) else None
         return servers if isinstance(servers, dict) else {}
-
-    def _approve_imported_servers(
-        self, profile: Path, *, names: Iterable[str] | None = None
-    ) -> None:
-        """Bind this explicit destination save to the exact servers it wrote."""
-        from ..integrations.extension_imports import approve_imported_mcp_servers
-
-        saved = self._saved_servers(profile)
-        if names is not None:
-            allowed = set(names)
-            saved = {name: server for name, server in saved.items() if name in allowed}
-        approve_imported_mcp_servers(profile, saved)
 
     def _snapshot_config(self, agent_id: str, profile: Path) -> None:
         config_path = profile / "config.yaml"

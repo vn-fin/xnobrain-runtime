@@ -28,4 +28,9 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "MCP server updated successfully",
             200,
         ),
+        "mcp_approve_imported": (
+            lambda: service.approve_imported(path["agent_id"], path["name"], body, context),
+            "Imported MCP server approved successfully",
+            200,
+        ),
     }

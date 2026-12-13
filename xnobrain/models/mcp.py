@@ -9,6 +9,12 @@ class MCPConfig(BaseModel):
     servers: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
+class MCPImportApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    digest: str = Field(min_length=1, max_length=128)
+
+
 class MCPServerConnection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

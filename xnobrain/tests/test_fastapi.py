@@ -1122,6 +1122,38 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             yaml.safe_load(config_path.read_text())["mcp_servers"], {"remote": saved_remote}
         )
 
+    async def test_approve_imported_mcp_route_requires_exact_digest(self):
+        from xnobrain.integrations import extension_imports
+
+        async with self.client() as client:
+            created = await client.post(
+                "/xnobrain/api/runtime/v1/agents",
+                json={"name": "Imported", "description": "test"},
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+            agent_id = created.json()["data"]["id"]
+            profile = self.profiles / agent_id
+            server = {"command": "python", "args": ["tool.py"]}
+            extension_imports.quarantine_imported_mcp_servers(
+                profile, {"mcp_servers": {"local-tools": server}}
+            )
+
+            wrong = await client.post(
+                f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}/imported/local-tools/approve",
+                json={"digest": "0" * 64},
+            )
+            self.assertEqual(wrong.status_code, 409, wrong.text)
+
+            exact = extension_imports.mcp_server_digest(server)
+            approved = await client.post(
+                f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}/imported/local-tools/approve",
+                json={"digest": exact},
+            )
+            self.assertEqual(approved.status_code, 200, approved.text)
+            self.assertTrue(approved.json()["data"]["approved"])
+            self.assertEqual(approved.json()["data"]["digest"], exact)
+            self.assertEqual(extension_imports.load_imported_mcp_servers(profile)["servers"], {})
+
     async def test_agent_skill_memory_mcp_and_snapshots_are_profile_local(self):
         async with self.client() as client:
             created = await client.post(
