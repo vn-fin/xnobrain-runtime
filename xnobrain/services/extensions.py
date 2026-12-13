@@ -698,6 +698,7 @@ class ExtensionsService:
             result.append(
                 {
                     "id": plugin_id,
+                    "kind": "native",
                     "name": item.get("name", plugin_id),
                     "version": item.get("version", ""),
                     "source": item.get("source", "unknown"),
@@ -743,6 +744,7 @@ class ExtensionsService:
             mcp_rows.append(
                 {
                     "catalog_id": catalog_id,
+                    "kind": "mcp",
                     "server_name": server_name,
                     "enabled": bool(record.get("enabled", True)),
                     "auth_configured": bool(record.get("auth_configured", False)),
@@ -1313,22 +1315,29 @@ class ExtensionsService:
     ) -> dict[str, Any]:
         profile, _owner = self._profile(agent_id, trusted)
         with self._lifecycle(agent_id):
-            self._detach_catalog(agent_id, profile, catalog_id, remove=remove)
-        return {"agent_id": agent_id, "catalog_id": catalog_id, "enabled": False, "removed": remove}
+            kind = self._detach_catalog(agent_id, profile, catalog_id, remove=remove)
+        return {
+            "agent_id": agent_id,
+            "catalog_id": catalog_id,
+            "kind": kind,
+            "enabled": False,
+            "removed": remove,
+        }
 
     def _detach_catalog(
         self, agent_id: str, profile: Path, catalog_id: str, *, remove: bool
-    ) -> None:
+    ) -> str:
         """Stop a catalog connection; ``remove`` also forgets its record.
 
-        The caller holds the agent lifecycle lock.
+        Returns the catalog entry kind (``mcp`` or ``native``) so Control can
+        route the remaining lifecycle calls. The caller holds the agent
+        lifecycle lock.
         """
         state = self._state(profile)
         record = state["mcp"].get(catalog_id)
         if not record:
-            raise ServiceError(
-                "Catalog integration is not configured", status=404, code="not_found"
-            )
+            self._detach_native_entry(agent_id, profile, catalog_id, remove=remove)
+            return "native"
         self._recover_mcp_mirror(profile)
         config_path = profile / "config.yaml"
         if config_path.is_symlink():
@@ -1376,6 +1385,75 @@ class ExtensionsService:
         if connected:
             marker.unlink(missing_ok=True)
             extension_engine.mcp_disconnect(profile, server_name)
+        return "mcp"
+
+    def _detach_native_entry(
+        self, agent_id: str, profile: Path, plugin_id: str, *, remove: bool
+    ) -> None:
+        """Stop or remove a native plugin entry that has no managed MCP record.
+
+        A native catalog entry is an installed plugin artifact. Returning a
+        bare 404 here let Control report a disconnect while the plugin stayed
+        enabled and kept running in the next turn.
+        """
+        artifact = profile / "plugins" / plugin_id
+        record = self._state(profile)["plugins"].get(plugin_id)
+        installed = artifact.is_dir() and not artifact.is_symlink()
+        if not installed and not record:
+            raise ServiceError(
+                "Catalog integration is not configured", status=404, code="not_found"
+            )
+        if plugin_id in extension_policy.REQUIRED_PLUGINS:
+            raise ServiceError(
+                "Required system plugin cannot be removed",
+                status=409,
+                code="required_plugin",
+            )
+        if remove:
+            self._remove_plugin(agent_id, profile, plugin_id)
+            return
+        if not self._plugin_enabled(profile, plugin_id):
+            return
+        self._snapshot_config(agent_id, profile)
+        try:
+            extension_engine.plugin_set_enabled(profile, plugin_id, False)
+            self._sync_plugin_mcp_shadows(profile)
+        except (ImportError, AttributeError, RuntimeError, ValueError) as error:
+            raise ServiceError(
+                "Plugin lifecycle is unavailable",
+                status=503,
+                code="extension_engine_unavailable",
+            ) from error
+        if self._plugin_enabled(profile, plugin_id):
+            raise ServiceError(
+                "Plugin is still enabled after disconnect",
+                status=409,
+                code="plugin_still_enabled",
+            )
+
+    def _plugin_enabled(self, profile: Path, plugin_id: str) -> bool:
+        settings = self._read_profile_config(profile).get("plugins") or {}
+        if not isinstance(settings, dict):
+            return False
+        enabled = settings.get("enabled") or []
+        disabled = settings.get("disabled") or []
+        return plugin_id in enabled and plugin_id not in disabled
+
+    def _remove_plugin(self, agent_id: str, profile: Path, plugin_id: str) -> None:
+        """Remove an installed plugin artifact and its profile records."""
+        self._snapshot_config(agent_id, profile)
+        extension_engine.plugin_remove(profile, plugin_id)
+        self._sync_plugin_mcp_shadows(profile)
+        state = self._state(profile)
+        state["plugins"].pop(plugin_id, None)
+        state.setdefault("provider_connections", {}).pop(plugin_id, None)
+        state["plugin_mcp"] = {
+            key: value
+            for key, value in (state.get("plugin_mcp") or {}).items()
+            if not key.startswith(f"{plugin_id}/")
+        }
+        state["revision"] = int(state.get("revision", 1)) + 1
+        self._save(profile, state)
 
     def set_plugin_visibility(
         self, agent_id: str, plugin_id: str, body: dict[str, Any], trusted: Any
@@ -2316,19 +2394,7 @@ class ExtensionOperationWorker:
                 elif not has_artifact and plugin_id not in state["plugins"]:
                     raise ServiceError("Plugin not found", status=404, code="plugin_not_found")
                 else:
-                    self.service._snapshot_config(agent_id, profile)
-                    extension_engine.plugin_remove(profile, plugin_id)
-                    self.service._sync_plugin_mcp_shadows(profile)
-                    state = self.service._state(profile)
-                    state["plugins"].pop(plugin_id, None)
-                    state.setdefault("provider_connections", {}).pop(plugin_id, None)
-                    state["plugin_mcp"] = {
-                        key: value
-                        for key, value in (state.get("plugin_mcp") or {}).items()
-                        if not key.startswith(f"{plugin_id}/")
-                    }
-                    state["revision"] = int(state.get("revision", 1)) + 1
-                    self.service._save(profile, state)
+                    self.service._remove_plugin(agent_id, profile, plugin_id)
             self.service.store.update(
                 operation, status="COMPLETED", result={"plugin_id": plugin_id, "removed": True}
             )

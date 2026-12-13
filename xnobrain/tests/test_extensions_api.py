@@ -1096,6 +1096,32 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(approved.status_code, 200, approved.text)
 
+    async def test_http_disconnect_removes_a_native_plugin_entry(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            await self._complete_operation("install", source="https://example.org/sample.git")
+        self.assertTrue((self.profile / "plugins" / "sample").is_dir())
+
+        base = f"{API_PREFIX}/agents-plugins/research/sample"
+        disconnected = await self.client.post(
+            f"{base}/disconnect", headers=self.headers(), params={"remove": "true"}
+        )
+        self.assertEqual(disconnected.status_code, 200, disconnected.text)
+        payload = disconnected.json()["data"]
+        self.assertEqual(payload["kind"], "native")
+        self.assertTrue(payload["removed"])
+        self.assertFalse((self.profile / "plugins" / "sample").exists())
+
+        missing = await self.client.post(
+            f"{base}/disconnect", headers=self.headers(), params={"remove": "true"}
+        )
+        self.assertEqual(missing.status_code, 404, missing.text)
+
     async def test_http_native_plugin_toolset_and_hook_lifecycle(self):
         """Only the remote Git transport is replaced; native scan/config run."""
         from hermes_cli.plugins import get_plugin_manager

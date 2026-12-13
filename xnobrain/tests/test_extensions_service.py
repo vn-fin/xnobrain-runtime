@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from xnobrain.integrations import extension_engine, extension_policy
 from xnobrain.integrations.hermes_support import AgentAPIError
 from xnobrain.repositories import FileRepository
@@ -490,3 +492,52 @@ class ExtensionServiceTests(unittest.TestCase):
         self.assertTrue(removed_connected["removed"])
         mcp_disconnect.assert_called_once_with(self.profile, "xnobrain-context7")
         self.assertNotIn("context7", self.service._state(self.profile)["mcp"])
+
+    def test_disconnect_native_plugin_entry_stops_or_removes_it(self):
+        plugin_id = "sapo"
+        artifact = self.profile / "plugins" / plugin_id
+        artifact.mkdir(parents=True)
+        (artifact / "plugin.yaml").write_text("name: sapo\nversion: 1.0.0\n")
+        (self.profile / "config.yaml").write_text(
+            yaml.safe_dump({"plugins": {"enabled": [plugin_id], "disabled": []}}),
+            encoding="utf-8",
+        )
+        state = self.service._state(self.profile)
+        state["plugins"][plugin_id] = {"revision": 1, "commit": "a" * 40}
+        self.service._save(self.profile, state)
+
+        # A native catalog entry has no managed MCP record. Reporting a bare
+        # 404 lets Control treat the disconnect as done while the plugin runs.
+        stopped = self.service.disconnect_catalog("research", plugin_id, self.trusted)
+        self.assertEqual(stopped["kind"], "native")
+        self.assertFalse(stopped["enabled"])
+        self.assertFalse(stopped["removed"])
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn(plugin_id, config["plugins"].get("enabled") or [])
+        self.assertIn(plugin_id, config["plugins"].get("disabled") or [])
+        self.assertTrue(artifact.is_dir())
+
+        removed = self.service.disconnect_catalog("research", plugin_id, self.trusted, remove=True)
+        self.assertTrue(removed["removed"])
+        self.assertEqual(removed["kind"], "native")
+        self.assertFalse(artifact.exists())
+        self.assertNotIn(plugin_id, self.service._state(self.profile)["plugins"])
+
+        with self.assertRaises(ServiceError) as error:
+            self.service.disconnect_catalog("research", "unknown", self.trusted)
+        self.assertEqual(error.exception.status, 404)
+
+    def test_inventory_exposes_the_catalog_entry_kind(self):
+        self._write_plugin_artifact("sample", "def register(ctx):\n    pass\n")
+        state = self.service._state(self.profile)
+        state["mcp"]["notion"] = {
+            "server_name": "xnobrain-notion",
+            "enabled": False,
+            "revision": 1,
+        }
+        self.service._save(self.profile, state)
+
+        listed = self.service.list_plugins("research", self.trusted)
+        plugin = next(item for item in listed["plugins"] if item["id"] == "sample")
+        self.assertEqual(plugin["kind"], "native")
+        self.assertEqual(listed["mcp_servers"][0]["kind"], "mcp")

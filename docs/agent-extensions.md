@@ -459,6 +459,15 @@ artifact) stops its managed MCP connection and deletes the record; `remove` for
 an id with neither an artifact nor a record fails with `plugin_not_found`
 instead of reporting success.
 
+Plugin inventory rows expose `kind: "native"` and managed MCP rows expose
+`kind: "mcp"`, so Control can route a catalog entry to the plugin or MCP
+lifecycle. `POST /agents-plugins/{agent_id}/{catalog_id}/disconnect` accepts a
+native entry too: without `remove` it disables the installed plugin, and with
+`remove=true` it removes the plugin artifact and its records, so an acknowledged
+disconnect never leaves a native connection running. The response reports the
+same `kind`. An id with neither a catalog record nor a plugin artifact still
+returns `404 not_found`.
+
 ## Source verification
 
 Run focused source tests in the existing Docker development images, including
