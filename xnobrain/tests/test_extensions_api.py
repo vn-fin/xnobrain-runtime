@@ -1122,6 +1122,39 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(missing.status_code, 404, missing.text)
 
+    async def test_http_disconnect_with_kind_mcp_leaves_native_plugin_untouched(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            await self._complete_operation("install", source="https://example.org/sample.git")
+        plugin_dir = self.profile / "plugins" / "sample"
+        self.assertTrue(plugin_dir.is_dir())
+        config_path = self.profile / "config.yaml"
+        config_before = config_path.read_text(encoding="utf-8") if config_path.is_file() else None
+        state_before = extension_policy.load_state(self.profile)
+        self.assertIn("sample", state_before["plugins"])
+        self.assertNotIn("sample", state_before["mcp"])
+
+        base = f"{API_PREFIX}/agents-plugins/research/sample"
+        for _ in range(2):
+            disconnected = await self.client.post(
+                f"{base}/disconnect",
+                headers=self.headers(),
+                params={"kind": "mcp", "remove": "true"},
+            )
+            self.assertEqual(disconnected.status_code, 200, disconnected.text)
+            self.assertEqual(disconnected.json()["data"]["kind"], "mcp")
+            self.assertTrue(plugin_dir.is_dir())
+            self.assertEqual(extension_policy.load_state(self.profile), state_before)
+            config_after = (
+                config_path.read_text(encoding="utf-8") if config_path.is_file() else None
+            )
+            self.assertEqual(config_after, config_before)
+
     async def test_http_native_plugin_toolset_and_hook_lifecycle(self):
         """Only the remote Git transport is replaced; native scan/config run."""
         from hermes_cli.plugins import get_plugin_manager

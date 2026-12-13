@@ -126,6 +126,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
                 context(),
                 remove=str(request.query_params.get("remove", "")).strip().lower()
                 in {"1", "true", "yes"},
+                kind=str(request.query_params.get("kind", "")).strip().lower() or None,
             ),
             "extension disconnected",
             200,

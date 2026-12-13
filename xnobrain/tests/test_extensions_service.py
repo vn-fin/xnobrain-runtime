@@ -527,6 +527,72 @@ class ExtensionServiceTests(unittest.TestCase):
             self.service.disconnect_catalog("research", "unknown", self.trusted)
         self.assertEqual(error.exception.status, 404)
 
+    def test_disconnect_and_reinstall_legacy_catalog_record_resolves_server_name(self):
+        connection_id = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+        (self.profile / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    extension_policy.MANAGED_MCP_KEY: {
+                        "xnobrain-notion": {
+                            "url": "https://mcp.notion.com/mcp",
+                            "xnobrain_connection_id": connection_id,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        state = self.service._state(self.profile)
+        state["mcp"]["notion"] = {"server_name": "notion", "enabled": True, "revision": 1}
+        self.service._save(self.profile, state)
+
+        # Disable stops the resolved live server and removes its config entry.
+        with patch.object(extension_engine, "mcp_disconnect") as mcp_disconnect:
+            stopped = self.service.disconnect_catalog("research", "notion", self.trusted)
+        self.assertEqual(stopped["kind"], "mcp")
+        self.assertFalse(stopped["enabled"])
+        self.assertFalse(stopped["removed"])
+        mcp_disconnect.assert_called_once_with(self.profile, "xnobrain-notion")
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(config.get(extension_policy.MANAGED_MCP_KEY), {})
+
+        # Remove forgets the record and leaves no config entry behind.
+        removed = self.service.disconnect_catalog("research", "notion", self.trusted, remove=True)
+        self.assertTrue(removed["removed"])
+        self.assertNotIn("notion", self.service._state(self.profile)["mcp"])
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(config.get(extension_policy.MANAGED_MCP_KEY), {})
+
+        # Reinstall succeeds without hitting a 409 conflict.
+        trusted = TrustedRequestContext(
+            subject="person-1",
+            tenant_id="tenant-1",
+            catalog_recipe={
+                "id": "notion",
+                "recipe_revision": 1,
+                "installability": "installable",
+                "mcp": {
+                    "transport": "http",
+                    "endpoint_mode": "static",
+                    "url": "https://mcp.notion.com/mcp",
+                    "auth": {"kind": "none"},
+                },
+            },
+        )
+        with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
+            reinstalled = self.service.install_catalog(
+                "research",
+                {"catalog_id": "notion", "recipe_revision": 1, "fields": {}},
+                trusted,
+            )
+        self.assertTrue(reinstalled["configured"])
+        self.assertEqual(reinstalled["server_name"], "xnobrain-notion")
+        config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            config[extension_policy.MANAGED_MCP_KEY],
+            {"xnobrain-notion": {"url": "https://mcp.notion.com/mcp"}},
+        )
+
     def test_inventory_exposes_the_catalog_entry_kind(self):
         self._write_plugin_artifact("sample", "def register(ctx):\n    pass\n")
         state = self.service._state(self.profile)

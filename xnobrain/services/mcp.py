@@ -3,7 +3,7 @@
 import copy
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import yaml
 
@@ -68,7 +68,8 @@ class MCPService:
             profile = self.profile_path(agent_id)
             self._snapshot_config(agent_id, profile)
             result = self.agents.mutate_mcp(agent_id, body)
-            self._approve_imported_servers(profile)
+            if body.get("action") != "delete" and isinstance(body.get("name"), str):
+                self._approve_imported_servers(profile, names=(body["name"],))
             return result
 
     @contextmanager
@@ -104,7 +105,7 @@ class MCPService:
         self._snapshot_config(agent_id, profile)
         result = self.agents.update_mcp(agent_id, merged_servers)
         self.repository.atomic_json(profile / "mcp.json", {"servers": merged_servers})
-        self._approve_imported_servers(profile)
+        self._approve_imported_servers(profile, names=merged_servers.keys())
         return result
 
     @staticmethod
@@ -116,11 +117,17 @@ class MCPService:
         servers = config.get("mcp_servers") if isinstance(config, dict) else None
         return servers if isinstance(servers, dict) else {}
 
-    def _approve_imported_servers(self, profile: Path) -> None:
+    def _approve_imported_servers(
+        self, profile: Path, *, names: Iterable[str] | None = None
+    ) -> None:
         """Bind this explicit destination save to the exact servers it wrote."""
         from ..integrations.extension_imports import approve_imported_mcp_servers
 
-        approve_imported_mcp_servers(profile, self._saved_servers(profile))
+        saved = self._saved_servers(profile)
+        if names is not None:
+            allowed = set(names)
+            saved = {name: server for name, server in saved.items() if name in allowed}
+        approve_imported_mcp_servers(profile, saved)
 
     def _snapshot_config(self, agent_id: str, profile: Path) -> None:
         config_path = profile / "config.yaml"

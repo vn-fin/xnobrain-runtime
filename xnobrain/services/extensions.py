@@ -1039,8 +1039,13 @@ class ExtensionsService:
                 raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
             prior = servers.get(server_name)
             prior_record = self._state(profile)["mcp"].get(entry["id"])
+            resolved_prior = (
+                extension_engine.catalog_server_name(entry["id"], prior_record, servers)
+                if prior_record
+                else None
+            )
             if prior and prior_record:
-                if prior_record.get("server_name") != server_name:
+                if resolved_prior != server_name:
                     raise ServiceError(
                         "Server name is already in use", status=409, code="mcp_server_conflict"
                     )
@@ -1048,6 +1053,8 @@ class ExtensionsService:
                 raise ServiceError(
                     "Server name is already in use", status=409, code="mcp_server_conflict"
                 )
+            if prior_record and resolved_prior and resolved_prior != server_name:
+                servers.pop(resolved_prior, None)
             servers[server_name] = server_config
             config[extension_policy.MANAGED_MCP_KEY] = servers
             from ..integrations.llm_router_support import normalize_llm_router_config
@@ -1311,21 +1318,37 @@ class ExtensionsService:
         ).hexdigest()
 
     def disconnect_catalog(
-        self, agent_id: str, catalog_id: str, trusted: Any, *, remove: bool = False
+        self,
+        agent_id: str,
+        catalog_id: str,
+        trusted: Any,
+        *,
+        remove: bool = False,
+        kind: str | None = None,
     ) -> dict[str, Any]:
+        if kind is not None and kind not in {"mcp", "native"}:
+            raise ServiceError("Invalid catalog kind", status=422, code="invalid_catalog_kind")
         profile, _owner = self._profile(agent_id, trusted)
         with self._lifecycle(agent_id):
-            kind = self._detach_catalog(agent_id, profile, catalog_id, remove=remove)
+            resolved_kind = self._detach_catalog(
+                agent_id, profile, catalog_id, remove=remove, kind=kind
+            )
         return {
             "agent_id": agent_id,
             "catalog_id": catalog_id,
-            "kind": kind,
+            "kind": resolved_kind,
             "enabled": False,
             "removed": remove,
         }
 
     def _detach_catalog(
-        self, agent_id: str, profile: Path, catalog_id: str, *, remove: bool
+        self,
+        agent_id: str,
+        profile: Path,
+        catalog_id: str,
+        *,
+        remove: bool,
+        kind: str | None = None,
     ) -> str:
         """Stop a catalog connection; ``remove`` also forgets its record.
 
@@ -1333,9 +1356,14 @@ class ExtensionsService:
         route the remaining lifecycle calls. The caller holds the agent
         lifecycle lock.
         """
+        if kind == "native":
+            self._detach_native_entry(agent_id, profile, catalog_id, remove=remove)
+            return "native"
         state = self._state(profile)
         record = state["mcp"].get(catalog_id)
         if not record:
+            if kind == "mcp":
+                return "mcp"
             self._detach_native_entry(agent_id, profile, catalog_id, remove=remove)
             return "native"
         self._recover_mcp_mirror(profile)
@@ -1354,7 +1382,7 @@ class ExtensionsService:
         servers = config.get(extension_policy.MANAGED_MCP_KEY) or {}
         if not isinstance(servers, dict):
             raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
-        server_name = record["server_name"]
+        server_name = extension_engine.catalog_server_name(catalog_id, record, servers)
         connected = server_name in servers
         if not connected and not remove:
             raise ServiceError(
@@ -1366,6 +1394,7 @@ class ExtensionsService:
             servers.pop(server_name, None)
             config[extension_policy.MANAGED_MCP_KEY] = servers
             marker = extension_policy.state_root(profile) / "mcp-recovery.json"
+            record["server_name"] = server_name
             record["enabled"] = False
             record["revision"] = int(record.get("revision", 1)) + 1
             extension_policy.atomic_json(

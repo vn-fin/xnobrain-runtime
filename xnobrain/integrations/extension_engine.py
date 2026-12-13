@@ -1039,18 +1039,18 @@ def hook_revoke(
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 
 
-def _catalog_server_name(
-    catalog_id: str, record: dict[str, Any], servers: dict[str, Any]
+def catalog_server_name(
+    catalog_id: str, record: dict[str, Any] | None, servers: dict[str, Any]
 ) -> str:
     """Return the managed config key for one catalog record.
 
     The stored ``server_name`` is authoritative, but a profile migrated from
     the old logical naming can hold ``notion`` while its declaration and the
     live managed task use ``xnobrain-notion``. Resolve against the actual
-    declarations so the probe and the status projection always read the same
-    managed server.
+    declarations so install, probe, disable, remove, and status always read the
+    same managed server.
     """
-    stored = record.get("server_name")
+    stored = record.get("server_name") if isinstance(record, dict) else None
     for name in (stored, f"xnobrain-{catalog_id}"):
         if isinstance(name, str) and name in servers:
             return name
@@ -1058,6 +1058,9 @@ def _catalog_server_name(
         if isinstance(server, dict) and server.get("xnobrain_catalog_id") == catalog_id:
             return name
     return stored if isinstance(stored, str) and stored else f"xnobrain-{catalog_id}"
+
+
+_catalog_server_name = catalog_server_name
 
 
 def mcp_status(profile: Path) -> list[dict[str, Any]]:
@@ -1069,7 +1072,7 @@ def mcp_status(profile: Path) -> list[dict[str, Any]]:
     live = profile_mcp_status(profile, generation) if _GENERATION.fullmatch(generation) else {}
     rows = []
     for catalog_id, record in load_state(profile)["mcp"].items():
-        name = _catalog_server_name(catalog_id, record, servers)
+        name = catalog_server_name(catalog_id, record, servers)
         server = servers.get(name)
         status = live.get(name, {})
         configured = isinstance(server, dict)
@@ -1312,7 +1315,7 @@ def mcp_probe(profile: Path, catalog_id: str) -> dict[str, Any]:
         return unavailable
     if not isinstance(record, dict) or not isinstance(servers, dict):
         return unavailable
-    server_name = _catalog_server_name(catalog_id, record, servers)
+    server_name = catalog_server_name(catalog_id, record, servers)
     server = servers.get(server_name)
     if is_control_proxy(server):
         # Control-proxied servers use a private http:// URL that is rebuilt
