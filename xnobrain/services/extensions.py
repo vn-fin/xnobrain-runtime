@@ -678,10 +678,20 @@ class ExtensionsService:
             required = extension_policy.trusted_required(profile, plugin_id)
             approval = record.get("approval") or {}
             scan = record.get("scan") or {"status": "NOT_SCANNED", "verdict": "unknown"}
+            scanned_digest = str(record.get("artifact_digest") or scan.get("artifact_digest") or "")
             if required:
                 scan = {
                     "status": "COMPLETED",
                     "verdict": "system",
+                    "coverage": {"files_scanned": 0, "unsupported_files": []},
+                    "findings": [],
+                }
+            elif digest and scanned_digest != digest:
+                # A stored scan only describes the exact artifact digest it was
+                # taken from; a changed artifact has no current scan.
+                scan = {
+                    "status": "STALE",
+                    "verdict": "unknown",
                     "coverage": {"files_scanned": 0, "unsupported_files": []},
                     "findings": [],
                 }
@@ -1425,6 +1435,15 @@ class ExtensionsService:
                 )
             self._require_revision(record, body["expected_revision"])
             scan = record.get("scan") or {}
+            scanned_digest = str(record.get("artifact_digest") or scan.get("artifact_digest") or "")
+            if scanned_digest != digest:
+                # Approval binds the exact artifact that was scanned. A changed
+                # artifact needs a fresh scan before it can be approved.
+                raise ServiceError(
+                    f"Plugin '{plugin_id}' changed since scan",
+                    status=409,
+                    code="plugin_scan_stale",
+                )
             if scan.get("status") != "COMPLETED" or scan.get("verdict") == "dangerous":
                 raise ServiceError(
                     "Plugin has no approvable complete scan",

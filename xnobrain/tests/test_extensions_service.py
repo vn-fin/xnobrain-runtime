@@ -339,6 +339,70 @@ class ExtensionServiceTests(unittest.TestCase):
         self.assertEqual(rows[0]["auth_header"], "Authorization")
         self.assertEqual(rows[0]["chat_status"], "disabled")
 
+    def _write_plugin_artifact(self, plugin_id: str, body: str) -> Path:
+        artifact = self.profile / "plugins" / plugin_id
+        artifact.mkdir(parents=True, exist_ok=True)
+        (artifact / "plugin.yaml").write_text(f"name: {plugin_id}\nversion: 1.0.0\n")
+        (artifact / "__init__.py").write_text(body)
+        return artifact
+
+    def _write_plugin_record(self, plugin_id: str, scanned: str, revision: int = 1) -> None:
+        state = self.service._state(self.profile)
+        state["plugins"][plugin_id] = {
+            "revision": revision,
+            "artifact_digest": scanned,
+            "scan": {
+                "artifact_digest": scanned,
+                "status": "COMPLETED",
+                "verdict": "safe",
+                "coverage": "complete_text",
+                "files_scanned": 1,
+                "findings": [],
+            },
+        }
+        self.service._save(self.profile, state)
+
+    def test_stale_scan_is_not_presented_as_current_and_cannot_be_approved(self):
+        plugin_id = "sample"
+        artifact = self._write_plugin_artifact(plugin_id, "def register(ctx):\n    pass\n")
+        scanned = extension_policy.tree_digest(artifact)
+        self._write_plugin_record(plugin_id, scanned)
+
+        # A file changes after the scan and before the panel or approval.
+        (artifact / "__init__.py").write_text("def register(ctx):\n    return 1\n")
+        current = extension_policy.tree_digest(artifact)
+        self.assertNotEqual(current, scanned)
+
+        row = next(
+            item
+            for item in self.service.list_plugins("research", self.trusted)["plugins"]
+            if item["id"] == plugin_id
+        )
+        self.assertEqual(row["artifact_digest"], current)
+        self.assertNotEqual(row["scan"]["status"], "COMPLETED")
+        self.assertEqual(row["scan"]["findings"], [])
+
+        with self.assertRaises(ServiceError) as error:
+            self.service.approve_plugin(
+                "research",
+                plugin_id,
+                {"artifact_digest": current, "approved": True, "expected_revision": 1},
+                self.trusted,
+            )
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(error.exception.code, "plugin_scan_stale")
+
+        # Only a rescan of the current artifact makes that digest approvable.
+        self._write_plugin_record(plugin_id, current, revision=2)
+        approved = self.service.approve_plugin(
+            "research",
+            plugin_id,
+            {"artifact_digest": current, "approved": True, "expected_revision": 2},
+            self.trusted,
+        )
+        self.assertTrue(approved["approved"])
+        self.assertEqual(approved["artifact_digest"], current)
+
     def test_profile_owner_must_match(self):
         (self.profile / ".community-profile-owner.json").write_text(
             json.dumps({"subject": "other", "tenant_id": "tenant-1", "organization_id": ""}),

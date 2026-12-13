@@ -1032,6 +1032,54 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad.status_code, 422, bad.text)
 
+    async def test_http_changed_plugin_needs_a_fresh_scan_before_approval(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        base = f"{API_PREFIX}/agents-plugins/research"
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            await self._complete_operation("install", source="https://example.org/sample.git")
+        artifact = self.profile / "plugins" / "sample"
+        (artifact / "__init__.py").write_text("def register(ctx):\n    return 1\n")
+
+        inventory = await self.client.get(base, headers=self.headers())
+        self.assertEqual(inventory.status_code, 200, inventory.text)
+        plugin = next(
+            item for item in inventory.json()["data"]["plugins"] if item["id"] == "sample"
+        )
+        self.assertNotEqual(plugin["scan"]["status"], "COMPLETED")
+        rejected = await self.client.post(
+            f"{base}/sample/approval",
+            headers=self.headers(),
+            json={
+                "artifact_digest": plugin["artifact_digest"],
+                "expected_revision": plugin["revision"],
+                "approved": True,
+            },
+        )
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertEqual(rejected.json()["error"]["code"], "plugin_scan_stale")
+
+        await self._complete_operation("scan")
+        rescanned = await self.client.get(base, headers=self.headers())
+        plugin = next(
+            item for item in rescanned.json()["data"]["plugins"] if item["id"] == "sample"
+        )
+        self.assertEqual(plugin["scan"]["status"], "COMPLETED")
+        approved = await self.client.post(
+            f"{base}/sample/approval",
+            headers=self.headers(),
+            json={
+                "artifact_digest": plugin["artifact_digest"],
+                "expected_revision": plugin["revision"],
+                "approved": True,
+            },
+        )
+        self.assertEqual(approved.status_code, 200, approved.text)
+
     async def test_http_native_plugin_toolset_and_hook_lifecycle(self):
         """Only the remote Git transport is replaced; native scan/config run."""
         from hermes_cli.plugins import get_plugin_manager
