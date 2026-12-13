@@ -1,5 +1,6 @@
 """MCP operation handlers."""
 
+import asyncio
 from typing import Any, Callable
 
 from ...trusted_context import from_request
@@ -13,7 +14,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     context = from_request(request)
     return {
         "mcp_get": (
-            lambda: service.get(path["agent_id"], context),
+            lambda: asyncio.to_thread(service.get, path["agent_id"], context),
             "MCP config retrieved successfully",
             200,
         ),
