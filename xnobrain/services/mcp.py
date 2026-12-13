@@ -102,10 +102,20 @@ class MCPService:
                     "Invalid MCP proxy configuration", status=422, code="invalid_mcp_config"
                 )
             server.pop("headers", None)  # merged_servers is a deep copy
+        before = self._saved_servers(profile)
         self._snapshot_config(agent_id, profile)
         result = self.agents.update_mcp(agent_id, merged_servers)
         self.repository.atomic_json(profile / "mcp.json", {"servers": merged_servers})
-        self._approve_imported_servers(profile, names=merged_servers.keys())
+        saved = self._saved_servers(profile)
+        from ..integrations.extension_imports import load_imported_mcp_servers
+
+        quarantined = load_imported_mcp_servers(profile)["servers"]
+        changed_names = [
+            name
+            for name, server in saved.items()
+            if before.get(name) != server or name in quarantined
+        ]
+        self._approve_imported_servers(profile, names=changed_names)
         return result
 
     @staticmethod

@@ -265,8 +265,9 @@ class ImportedMCPServerTests(unittest.TestCase):
             extension_engine.refresh_profile_mcp(self.profile)
             self.assertEqual(starts, ["custom:local-tools"])
 
-            # Re-saving the changed config is a new approval.
-            service.update("imported", {"servers": {"local-tools": changed}}, None)
+            # Re-saving a changed config is a new approval.
+            resaved = {**changed, "enabled": True}
+            service.update("imported", {"servers": {"local-tools": resaved}}, None)
             extension_engine.refresh_profile_mcp(self.profile)
             self.assertEqual(starts, ["custom:local-tools", "custom:local-tools"])
             managed_mcp.disconnect_profile_mcp(self.profile, generation)
@@ -338,6 +339,66 @@ class ImportedMCPServerTests(unittest.TestCase):
                 self.profile, self._stored_servers()
             )
             self.assertIn("local-tools", allowed)
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools", "custom:local-tools"])
+            managed_mcp.disconnect_profile_mcp(self.profile, generation)
+
+    def test_update_only_approves_servers_changed_by_that_save(self):
+        _sessions, starts = self._launcher()
+        with patch.dict(os.environ, {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": "", "DATA_DIR": ""}):
+            self.portability._reset_imported_profile(self.profile, {}, clone=False)
+            generation = managed_mcp.ensure_profile_generation(self.profile)
+            agents = _MCPWriteAgents(self.profile)
+            service = MCPService(
+                self.repository, agents, lambda _agent: self.profile, lambda *a: {}
+            )
+            service.update("imported", {"servers": {"local-tools": self.server}}, None)
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools"])
+
+            # Mutate server A on disk so its digest is unapproved.
+            changed_a = {**self.server, "args": ["tampered_tool.py"]}
+            (self.profile / "config.yaml").write_text(
+                yaml.safe_dump({"mcp_servers": {"local-tools": changed_a}}),
+                encoding="utf-8",
+            )
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools"])
+
+            # A full update that edits B and echoes A unchanged must keep A blocked.
+            service.update(
+                "imported",
+                {
+                    "servers": {
+                        "local-tools": changed_a,
+                        "other-server": {"url": "https://other.example.test/mcp"},
+                    }
+                },
+                None,
+            )
+            allowed = extension_imports.filter_imported_mcp_servers(
+                self.profile, self._stored_servers()
+            )
+            self.assertNotIn("local-tools", allowed)
+            extension_engine.refresh_profile_mcp(self.profile)
+            self.assertEqual(starts, ["custom:local-tools"])
+
+            # A full update that actually changes A's config approves A for that exact digest.
+            approved_a = {**self.server, "args": ["approved_tool.py"]}
+            service.update(
+                "imported",
+                {
+                    "servers": {
+                        "local-tools": approved_a,
+                        "other-server": {"url": "https://other.example.test/mcp"},
+                    }
+                },
+                None,
+            )
+            allowed = extension_imports.filter_imported_mcp_servers(
+                self.profile, self._stored_servers()
+            )
+            self.assertEqual(allowed.get("local-tools"), approved_a)
             extension_engine.refresh_profile_mcp(self.profile)
             self.assertEqual(starts, ["custom:local-tools", "custom:local-tools"])
             managed_mcp.disconnect_profile_mcp(self.profile, generation)
