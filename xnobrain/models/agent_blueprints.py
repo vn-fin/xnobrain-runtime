@@ -1,6 +1,6 @@
 """Typed contracts for the Agent Maker blueprint lifecycle."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -182,7 +182,7 @@ class AgentMakerLaunchRecord(BaseModel):
     session_id: str = Field(min_length=1, max_length=256)
     request: str = Field(min_length=1, max_length=20_000)
     capabilities: list[Literal["todo"]]
-    todos: list[AgentMakerTodo] = Field(min_length=7, max_length=7)
+    todos: list[AgentMakerTodo] = Field(min_length=6, max_length=7)
     blueprint_ids: list[str] = Field(default_factory=list, max_length=64)
     created_at: str
     updated_at: str
@@ -426,3 +426,223 @@ class AgentBlueprintRecord(BaseModel):
 class AgentBlueprintList(BaseModel):
     model_config = ConfigDict(extra="forbid")
     blueprints: list[AgentBlueprintRecord]
+
+
+class PersonalAgentStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=128, pattern=_SAFE_COMPONENT)
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=2_000)
+    tool: str | None = Field(default=None, max_length=256)
+    kind: Literal["analyze", "read", "reason", "format", "action"] = "reason"
+
+
+class PersonalAgentDraftCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=4_000)
+    instructions: str | None = Field(default=None, min_length=1, max_length=200_000)
+    from_agent_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=_SAFE_COMPONENT
+    )
+    model_alias: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$",
+    )
+    requested_tools: list[str] | None = Field(default=None, max_length=64)
+    idempotency_key: str | None = Field(
+        default=None, min_length=1, max_length=256, pattern=_SAFE_REFERENCE
+    )
+    work_context_id: str = Field(
+        default="personal", min_length=1, max_length=256, pattern=_SAFE_REFERENCE
+    )
+
+    @field_validator("name", "description")
+    @classmethod
+    def require_non_blank(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("value must not be blank")
+        return normalized
+
+
+class PersonalAgentStepInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(default=None, min_length=1, max_length=128, pattern=_SAFE_COMPONENT)
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2_000)
+    instruction: str | None = Field(default=None, max_length=2_000)
+    tool: str | None = Field(default=None, max_length=256)
+    kind: Literal["analyze", "read", "reason", "format", "action"] = "reason"
+    status: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def require_description(self):
+        text = str(self.description or self.instruction or "").strip()
+        if not text:
+            raise ValueError("step description is required")
+        return self
+
+
+class PersonalAgentDraftPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int | None = Field(default=None, ge=1)
+    revision: int | None = Field(default=None, ge=1)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, min_length=1, max_length=4_000)
+    instructions: str | None = Field(default=None, min_length=1, max_length=200_000)
+    steps: list[PersonalAgentStepInput] | None = Field(default=None, min_length=1, max_length=32)
+    rebuild_steps: bool = False
+    requested_tools: list[str] | None = Field(default=None, max_length=64)
+    config: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def includes_change(self):
+        if self.expected_revision is None and self.revision is None:
+            raise ValueError("expected_revision or revision is required")
+        if not self.model_fields_set - {"expected_revision", "revision"}:
+            raise ValueError("at least one draft change is required")
+        return self
+
+
+class PersonalAgentDraftActivate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int | None = Field(default=None, ge=1)
+    revision: int | None = Field(default=None, ge=1)
+    idempotency_key: str | None = Field(
+        default=None, min_length=1, max_length=256, pattern=_SAFE_REFERENCE
+    )
+
+    @model_validator(mode="after")
+    def require_revision(self):
+        if self.expected_revision is None and self.revision is None:
+            raise ValueError("expected_revision or revision is required")
+        return self
+
+
+class PersonalAgentTestCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    status: Literal["passed", "failed", "blocked"]
+    reason: str = Field(default="", max_length=2_000)
+    tool: str | None = Field(default=None, max_length=256)
+
+
+class PersonalAgentDraftTestCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int | None = Field(default=None, ge=1)
+    revision: int | None = Field(default=None, ge=1)
+    target: Literal["draft", "mine"] | None = None
+    model_alias: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$",
+    )
+    input: str = Field(min_length=1, max_length=20_000)
+    idempotency_key: str | None = Field(
+        default=None, min_length=1, max_length=256, pattern=_SAFE_REFERENCE
+    )
+    allowed_tools: list[str] | None = Field(default=None, max_length=64)
+    timeout_seconds: int = Field(default=60, ge=5, le=300)
+    max_turns: int = Field(default=4, ge=1, le=12)
+
+    @model_validator(mode="after")
+    def require_revision(self):
+        if self.expected_revision is None and self.revision is None:
+            raise ValueError("expected_revision or revision is required")
+        return self
+
+    @field_validator("input")
+    @classmethod
+    def require_non_blank_input(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("test input must not be blank")
+        return value
+
+
+class PersonalAgentTestRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str = Field(pattern=r"^atr_[0-9a-f]{32}$")
+    operation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    target: Literal["draft", "mine"]
+    target_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+    status: Literal["queued", "running", "succeeded", "failed"]
+    outcome: Literal["pending", "passed", "failed"]
+    checks: list[PersonalAgentTestCheck] = Field(default_factory=list, max_length=64)
+    output: str = Field(default="", max_length=20_000)
+    result: dict[str, Any] | None = None
+    observed_tools: list[str] = Field(default_factory=list, max_length=64)
+    blocked_tools: list[str] = Field(default_factory=list, max_length=64)
+    stale_for_current_revision: bool = False
+    idempotency_key: str = Field(min_length=1, max_length=256, pattern=_SAFE_REFERENCE)
+    error_code: str | None = Field(default=None, max_length=128)
+    started_at: str
+    completed_at: str | None = None
+
+
+class PersonalAgentTestResultSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str = Field(pattern=r"^atr_[0-9a-f]{32}$")
+    target: Literal["draft", "mine"] = "draft"
+    target_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+    outcome: Literal["pending", "passed", "failed"]
+    checks: list[PersonalAgentTestCheck] = Field(default_factory=list, max_length=64)
+    output_preview: str = Field(default="", max_length=512)
+    observed_tools: list[str] = Field(default_factory=list, max_length=64)
+    blocked_tools: list[str] = Field(default_factory=list, max_length=64)
+    stale_for_current_revision: bool = False
+    started_at: str = ""
+    completed_at: str | None = None
+
+
+class PersonalAgentDraftRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    draft_id: str = Field(pattern=r"^abp_[0-9a-f]{32}$")
+    revision: int = Field(ge=1)
+    name: str
+    description: str
+    instructions: str
+    steps: list[PersonalAgentStep] = Field(default_factory=list, max_length=32)
+    steps_stale: bool = False
+    needs_rebuild: bool = False
+    source_agent_id: str | None = None
+    target_profile_id: str = Field(pattern=r"^agent-[0-9a-f]{12}$")
+    agent_id: str | None = None
+    status: Literal["draft", "active", "cancelled"]
+    canonical_digest: str = Field(pattern=_SHA256)
+    approved_digest: str | None = Field(default=None, pattern=_SHA256)
+    snapshot_id: str | None = Field(default=None, max_length=128)
+    permissions: dict[str, Any] = Field(default_factory=dict)
+    test_status: Literal["untested", "running", "passed", "failed", "stale"] = "untested"
+    latest_test_run_id: str | None = None
+    latest_test_revision: int | None = None
+    test_result: PersonalAgentTestResultSummary | None = None
+    created_at: str
+    updated_at: str
+
+
+class PersonalAgentDraftList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[PersonalAgentDraftRecord]
+    next_cursor: str = ""
+
+
+class PersonalAgentSnapshotRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    snapshot_id: str = Field(pattern=r"^asnp_[0-9a-f]{32}$")
+    agent_id: str = Field(min_length=1, max_length=128)
+    draft_id: str = Field(pattern=r"^abp_[0-9a-f]{32}$")
+    draft_revision: int = Field(ge=1)
+    approved_digest: str = Field(pattern=_SHA256)
+    name: str
+    description: str
+    instructions: str
+    steps: list[PersonalAgentStep] = Field(default_factory=list, max_length=32)
+    permissions: dict[str, Any] = Field(default_factory=dict)
+    files: list[BlueprintFileManifestEntry] = Field(default_factory=list, max_length=256)
+    created_at: str

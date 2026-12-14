@@ -632,3 +632,9 @@ each profile's managed servers in memory as an optional server. It is not
 written to the profile, and an installed server of the same name wins. Like
 other Control-proxied servers, it reports `needs_sign_in` until a chat run
 supplies a grant.
+
+For signed personal Brain chat turns, Runtime also includes this optional
+server in memory when both XNO Data and XNO MCP are enabled and the turn
+has a Control MCP grant. Other personal profiles, isolated rooms and
+channel turns do not inherit this automatic declaration. Explicit catalog
+installations retain precedence. Control authorizes each upstream call.

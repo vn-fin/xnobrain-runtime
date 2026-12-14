@@ -43,7 +43,7 @@ BRAIN_NATIVE_TOOLSETS = (
 )
 BRAIN_APPROVAL_DEFAULT_MARKER = "approval_default_initialized"
 BRAIN_MODEL_DEFAULT_MARKER = "model_default_initialized"
-DEFAULT_PROFILE_MODEL = "auto"
+DEFAULT_PROFILE_MODEL = "default"
 LEGACY_BRAIN_TOOLSET = "xnobrain-control"
 
 
