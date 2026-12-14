@@ -159,12 +159,13 @@ def _verified_catalog_recipe_headers(
     tenant_id: str,
     organization_id: str,
 ) -> list[tuple[str, str]]:
-    """Relay only the Control-signed install recipe for the exact install route."""
-    if (
-        method != "POST"
-        or not path.startswith("/xnobrain/api/runtime/v1/agents-plugins/")
-        or not path.endswith("/install-catalog")
-    ):
+    """Relay verified recipes only for installs and matching catalog detaches."""
+    route = re.fullmatch(
+        r"/xnobrain/api/runtime/v1/agents-plugins/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/"
+        r"(?:install-catalog|([A-Za-z0-9][A-Za-z0-9._-]{0,127})/disconnect)",
+        path,
+    )
+    if method != "POST" or not route or ".." in path:
         return []
     captured: dict[str, list[str]] = {}
     for header in values:
@@ -191,7 +192,7 @@ def _verified_catalog_recipe_headers(
         encoded_recipe,
         signature,
     )
-    if verified is None:
+    if verified is None or (route[1] is not None and verified.get("id") != route[1]):
         return []
     return [
         (TRUSTED_CATALOG_RECIPE_HEADER, encoded_recipe),

@@ -1138,6 +1138,21 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                 profile, {"mcp_servers": {"local-tools": server}}
             )
 
+            listed = await client.get(f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}")
+            self.assertEqual(listed.status_code, 200, listed.text)
+            pending = listed.json()["data"]["pending_imports"]
+            self.assertEqual(
+                pending,
+                [
+                    {
+                        "name": "local-tools",
+                        "digest": extension_imports.mcp_server_digest(server),
+                        "transport": "stdio",
+                    }
+                ],
+            )
+            self.assertNotIn("tool.py", listed.text)
+
             wrong = await client.post(
                 f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}/imported/local-tools/approve",
                 json={"digest": "0" * 64},

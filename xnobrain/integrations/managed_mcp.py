@@ -295,15 +295,14 @@ def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> str:
 def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
     """Prepare and swap catalog sessions for one profile under its gate."""
     from .control_mcp import organization_platform_servers
-    from .extension_engine import read_config
-    from .extension_policy import MANAGED_MCP_KEY
+    from .extension_engine import active_catalog_servers, read_config
 
     state = load_state(profile)
     generation = str(state.get("profile_generation") or "")
     if not _GENERATION.fullmatch(generation):
         return "not_configured"
     try:
-        configured = read_config(profile).get(MANAGED_MCP_KEY) or {}
+        configured = active_catalog_servers(read_config(profile), state)
     except Exception:
         return "unavailable"
     if not isinstance(configured, dict):
@@ -986,7 +985,9 @@ def sync_profile_mcp(
                             connection_generation = int(status_previous.get("generation", 0)) + 1
                             task._connection_generation = connection_generation
                         _CUSTOM_STATUS[key] = {
-                            "status": "connected", "digest": config_digest, "generation": connection_generation
+                            "status": "connected",
+                            "digest": config_digest,
+                            "generation": connection_generation,
                         }
             # Remember which saved config each status describes, so a status
             # is never shown for a config that changed after this turn.

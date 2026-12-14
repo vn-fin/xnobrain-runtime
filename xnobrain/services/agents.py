@@ -878,11 +878,37 @@ class AgentsServiceMixin:
             return self._list_root_snapshots(kind)
         return self.repository.list_snapshots(agent_id, kind)
 
+    @staticmethod
+    def _restore_config(profile: Path, payload: bytes) -> bytes:
+        """Snapshots restore preferences, never a stale catalog grant or MCP approval."""
+        from ..integrations.extension_imports import stage_imports
+        from ..integrations.extension_policy import MANAGED_MCP_KEY, read_config
+
+        config = yaml.safe_load(payload)
+        if not isinstance(config, dict):
+            raise StoreError("invalid config snapshot", status=409, code="invalid_profile")
+        current = read_config(profile)
+        # Catalog lifecycle is managed separately from the general YAML snapshot.
+        config.pop(MANAGED_MCP_KEY, None)
+        if MANAGED_MCP_KEY in current:
+            config[MANAGED_MCP_KEY] = current[MANAGED_MCP_KEY]
+        if "mcp_servers" in config:
+            servers = config.get("mcp_servers") or {}
+            if not isinstance(servers, dict):
+                raise StoreError("invalid MCP snapshot", status=409, code="invalid_mcp_config")
+            config["mcp_servers"] = stage_imports(profile, servers)
+        return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode()
+
     def restore_snapshot(self, agent_id: str, snapshot_id: str) -> dict[str, Any]:
-        if self._is_brain(agent_id):
-            result = self._restore_root_snapshot(snapshot_id)
-        else:
-            result = self.repository.restore_snapshot(agent_id, snapshot_id)
+        from ..repositories.custom_page_locks import lifecycle_gate
+
+        with lifecycle_gate(self.repository.data_dir, self.agents._agent_name(agent_id)):
+            if self._is_brain(agent_id):
+                result = self._restore_root_snapshot(snapshot_id)
+            else:
+                result = self.repository.restore_snapshot(
+                    agent_id, snapshot_id, prepare_config=self._restore_config
+                )
         self._cache.invalidate("agents")
         return result
 
@@ -934,7 +960,10 @@ class AgentsServiceMixin:
         else:
             skill_relative = Path(*relative.parts[2:-1])
             destination = self.config.root_profile / "skills" / skill_relative / "SKILL.md"
-        self.repository.atomic_write(destination, source.read_bytes(), mode=0o640)
+        payload = source.read_bytes()
+        if item["kind"] == "config":
+            payload = self._restore_config(self.config.root_profile, payload)
+        self.repository.atomic_write(destination, payload, mode=0o640)
         return item
 
     @staticmethod

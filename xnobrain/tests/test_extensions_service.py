@@ -132,7 +132,12 @@ class ExtensionServiceTests(unittest.TestCase):
         config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(
             config[extension_policy.MANAGED_MCP_KEY],
-            {"xnobrain-context7": {"url": "https://mcp.context7.com/mcp"}},
+            {
+                "xnobrain-context7": {
+                    "url": "https://mcp.context7.com/mcp",
+                    "xnobrain_catalog_id": "context7",
+                }
+            },
         )
         record = extension_policy.load_state(self.profile)["mcp"]["context7"]
         self.assertTrue(record["enabled"])
@@ -590,7 +595,12 @@ class ExtensionServiceTests(unittest.TestCase):
         config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(
             config[extension_policy.MANAGED_MCP_KEY],
-            {"xnobrain-notion": {"url": "https://mcp.notion.com/mcp"}},
+            {
+                "xnobrain-notion": {
+                    "url": "https://mcp.notion.com/mcp",
+                    "xnobrain_catalog_id": "notion",
+                }
+            },
         )
 
     def test_inventory_exposes_the_catalog_entry_kind(self):
@@ -607,6 +617,73 @@ class ExtensionServiceTests(unittest.TestCase):
         plugin = next(item for item in listed["plugins"] if item["id"] == "sample")
         self.assertEqual(plugin["kind"], "native")
         self.assertEqual(listed["mcp_servers"][0]["kind"], "mcp")
+        self.assertEqual(listed["mcp_detach_version"], 2)
+
+    def test_restored_catalog_declaration_needs_live_grant_and_verified_detach(self):
+        from xnobrain.integrations import managed_mcp
+        from xnobrain.services.agents import AgentsServiceMixin
+
+        profile = self.profile
+        url = "https://mcp.context7.com/mcp"
+        key = extension_policy.MANAGED_MCP_KEY
+        name = "xnobrain-context7"
+        payload = yaml.safe_dump({key: {name: {"url": url}}}).encode()
+        state = self.service._state(profile)
+        state["profile_generation"] = "c" * 32
+        state["mcp"]["context7"] = {"server_name": name, "enabled": False}
+        self.service._save(profile, state)
+        self.assertNotIn(key, yaml.safe_load(AgentsServiceMixin._restore_config(profile, payload)))
+        trusted = TrustedRequestContext(
+            subject="person-1",
+            tenant_id="tenant-1",
+            catalog_recipe={
+                "id": "context7",
+                "recipe_revision": 1,
+                "installability": "installable",
+                "mcp": {
+                    "transport": "http",
+                    "endpoint_mode": "static",
+                    "url": url,
+                    "auth": {"kind": "none"},
+                },
+            },
+        )
+        for orphan in (False, True):
+            if orphan:
+                state["mcp"].clear()
+                self.service._save(profile, state)
+            (profile / "config.yaml").write_bytes(payload)
+            with (
+                patch.object(managed_mcp, "sync_profile_mcp") as sync,
+                patch.object(managed_mcp, "_accepted_config") as prepare,
+                patch.dict(os.environ, {"FT_ENABLE_XNO_MCP": "false", "DATA_DIR": ""}),
+            ):
+                extension_engine.refresh_profile_mcp(profile)
+                self.assertEqual(sync.call_args.args[2], {})
+                self.assertFalse(extension_engine.mcp_probe(profile, "context7")["connected"])
+                self.assertEqual(
+                    managed_mcp.reconnect_profile_mcp(profile, "context7"), "not_configured"
+                )
+                prepare.assert_not_called()
+            with patch.object(extension_engine, "mcp_disconnect") as stop:
+                self.service.disconnect_catalog("research", "context7", trusted, kind="mcp")
+                stop.assert_called_once_with(profile, name)
+            self.assertEqual(extension_policy.read_config(profile)[key], {})
+        with (
+            patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True),
+            patch.object(self.service, "_validate_catalog_endpoint"),
+        ):
+            self.service.install_catalog(
+                "research", {"catalog_id": "context7", "recipe_revision": 1, "fields": {}}, trusted
+            )
+        config = extension_policy.read_config(profile)
+        self.assertEqual(config[key][name]["xnobrain_catalog_id"], "context7")
+        active = extension_engine.active_catalog_servers(config, self.service._state(profile))
+        self.assertIn(name, active)
+        config[key][name]["url"] = "https://stale.example.test"
+        self.assertEqual(
+            extension_engine.active_catalog_servers(config, self.service._state(profile)), {}
+        )
 
     def test_disconnect_catalog_mcp_orphan_after_snapshot_restore_cleans_owned_entry(self):
         plugin_id = "notion"

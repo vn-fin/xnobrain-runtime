@@ -1063,19 +1063,44 @@ def catalog_server_name(
 _catalog_server_name = catalog_server_name
 
 
+def active_catalog_servers(config: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """A restored YAML declaration alone never grants permission to run an MCP."""
+    from .extension_imports import mcp_server_digest
+
+    servers = config.get(MANAGED_MCP_KEY) or {}
+    if not isinstance(servers, dict):
+        fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
+    active = {}
+    for catalog_id, record in (state.get("mcp") or {}).items():
+        if not isinstance(record, dict) or record.get("enabled", True) is not True:
+            continue
+        name = catalog_server_name(catalog_id, record, servers)
+        entry = servers.get(name)
+        if (
+            not isinstance(entry, dict)
+            or entry.get("xnobrain_catalog_id", catalog_id) != catalog_id
+        ):
+            continue
+        if "config_digest" in record and record["config_digest"] != mcp_server_digest(entry):
+            continue
+        active[name] = entry
+    return active
+
+
 def mcp_status(profile: Path) -> list[dict[str, Any]]:
     from .managed_mcp import profile_mcp_status
 
-    servers = read_config(profile).get(MANAGED_MCP_KEY) or {}
-    generation = str(load_state(profile).get("profile_generation") or "")
+    state = load_state(profile)
+    servers = active_catalog_servers(read_config(profile), state)
+    generation = str(state.get("profile_generation") or "")
     # A profile that never installed a catalog server has no generation yet.
     live = profile_mcp_status(profile, generation) if _GENERATION.fullmatch(generation) else {}
     rows = []
-    for catalog_id, record in load_state(profile)["mcp"].items():
+    for catalog_id, record in state["mcp"].items():
         name = catalog_server_name(catalog_id, record, servers)
         server = servers.get(name)
-        status = live.get(name, {})
         configured = isinstance(server, dict)
+        status = live.get(name, {}) if configured else {}
         rows.append(
             {
                 "catalog_id": catalog_id,
@@ -1103,7 +1128,7 @@ def _custom_mcp_servers(
 
     Imported servers stay quarantined outside the config, and a server whose
     saved config no longer matches its destination approval is withheld until
-    someone saves it again.
+    someone approves the exact server digest again.
     """
     servers = config.get("mcp_servers")
     if not isinstance(servers, dict):
@@ -1212,8 +1237,8 @@ def refresh_profile_mcp(profile: Path) -> None:
     native turns never share MCP registrations across profiles.
     """
     config = read_config(profile)
-    servers = config.get(MANAGED_MCP_KEY) or {}
     state = load_state(profile)
+    servers = active_catalog_servers(config, state)
     custom = _custom_mcp_servers(profile, config, state)
     custom = {
         name: server
@@ -1264,8 +1289,6 @@ def refresh_profile_mcp(profile: Path) -> None:
     generation = str(state.get("profile_generation") or "")
     if not servers and not custom and not plugin_servers and not platform and not generation:
         return
-    if not isinstance(servers, dict):
-        fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
     from .managed_mcp import ensure_profile_generation, sync_profile_mcp
 
     if not _GENERATION.fullmatch(generation):
@@ -1309,14 +1332,17 @@ def mcp_probe(profile: Path, catalog_id: str) -> dict[str, Any]:
     """
     unavailable = {"connected": False, "status": "unavailable", "tools_count": 0}
     try:
-        record = (load_state(profile).get("mcp") or {}).get(catalog_id)
-        servers = read_config(profile).get(MANAGED_MCP_KEY) or {}
+        state = load_state(profile)
+        record = (state.get("mcp") or {}).get(catalog_id)
+        servers = active_catalog_servers(read_config(profile), state)
     except Exception:
         return unavailable
     if not isinstance(record, dict) or not isinstance(servers, dict):
         return unavailable
     server_name = catalog_server_name(catalog_id, record, servers)
     server = servers.get(server_name)
+    if server is None:
+        return unavailable
     if is_control_proxy(server):
         # Control-proxied servers use a private http:// URL that is rebuilt
         # from the in-memory grant; public HTTPS validation is meaningless here.

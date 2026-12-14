@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import uuid
 from collections.abc import Mapping
@@ -77,7 +78,7 @@ def quarantine_imported_mcp_servers(profile: Path, config: dict[str, Any]) -> No
     """Move profile-owned MCP servers out of an imported config.
 
     The archive may declare stdio commands. Until someone in the destination
-    workspace explicitly saves a server through the MCP configuration API, the
+    workspace explicitly approves the exact server digest, the
     quarantined declaration never enters the runtime config and is never
     launched by a native turn or a one-shot engine run.
     """
@@ -130,32 +131,30 @@ def approve_imported_mcp_server(profile: Path, name: str, server: Mapping[str, A
     _save_import_approvals(profile, state, approvals, quarantined)
 
 
-def approve_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> None:
-    """Bind an explicit destination save to the exact server configs it saved.
+def approvable_name(name: str) -> bool:
+    return ".." not in name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name) is not None
 
-    Called only after the MCP configuration API accepted and wrote the profile's
-    own servers. Approvals record the saved digest so a later change to the same
-    server requires another explicit save before it can run again.
-    """
-    if not isinstance(servers, Mapping):
-        return
-    quarantine = load_imported_mcp_servers(profile)
-    quarantined = dict(quarantine["servers"])
-    state = load_state(profile)
-    approvals = state.get(APPROVAL_KEY)
-    approvals = dict(approvals) if isinstance(approvals, dict) else {}
-    changed = False
-    for name, server in servers.items():
-        if not isinstance(name, str) or not isinstance(server, dict):
-            continue
-        if name not in quarantined and name not in approvals:
-            continue
-        approvals[name] = mcp_server_digest(server)
-        quarantined.pop(name, None)
-        changed = True
-    if not changed:
-        return
-    _save_import_approvals(profile, state, approvals, quarantined)
+
+def pending_imports(profile: Path, servers: Mapping[str, Any]) -> dict[str, Any]:
+    """Include legacy profiles where a snapshot rewrote an approved declaration."""
+    pending = dict(load_imported_mcp_servers(profile)["servers"])
+    allowed = filter_imported_mcp_servers(profile, servers)
+    pending.update((name, entry) for name, entry in servers.items() if name not in allowed)
+    return pending
+
+
+def stage_imports(profile: Path, servers: Mapping[str, Any]) -> dict[str, Any]:
+    """Separate unapproved edits before either chat or a worker can read config.yaml."""
+    allowed = filter_imported_mcp_servers(profile, servers)
+    if len(allowed) != len(servers):
+        pending = dict(load_imported_mcp_servers(profile)["servers"])
+        pending.update((name, entry) for name, entry in servers.items() if name not in allowed)
+        _write_imported_mcp_servers(
+            profile,
+            pending,
+            {name: mcp_server_digest(entry) for name, entry in pending.items()},
+        )
+    return allowed
 
 
 def filter_imported_mcp_servers(profile: Path, servers: Mapping[str, Any]) -> dict[str, Any]:

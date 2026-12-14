@@ -46,6 +46,11 @@ def _tool(name):
 
 
 def _write_managed_config(profile: Path, servers: dict) -> None:
+    state = load_state(profile)
+    state["mcp"] = {
+        name.removeprefix("xnobrain-"): {"server_name": name, "enabled": True} for name in servers
+    }
+    save_state(profile, state)
     (profile / "config.yaml").write_text(
         yaml.safe_dump({"xnobrain_managed_mcp_servers": servers}, sort_keys=False),
         encoding="utf-8",

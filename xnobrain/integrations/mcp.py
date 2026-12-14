@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from . import extension_imports
 from .hermes_support import (
     AgentAPIError,
     Any,
@@ -45,8 +46,22 @@ class MCPIntegrationMixin:
             if isinstance(servers, Mapping)
             else {}
         )
+        pending = extension_imports.pending_imports(profile_dir, visible)
         return {
-            "servers": self._safe_mcp_servers(visible),
+            "pending_imports": [
+                {
+                    "name": name,
+                    "digest": extension_imports.mcp_server_digest(entry),
+                    "transport": "stdio" if "command" in entry else "http",
+                }
+                for name, entry in pending.items()
+                if isinstance(name, str)
+                and extension_imports.approvable_name(name)
+                and isinstance(entry, dict)
+            ],
+            "servers": self._safe_mcp_servers(
+                {name: entry for name, entry in visible.items() if name not in pending}
+            ),
             "chat_status": self._native_mcp_status(profile_dir, config),
         }
 
@@ -278,6 +293,10 @@ class MCPIntegrationMixin:
                 "Managed MCP entries cannot be edited", status=422, code="mcp_server_managed"
             )
         action = body["action"]
+        if action == "set_enabled" and current is None:
+            pending = extension_imports.load_imported_mcp_servers(profile_dir)["servers"]
+            if name in pending:
+                current = servers[name] = copy.deepcopy(pending[name])
         if action == "create":
             if name in servers:
                 raise AgentAPIError(
@@ -310,6 +329,7 @@ class MCPIntegrationMixin:
     def _save_mcp_config(
         self, raw_name: Any, profile_dir: Path, config: dict[str, Any], servers: dict[str, Any]
     ) -> dict[str, Any]:
+        servers = extension_imports.stage_imports(profile_dir, servers)
         if servers:
             config["mcp_servers"] = servers
         else:

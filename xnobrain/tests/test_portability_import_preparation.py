@@ -13,15 +13,17 @@ import yaml
 from tools import mcp_tool
 
 from xnobrain.integrations import extension_engine, extension_imports, managed_mcp
+from xnobrain.integrations.mcp import MCPIntegrationMixin
 from xnobrain.repositories.files import FileRepository
+from xnobrain.services.base import ServiceError
 from xnobrain.services.mcp import MCPService
 from xnobrain.services.portability import PortabilityService
 from xnobrain.services.portability_imports import ImportPreparation
 from xnobrain.services.portability_tasks import PortabilityTasks
 
 
-class _MCPWriteAgents:
-    """Write profile-owned MCP servers like the Hermes config adapter."""
+class _MCPWriteAgents(MCPIntegrationMixin):
+    """Exercise the production mutation and quarantine path on a temporary profile."""
 
     def __init__(self, profile: Path):
         self.profile = profile
@@ -29,27 +31,14 @@ class _MCPWriteAgents:
     def _agent_name(self, agent_id: str) -> str:
         return agent_id
 
-    def update_mcp(self, agent_id: str, servers: dict) -> dict:
-        config = yaml.safe_load((self.profile / "config.yaml").read_text()) or {}
-        if servers:
-            config["mcp_servers"] = servers
-        else:
-            config.pop("mcp_servers", None)
-        (self.profile / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
-        return {"servers": servers}
+    def _require_profile(self, _agent_id: str) -> Path:
+        return self.profile
 
-    def mutate_mcp(self, agent_id: str, body: dict) -> dict:
-        config = yaml.safe_load((self.profile / "config.yaml").read_text()) or {}
-        servers = dict(config.get("mcp_servers") or {})
-        name = body["name"]
-        action = body["action"]
-        if action == "create":
-            servers[name] = dict(body["server"])
-        elif action == "set_enabled":
-            servers[name] = {**servers[name], "enabled": body["enabled"]}
-        elif action == "delete":
-            servers.pop(name, None)
-        return self.update_mcp(agent_id, servers)
+    def _read_config(self, profile: Path) -> dict:
+        return yaml.safe_load((profile / "config.yaml").read_text()) or {}
+
+    def _write_yaml_atomic(self, path: Path, config: dict) -> None:
+        path.write_text(yaml.safe_dump(config, sort_keys=False))
 
 
 class ImportPreparationTests(unittest.TestCase):
@@ -218,6 +207,63 @@ class ImportedMCPServerTests(unittest.TestCase):
         config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8")) or {}
         return config.get("mcp_servers") or {}
 
+    def test_chat_and_worker_observe_the_same_approved_servers(self):
+        from xnobrain.integrations.extension_policy import load_state
+        from xnobrain.integrations.hermes_commands import HermesCommandsMixin
+        from xnobrain.services.agents import AgentsServiceMixin
+
+        adapter = _MCPWriteAgents(self.profile)
+        service = MCPService(self.repository, adapter, lambda _agent: self.profile, lambda *a: {})
+        worker = HermesCommandsMixin()
+
+        def assert_visible(expected):
+            config = adapter._read_config(self.profile)
+            chat = extension_engine._custom_mcp_servers(
+                self.profile, config, load_state(self.profile)
+            )
+            self.assertEqual(chat, expected)
+            with (
+                patch.object(worker, "_load_agent_credentials"),
+                patch.object(worker, "_ensure_router_api_key", return_value=""),
+            ):
+                env = worker._command_env(self.profile, "xnobrain")
+            # Hermes one-shot reads exactly this file under HERMES_HOME.
+            raw = (Path(env["HERMES_HOME"]) / "config.yaml").read_text()
+            self.assertEqual((yaml.safe_load(raw) or {}).get("mcp_servers", {}), expected)
+
+        self.portability._reset_imported_profile(self.profile, {}, clone=False)
+        assert_visible({})
+        first = service.get("imported")["pending_imports"]
+        self.assertEqual(
+            first,
+            [
+                {
+                    "name": "local-tools",
+                    "transport": "stdio",
+                    "digest": extension_imports.mcp_server_digest(self.server),
+                }
+            ],
+        )
+        service.approve_imported("imported", "local-tools", {"digest": first[0]["digest"]})
+        assert_visible({"local-tools": self.server})
+        changed = {**self.server, "args": ["other.py"]}
+        service.update("imported", {"servers": {"local-tools": changed}})
+        assert_visible({})
+        self.assertNotIn("other.py", (self.profile / "mcp.json").read_text())
+        second = service.get("imported")["pending_imports"]
+        self.assertEqual(second[0]["digest"], extension_imports.mcp_server_digest(changed))
+        with self.assertRaises(ServiceError) as stale:
+            service.approve_imported("imported", "local-tools", {"digest": first[0]["digest"]})
+        self.assertEqual(stale.exception.status, 409)
+        assert_visible({})
+        service.approve_imported("imported", "local-tools", {"digest": second[0]["digest"]})
+        assert_visible({"local-tools": changed})
+        snapshot = yaml.safe_dump({"mcp_servers": {"local-tools": self.server}})
+        restored = AgentsServiceMixin._restore_config(self.profile, snapshot.encode())
+        (self.profile / "config.yaml").write_bytes(restored)
+        assert_visible({})
+        self.assertEqual(service.get("imported")["pending_imports"], first)
+
     def test_imported_servers_launch_only_after_the_destination_approves_exact_config(self):
         sessions, starts = self._launcher()
         with patch.dict(os.environ, {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": "", "DATA_DIR": ""}):
@@ -353,18 +399,12 @@ class ImportedMCPServerTests(unittest.TestCase):
             )
             self.assertNotIn(
                 "local-tools",
-                extension_imports.filter_imported_mcp_servers(
-                    self.profile, self._stored_servers()
-                ),
+                extension_imports.filter_imported_mcp_servers(self.profile, self._stored_servers()),
             )
             service.approve_imported(
                 "imported",
                 "local-tools",
-                {
-                    "digest": extension_imports.mcp_server_digest(
-                        {**changed_a, "enabled": True}
-                    )
-                },
+                {"digest": extension_imports.mcp_server_digest({**changed_a, "enabled": True})},
                 trusted,
             )
             allowed = extension_imports.filter_imported_mcp_servers(
@@ -434,9 +474,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             )
             self.assertNotIn(
                 "local-tools",
-                extension_imports.filter_imported_mcp_servers(
-                    self.profile, self._stored_servers()
-                ),
+                extension_imports.filter_imported_mcp_servers(self.profile, self._stored_servers()),
             )
             service.approve_imported(
                 "imported",
@@ -490,16 +528,12 @@ class ImportedMCPServerTests(unittest.TestCase):
 
             # Wrong digest is rejected with 409 and keeps A blocked.
             with self.assertRaises(ServiceError) as error:
-                service.approve_imported(
-                    "imported", "local-tools", {"digest": "0" * 64}, None
-                )
+                service.approve_imported("imported", "local-tools", {"digest": "0" * 64}, None)
             self.assertEqual(error.exception.status, 409)
             self.assertEqual(error.exception.code, "mcp_digest_mismatch")
             self.assertNotIn(
                 "local-tools",
-                extension_imports.filter_imported_mcp_servers(
-                    self.profile, self._stored_servers()
-                ),
+                extension_imports.filter_imported_mcp_servers(self.profile, self._stored_servers()),
             )
 
             # Explicit approval with A's exact digest unblocks and launches A.
@@ -530,14 +564,10 @@ class ImportedMCPServerTests(unittest.TestCase):
             )
             self.assertNotIn(
                 "local-tools",
-                extension_imports.filter_imported_mcp_servers(
-                    self.profile, self._stored_servers()
-                ),
+                extension_imports.filter_imported_mcp_servers(self.profile, self._stored_servers()),
             )
             with self.assertRaises(ServiceError) as error:
-                service.approve_imported(
-                    "imported", "local-tools", {"digest": exact_digest}, None
-                )
+                service.approve_imported("imported", "local-tools", {"digest": exact_digest}, None)
             self.assertEqual(error.exception.status, 409)
 
             new_digest = extension_imports.mcp_server_digest(changed_a)

@@ -8,6 +8,7 @@ from typing import Any, Callable, Mapping
 import yaml
 
 from ..integrations import AgentAPIError, AgentManager
+from ..integrations.extension_policy import read_config
 from ..repositories import FileRepository, StoreError
 from ..repositories.custom_page_locks import lifecycle_gate
 from ..trusted_context import TrustedRequestContext
@@ -74,15 +75,17 @@ class MCPService:
     ) -> dict[str, Any]:
         """Explicitly approve a quarantined or modified imported MCP server by digest."""
         from ..integrations.extension_imports import (
+            approvable_name,
             approve_imported_mcp_server,
-            load_imported_mcp_servers,
             mcp_server_digest,
+            pending_imports,
+            stage_imports,
         )
 
         self._require_organization_grant(agent_id, trusted)
         server_name = str(name or "").strip()
         digest = str(body.get("digest") or "").strip() if isinstance(body, Mapping) else ""
-        if not server_name or not digest:
+        if server_name != name or not approvable_name(server_name) or not digest:
             raise ServiceError(
                 "Server name and approval digest are required",
                 status=422,
@@ -92,30 +95,42 @@ class MCPService:
             if self.agents._agent_name(agent_id) != agent_id:
                 raise ServiceError("Agent not found", status=404, code="agent_not_found")
             profile = self.profile_path(agent_id)
-            saved = self._saved_servers(profile)
-            quarantined = load_imported_mcp_servers(profile)["servers"]
-            if server_name in saved:
-                server = saved[server_name]
-                needs_write = False
-            elif server_name in quarantined:
-                server = quarantined[server_name]
-                needs_write = True
-            else:
+            config = read_config(profile)
+            saved = config.get("mcp_servers") or {}
+            if not isinstance(saved, dict):
                 raise ServiceError(
-                    "Imported MCP server not found", status=404, code="not_found"
+                    "Invalid MCP configuration", status=409, code="invalid_mcp_config"
                 )
+            pending = pending_imports(profile, saved)
+            if server_name not in pending:
+                raise ServiceError("Imported MCP server not found", status=404, code="not_found")
+            server = pending[server_name]
             if not isinstance(server, dict) or mcp_server_digest(server) != digest:
                 raise ServiceError(
                     "Imported MCP server digest mismatch",
                     status=409,
                     code="mcp_digest_mismatch",
                 )
-            if needs_write:
-                self._snapshot_config(agent_id, profile)
-                merged = {**saved, server_name: copy.deepcopy(server)}
-                self.agents.update_mcp(agent_id, merged)
-                self.repository.atomic_json(profile / "mcp.json", {"servers": merged})
+            # Validate the exact declaration before publishing it. Do not merge
+            # masked values, normalize it, or approve any sibling in the profile.
+            from ..integrations.mcp import MCPIntegrationMixin
+
+            MCPIntegrationMixin._validated_mcp_servers({server_name: server})
+            existing = saved.get(server_name)
+            if server_name in MCPIntegrationMixin._catalog_mcp_names(profile) or (
+                isinstance(existing, dict) and existing.get("xnobrain_plugin_shadow")
+            ):
+                raise ServiceError("Managed MCP server", status=409, code="mcp_server_managed")
+            self._snapshot_config(agent_id, profile)
+            active = stage_imports(profile, saved)
+            active[server_name] = copy.deepcopy(server)
+            config_path = profile / "config.yaml"
+            config["mcp_servers"] = active
+            # A failed publication keeps native chat blocked by quarantine.
+            # The worker only ever sees the exact explicitly authorized config.
+            self.repository.atomic_yaml(config_path, config)
             approve_imported_mcp_server(profile, server_name, server)
+            self.repository.atomic_json(profile / "mcp.json", {"servers": active})
             return {
                 "agent_id": agent_id,
                 "name": server_name,
@@ -155,17 +170,10 @@ class MCPService:
             server.pop("headers", None)  # merged_servers is a deep copy
         self._snapshot_config(agent_id, profile)
         result = self.agents.update_mcp(agent_id, merged_servers)
-        self.repository.atomic_json(profile / "mcp.json", {"servers": merged_servers})
+        self.repository.atomic_json(
+            profile / "mcp.json", {"servers": read_config(profile).get("mcp_servers") or {}}
+        )
         return result
-
-    @staticmethod
-    def _saved_servers(profile: Path) -> dict[str, Any]:
-        config_path = profile / "config.yaml"
-        if config_path.is_symlink() or not config_path.is_file():
-            return {}
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        servers = config.get("mcp_servers") if isinstance(config, dict) else None
-        return servers if isinstance(servers, dict) else {}
 
     def _snapshot_config(self, agent_id: str, profile: Path) -> None:
         config_path = profile / "config.yaml"

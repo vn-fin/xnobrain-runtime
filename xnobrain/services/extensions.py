@@ -115,9 +115,7 @@ class ExtensionsService:
         write_owner: bool = True,
         enforce_feature: bool = True,
     ) -> tuple[Path, str]:
-        owner_key = self._personal_identity(
-            trusted, agent_id, enforce_feature=enforce_feature
-        )
+        owner_key = self._personal_identity(trusted, agent_id, enforce_feature=enforce_feature)
         try:
             profile = Path(self.agents.profile_path(agent_id))
         except Exception as error:
@@ -746,7 +744,7 @@ class ExtensionsService:
                     "catalog_id": catalog_id,
                     "kind": "mcp",
                     "server_name": server_name,
-                    "enabled": bool(record.get("enabled", True)),
+                    "enabled": bool(status.get("enabled", False)),
                     "auth_configured": bool(record.get("auth_configured", False)),
                     "connected": bool(status.get("connected", False)),
                     "status": status.get("status", "configured"),
@@ -755,7 +753,12 @@ class ExtensionsService:
                     "connection_generation": int(status.get("connection_generation", 0)),
                 }
             )
-        return {"agent_id": agent_id, "plugins": result, "mcp_servers": mcp_rows}
+        return {
+            "agent_id": agent_id,
+            "plugins": result,
+            "mcp_servers": mcp_rows,
+            "mcp_detach_version": 2,
+        }
 
     @staticmethod
     def _plugin_mcp_rows(
@@ -1066,6 +1069,7 @@ class ExtensionsService:
             old = state["mcp"].get(entry["id"], {})
             state["mcp"][entry["id"]] = {
                 "server_name": server_name,
+                "config_digest": self._mcp_config_digest(server_config),
                 "enabled": True,
                 "auth_configured": auth_configured,
                 "endpoint_mode": endpoint_mode,
@@ -1213,7 +1217,7 @@ class ExtensionsService:
                 "Catalog fields do not match this recipe", status=422, code="invalid_catalog_fields"
             )
         self._validate_catalog_endpoint(str(url), str(mcp.get("url_policy", "")))
-        result: dict[str, Any] = {"url": url}
+        result: dict[str, Any] = {"url": url, "xnobrain_catalog_id": entry["id"]}
         if auth.get("kind") != "none":
             raise ServiceError(
                 "Catalog authentication is unsupported", status=422, code="unsupported_auth"
@@ -1349,9 +1353,7 @@ class ExtensionsService:
         if config_path.is_symlink():
             raise ServiceError("Unsafe profile config", status=409, code="invalid_profile")
         config = (
-            yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            if config_path.is_file()
-            else {}
+            yaml.safe_load(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
         )
         if config is None:
             config = {}
@@ -1368,27 +1370,23 @@ class ExtensionsService:
     def _is_owned_catalog_entry(catalog_id: str, entry: Any, trusted: Any = None) -> bool:
         if not isinstance(entry, dict):
             return False
-        if entry.get("xnobrain_catalog_id") == catalog_id:
-            return True
-        if entry.get("xnobrain_platform_id") == catalog_id:
+        if "command" in entry or any(
+            key in entry and entry[key] != catalog_id
+            for key in ("xnobrain_catalog_id", "xnobrain_platform_id")
+        ):
+            return False
+        if "xnobrain_catalog_id" in entry or "xnobrain_platform_id" in entry:
             return True
         connection_id = entry.get("xnobrain_connection_id")
         if isinstance(connection_id, str) and connection_id.strip():
-            if entry.get("xnobrain_platform_id") not in (None, catalog_id):
-                return False
-            if entry.get("xnobrain_catalog_id") not in (None, catalog_id):
-                return False
-            return True
+            return extension_engine._valid_connection_id(connection_id) and str(
+                entry.get("url", "")
+            ).endswith(f"/xnobrain/api/control/internal/v1/mcp/{connection_id}")
         recipe = getattr(trusted, "catalog_recipe", None)
         if isinstance(recipe, dict) and recipe.get("id") == catalog_id:
             mcp = recipe.get("mcp")
             recipe_url = mcp.get("url") if isinstance(mcp, dict) else None
-            if (
-                isinstance(recipe_url, str)
-                and recipe_url
-                and entry.get("url") == recipe_url
-                and "command" not in entry
-            ):
+            if isinstance(recipe_url, str) and recipe_url and entry == {"url": recipe_url}:
                 return True
         return False
 
@@ -1442,7 +1440,20 @@ class ExtensionsService:
         config_path, config, servers = self._read_managed_mcp_config(profile)
         server_name = extension_engine.catalog_server_name(catalog_id, record, servers)
         connected = server_name in servers
-        if not connected and not remove:
+        if connected and kind == "mcp":
+            current = servers[server_name]
+            if not isinstance(current, dict) or any(
+                key in current and current[key] != catalog_id
+                for key in ("xnobrain_catalog_id", "xnobrain_platform_id")
+            ):
+                raise ServiceError(
+                    "Managed MCP server ownership cannot be verified",
+                    status=409,
+                    code="mcp_ownership_unknown",
+                )
+        if not connected and not remove and kind == "mcp" and not record.get("enabled", True):
+            return "mcp"
+        if not connected and not remove and kind != "mcp":
             raise ServiceError(
                 "Catalog integration is not configured", status=404, code="not_found"
             )
@@ -1467,6 +1478,9 @@ class ExtensionsService:
             self.repository.atomic_yaml(config_path, config)
         if remove:
             state["mcp"].pop(catalog_id, None)
+        elif not connected:
+            record["enabled"] = False
+            record["revision"] = int(record.get("revision", 1)) + 1
         state["revision"] = int(state.get("revision", 1)) + 1
         self._save(profile, state)
         if connected:

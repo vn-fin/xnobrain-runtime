@@ -86,6 +86,57 @@ async def _frames(*values):
         yield value
 
 
+class CatalogDetachGatewayTests(unittest.TestCase):
+    def test_recipe_and_agent_grant_relay_require_matching_paths(self):
+        from xnobrain.integrations.runtime_gateway import (
+            _verified_catalog_recipe_headers,
+            _verified_channel_manager_headers,
+        )
+        from xnobrain.trusted_context import (
+            TRUSTED_CATALOG_RECIPE_HEADER,
+            TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
+            catalog_recipe_signature,
+            encode_catalog_recipe,
+        )
+
+        principal = ("user-1", "tenant-1", "org-1")
+        recipe = encode_catalog_recipe({"id": "context7", "mcp": {"url": "https://example.test"}})
+        signature = catalog_recipe_signature(TOKEN, *principal, recipe)
+        headers = [
+            http_pb2.Header(name=TRUSTED_CATALOG_RECIPE_HEADER, values=[recipe.encode()]),
+            http_pb2.Header(
+                name=TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER, values=[signature.encode()]
+            ),
+        ]
+        path = "/xnobrain/api/runtime/v1/agents-plugins/agent-1/context7/disconnect"
+        self.assertEqual(
+            len(_verified_catalog_recipe_headers(headers, TOKEN, "POST", path, *principal)), 2
+        )
+        self.assertEqual(
+            _verified_catalog_recipe_headers(
+                headers, TOKEN, "POST", path.replace("context7", "other"), *principal
+            ),
+            [],
+        )
+        approve = "/xnobrain/api/runtime/v1/agents-mcp/agent-1/imported/docs/approve"
+        headers = [
+            http_pb2.Header(name=CHANNEL_MANAGE_AGENT_HEADER, values=[b"agent-1"]),
+            http_pb2.Header(
+                name=CHANNEL_MANAGE_SIGNATURE_HEADER,
+                values=[_management_signature(approve).encode()],
+            ),
+        ]
+        self.assertEqual(
+            len(_verified_channel_manager_headers(headers, TOKEN, "POST", approve, *principal)), 2
+        )
+        self.assertEqual(
+            _verified_channel_manager_headers(
+                headers, TOKEN, "POST", approve.replace("docs", "other"), *principal
+            ),
+            [],
+        )
+
+
 class RuntimeGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.received = {}
@@ -398,15 +449,12 @@ class RuntimeGatewayTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(path=path, method=method, query=query, expected=expected):
                 self.received.clear()
                 headers = (
-                    http_pb2.Header(
-                        name=CHANNEL_MANAGE_AGENT_HEADER, values=[agent.encode()]
-                    ),
+                    http_pb2.Header(name=CHANNEL_MANAGE_AGENT_HEADER, values=[agent.encode()]),
                     http_pb2.Header(
                         name=CHANNEL_MANAGE_SIGNATURE_HEADER,
                         values=[
                             (
-                                signature
-                                or _management_signature(path, method=method, agent=agent)
+                                signature or _management_signature(path, method=method, agent=agent)
                             ).encode()
                         ],
                     ),

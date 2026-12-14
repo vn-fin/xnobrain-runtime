@@ -202,6 +202,8 @@ class ExtensionEngineTests(unittest.TestCase):
                         "configured": False,
                         "auth_configured": False,
                         "revision": 1,
+                        "recipe_revision": 1,
+                        "connection_generation": 0,
                         "connected": False,
                         "status": "disabled",
                     }
@@ -396,7 +398,19 @@ class ExtensionEngineTests(unittest.TestCase):
             (profile / "config.yaml").write_text(
                 yaml.safe_dump({MANAGED_MCP_KEY: {"xnobrain-xno-financial-statements": installed}})
             )
-            save_state(profile, {**load_state(profile), "profile_generation": "a" * 32})
+            save_state(
+                profile,
+                {
+                    **load_state(profile),
+                    "profile_generation": "a" * 32,
+                    "mcp": {
+                        "xno-financial-statements": {
+                            "server_name": "xnobrain-xno-financial-statements",
+                            "enabled": True,
+                        }
+                    },
+                },
+            )
             with (
                 patch.dict(
                     os.environ,

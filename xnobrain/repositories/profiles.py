@@ -7,6 +7,7 @@ import os
 import shutil
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -111,7 +112,9 @@ class ProfileRepositoryMixin:
             )
         return sorted(result, key=lambda item: item["created_at"], reverse=True)
 
-    def restore_snapshot(self, agent_id: Any, snapshot_id: Any) -> dict[str, Any]:
+    def restore_snapshot(
+        self, agent_id: Any, snapshot_id: Any, *, prepare_config: Callable[[Path, bytes], bytes]
+    ) -> dict[str, Any]:
         snapshot_id = self._id(snapshot_id, "snapshot id")
         matches = [item for item in self.list_snapshots(agent_id) if item["id"] == snapshot_id]
         if not matches:
@@ -132,5 +135,8 @@ class ProfileRepositoryMixin:
             destination = profile / "memories" / filename
         else:
             destination = profile / "config.yaml"
-        self.atomic_write(destination, source.read_bytes(), mode=0o640)
+        payload = source.read_bytes()
+        if item["kind"] == "config":
+            payload = prepare_config(profile, payload)
+        self.atomic_write(destination, payload, mode=0o640)
         return item
