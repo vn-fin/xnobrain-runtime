@@ -487,16 +487,18 @@ class ExtensionServiceTests(unittest.TestCase):
             "research", "deepwiki", self.trusted, remove=True
         )
         self.assertTrue(removed_disabled["removed"])
-        self.assertNotIn("deepwiki", self.service._state(self.profile)["mcp"])
+        self.assertEqual(self.service._state(self.profile)["mcp"]["deepwiki"]["state"], "removed")
+        self.assertFalse(self.service._state(self.profile)["mcp"]["deepwiki"]["enabled"])
 
-        # Connected record is detached from config.yaml and removed from state when remove=True.
+        # Connected record is detached from config.yaml and tombstoned when remove=True.
         with patch.object(extension_engine, "mcp_disconnect") as mcp_disconnect:
             removed_connected = self.service.disconnect_catalog(
                 "research", "context7", self.trusted, remove=True
             )
         self.assertTrue(removed_connected["removed"])
         mcp_disconnect.assert_called_once_with(self.profile, "xnobrain-context7")
-        self.assertNotIn("context7", self.service._state(self.profile)["mcp"])
+        self.assertEqual(self.service._state(self.profile)["mcp"]["context7"]["state"], "removed")
+        self.assertFalse(self.service._state(self.profile)["mcp"]["context7"]["enabled"])
 
     def test_disconnect_native_plugin_entry_stops_or_removes_it(self):
         plugin_id = "sapo"
@@ -561,10 +563,10 @@ class ExtensionServiceTests(unittest.TestCase):
         config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(config.get(extension_policy.MANAGED_MCP_KEY), {})
 
-        # Remove forgets the record and leaves no config entry behind.
+        # Remove tombstones the record and leaves no config entry behind.
         removed = self.service.disconnect_catalog("research", "notion", self.trusted, remove=True)
         self.assertTrue(removed["removed"])
-        self.assertNotIn("notion", self.service._state(self.profile)["mcp"])
+        self.assertEqual(self.service._state(self.profile)["mcp"]["notion"]["state"], "removed")
         config = yaml.safe_load((self.profile / "config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(config.get(extension_policy.MANAGED_MCP_KEY), {})
 
@@ -715,13 +717,13 @@ class ExtensionServiceTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Normal remove deletes the record and config entry.
+        # Normal remove tombstones the record and deletes the config entry.
         with patch.object(extension_engine, "mcp_disconnect"):
             first = self.service.disconnect_catalog(
                 "research", plugin_id, self.trusted, remove=True, kind="mcp"
             )
         self.assertEqual(first["kind"], "mcp")
-        self.assertNotIn(plugin_id, self.service._state(self.profile)["mcp"])
+        self.assertEqual(self.service._state(self.profile)["mcp"][plugin_id]["state"], "removed")
 
         # Fake snapshot restore brings the owned managed config entry back without a record.
         (self.profile / "config.yaml").write_text(

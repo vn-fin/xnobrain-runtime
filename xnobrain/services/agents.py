@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -880,23 +881,21 @@ class AgentsServiceMixin:
 
     @staticmethod
     def _restore_config(profile: Path, payload: bytes) -> bytes:
-        """Snapshots restore preferences, never a stale catalog grant or MCP approval."""
-        from ..integrations.extension_imports import stage_imports
+        """Snapshots restore preferences, never MCP servers or catalog grants."""
         from ..integrations.extension_policy import MANAGED_MCP_KEY, read_config
 
         config = yaml.safe_load(payload)
         if not isinstance(config, dict):
             raise StoreError("invalid config snapshot", status=409, code="invalid_profile")
         current = read_config(profile)
-        # Catalog lifecycle is managed separately from the general YAML snapshot.
+        # Catalog lifecycle and MCP servers are never restored from snapshots;
+        # keep live entries and drop snapshot-only MCP entries without staging.
         config.pop(MANAGED_MCP_KEY, None)
         if MANAGED_MCP_KEY in current:
-            config[MANAGED_MCP_KEY] = current[MANAGED_MCP_KEY]
-        if "mcp_servers" in config:
-            servers = config.get("mcp_servers") or {}
-            if not isinstance(servers, dict):
-                raise StoreError("invalid MCP snapshot", status=409, code="invalid_mcp_config")
-            config["mcp_servers"] = stage_imports(profile, servers)
+            config[MANAGED_MCP_KEY] = copy.deepcopy(current[MANAGED_MCP_KEY])
+        config.pop("mcp_servers", None)
+        if "mcp_servers" in current:
+            config["mcp_servers"] = copy.deepcopy(current["mcp_servers"])
         return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode()
 
     def restore_snapshot(self, agent_id: str, snapshot_id: str) -> dict[str, Any]:
@@ -962,8 +961,22 @@ class AgentsServiceMixin:
             destination = self.config.root_profile / "skills" / skill_relative / "SKILL.md"
         payload = source.read_bytes()
         if item["kind"] == "config":
-            payload = self._restore_config(self.config.root_profile, payload)
-        self.repository.atomic_write(destination, payload, mode=0o640)
+            from ..integrations.extension_policy import update_config
+
+            def _apply_restored(_current: dict[str, Any]) -> dict[str, Any]:
+                restored_bytes = self._restore_config(self.config.root_profile, payload)
+                restored = yaml.safe_load(restored_bytes)
+                return restored if isinstance(restored, dict) else {}
+
+            update_config(
+                self.config.root_profile,
+                _apply_restored,
+                preserve_mcp=True,
+                normalize_router=False,
+                mode=0o640,
+            )
+        else:
+            self.repository.atomic_write(destination, payload, mode=0o640)
         return item
 
     @staticmethod

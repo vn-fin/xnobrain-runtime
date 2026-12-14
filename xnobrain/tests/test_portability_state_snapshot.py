@@ -260,6 +260,7 @@ class StateSnapshotTests(unittest.TestCase):
                 state["mcp"]["context7"],
                 {
                     "server_name": "xnobrain-context7",
+                    "state": "disabled",
                     "enabled": False,
                     "auth_configured": False,
                     "endpoint_mode": "static",

@@ -131,6 +131,16 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "extension disconnected",
             200,
         ),
+        "integrations_operation_apply": (
+            lambda: service.apply_integration_operation(path["agent_id"], body, context()),
+            "integration operation applied",
+            200,
+        ),
+        "integrations_operation_get": (
+            lambda: service.get_integration_operation(path["agent_id"], path["op_id"], context()),
+            "integration operation retrieved",
+            200,
+        ),
         "extensions_operation_create": (
             lambda: service.create_operation(path["agent_id"], body, context()),
             "extension operation accepted",

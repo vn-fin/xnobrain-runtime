@@ -105,14 +105,22 @@ class CommonSkillsMixin:
             self._update_skill_description(owned / "SKILL.md", body["description"])
             self._snapshot_skill_changes(before, self._skill_files())
         if "enabled" in body:
-            disabled = self._disabled_skills(config)
-            if self._coerce_bool(body["enabled"], field="enabled"):
-                disabled.discard(skill_id)
-            else:
-                disabled.add(skill_id)
+            from .extension_policy import update_config as locked_update_config
+
+            enable_skill = self._coerce_bool(body["enabled"], field="enabled")
             self._snapshot_config()
-            self._set_nested(config, ("skills", "disabled"), sorted(disabled))
-            self._write_config(config)
+
+            def _mutate(current: dict[str, Any]) -> None:
+                disabled = self._disabled_skills(current)
+                if enable_skill:
+                    disabled.discard(skill_id)
+                else:
+                    disabled.add(skill_id)
+                self._set_nested(current, ("skills", "disabled"), sorted(disabled))
+
+            locked_update_config(
+                self.root_profile, _mutate, preserve_mcp=True, normalize_router=False, mode=0o640
+            )
         return self.list_skills()
 
     def _update_skill_description(self, path: Path, value: Any) -> None:
@@ -152,12 +160,18 @@ class CommonSkillsMixin:
             raise ConfigAPIError("skill not found", code="skill_not_found", status=404)
 
         shutil.rmtree(target)
-        disabled = self._get_nested(config, ("skills", "disabled"), []) or []
-        if isinstance(disabled, list):
-            next_disabled = [item for item in disabled if str(item).strip() != skill_id]
-            if len(next_disabled) != len(disabled):
-                self._set_nested(config, ("skills", "disabled"), next_disabled)
-                self._write_config(config)
+        from .extension_policy import update_config as locked_update_config
+
+        def _mutate(current: dict[str, Any]) -> None:
+            disabled = self._get_nested(current, ("skills", "disabled"), []) or []
+            if isinstance(disabled, list):
+                next_disabled = [item for item in disabled if str(item).strip() != skill_id]
+                if len(next_disabled) != len(disabled):
+                    self._set_nested(current, ("skills", "disabled"), next_disabled)
+
+        locked_update_config(
+            self.root_profile, _mutate, preserve_mcp=True, normalize_router=False, mode=0o640
+        )
         return self.list_skills()
 
     def _skill_files(self) -> dict[str, bytes]:
@@ -201,18 +215,21 @@ class CommonSkillsMixin:
     def _set_skills_enabled(self, skill_ids: set[str], enabled: bool) -> None:
         if not skill_ids:
             return
-        config = self._read_config()
-        disabled = self._disabled_skills(config)
-        previous = set(disabled)
-        if enabled:
-            disabled.difference_update(skill_ids)
-        else:
-            disabled.update(skill_ids)
-        if disabled == previous:
-            return
+        from .extension_policy import update_config as locked_update_config
+
         self._snapshot_config()
-        self._set_nested(config, ("skills", "disabled"), sorted(disabled))
-        self._write_config(config)
+
+        def _mutate(current: dict[str, Any]) -> None:
+            disabled = self._disabled_skills(current)
+            if enabled:
+                disabled.difference_update(skill_ids)
+            else:
+                disabled.update(skill_ids)
+            self._set_nested(current, ("skills", "disabled"), sorted(disabled))
+
+        locked_update_config(
+            self.root_profile, _mutate, preserve_mcp=True, normalize_router=False, mode=0o640
+        )
 
     def _scan_skills(self, config: Mapping[str, Any]) -> list[dict[str, Any]]:
         seen: set[str] = set()

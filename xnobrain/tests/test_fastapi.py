@@ -1133,7 +1133,10 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(created.status_code, 201, created.text)
             agent_id = created.json()["data"]["id"]
             profile = self.profiles / agent_id
-            server = {"command": "python", "args": ["tool.py"]}
+            server = {
+                "url": "https://docs.example.com/mcp/v1?token=secret",
+                "headers": {"X-Key": "k"},
+            }
             extension_imports.quarantine_imported_mcp_servers(
                 profile, {"mcp_servers": {"local-tools": server}}
             )
@@ -1147,11 +1150,15 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                     {
                         "name": "local-tools",
                         "digest": extension_imports.mcp_server_digest(server),
-                        "transport": "stdio",
+                        "transport": "http",
+                        "origin": "https://docs.example.com",
+                        "status": "pending_approval",
+                        "approvable": True,
                     }
                 ],
             )
-            self.assertNotIn("tool.py", listed.text)
+            self.assertNotIn("secret", listed.text)
+            self.assertNotIn("X-Key", listed.text)
 
             wrong = await client.post(
                 f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}/imported/local-tools/approve",

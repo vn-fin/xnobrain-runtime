@@ -111,8 +111,27 @@ class MCPService:
                     status=409,
                     code="mcp_digest_mismatch",
                 )
+            if "command" in server:
+                raise ServiceError(
+                    "Stdio MCP imports from archives are not supported",
+                    status=422,
+                    code="mcp_import_stdio_unsupported",
+                )
+            from urllib.parse import urlsplit
+
+            raw_url = server.get("url")
+            parsed = (
+                urlsplit(raw_url.strip()) if isinstance(raw_url, str) and raw_url.strip() else None
+            )
+            if parsed is None or not parsed.scheme or not parsed.netloc:
+                raise ServiceError(
+                    "Imported MCP server is missing an endpoint",
+                    status=422,
+                    code="mcp_import_needs_endpoint",
+                )
             # Validate the exact declaration before publishing it. Do not merge
             # masked values, normalize it, or approve any sibling in the profile.
+            from ..integrations.extension_policy import load_state, save_state, update_config
             from ..integrations.mcp import MCPIntegrationMixin
 
             MCPIntegrationMixin._validated_mcp_servers({server_name: server})
@@ -124,18 +143,73 @@ class MCPService:
             self._snapshot_config(agent_id, profile)
             active = stage_imports(profile, saved)
             active[server_name] = copy.deepcopy(server)
-            config_path = profile / "config.yaml"
-            config["mcp_servers"] = active
+
+            def _mutate(current: dict[str, Any]) -> None:
+                current["mcp_servers"] = copy.deepcopy(active)
+
             # A failed publication keeps native chat blocked by quarantine.
             # The worker only ever sees the exact explicitly authorized config.
-            self.repository.atomic_yaml(config_path, config)
+            update_config(profile, _mutate, preserve_mcp=False, normalize_router=False)
             approve_imported_mcp_server(profile, server_name, server)
+            state = load_state(profile)
+            revs = state.setdefault("custom_mcp_revisions", {})
+            revs[server_name] = int(revs.get(server_name, 0)) + 1
+            state["revision"] = int(state.get("revision", 1)) + 1
+            save_state(profile, state)
             self.repository.atomic_json(profile / "mcp.json", {"servers": active})
             return {
                 "agent_id": agent_id,
                 "name": server_name,
                 "digest": digest,
                 "approved": True,
+            }
+
+    def dismiss_imported(self, agent_id: str, name: str, trusted: Any = None) -> dict[str, Any]:
+        """Dismiss a pending imported MCP server without approving it."""
+        from ..integrations.extension_imports import (
+            approvable_name,
+            dismiss_imported_mcp_server,
+            pending_imports,
+        )
+        from ..integrations.extension_policy import update_config
+
+        self._require_organization_grant(agent_id, trusted)
+        server_name = str(name or "").strip()
+        if server_name != name or not approvable_name(server_name):
+            raise ServiceError(
+                "Invalid imported MCP server name",
+                status=422,
+                code="invalid_mcp_config",
+            )
+        with self._mutation_gate(agent_id):
+            if self.agents._agent_name(agent_id) != agent_id:
+                raise ServiceError("Agent not found", status=404, code="agent_not_found")
+            profile = self.profile_path(agent_id)
+            config = read_config(profile)
+            saved = config.get("mcp_servers") or {}
+            if not isinstance(saved, dict):
+                raise ServiceError(
+                    "Invalid MCP configuration", status=409, code="invalid_mcp_config"
+                )
+            removed_quarantine = dismiss_imported_mcp_server(profile, server_name)
+            removed_legacy = server_name in pending_imports(profile, saved) and server_name in saved
+            if not removed_quarantine and not removed_legacy:
+                raise ServiceError("Imported MCP server not found", status=404, code="not_found")
+            if removed_legacy:
+                self._snapshot_config(agent_id, profile)
+
+                def _mutate(current: dict[str, Any]) -> None:
+                    servers = current.get("mcp_servers")
+                    if isinstance(servers, dict):
+                        servers.pop(server_name, None)
+                        if not servers:
+                            current.pop("mcp_servers", None)
+
+                update_config(profile, _mutate, preserve_mcp=False, normalize_router=False)
+            return {
+                "agent_id": agent_id,
+                "name": server_name,
+                "dismissed": True,
             }
 
     @contextmanager

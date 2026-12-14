@@ -33,6 +33,40 @@ class MCPIntegrationMixin:
                 }
         return safe
 
+    @staticmethod
+    def _pending_import_summary(name: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+        from urllib.parse import urlsplit
+
+        digest = extension_imports.mcp_server_digest(entry)
+        if "command" in entry:
+            return {
+                "name": name,
+                "digest": digest,
+                "transport": "stdio",
+                "origin": "",
+                "status": "stdio_unsupported",
+                "approvable": False,
+            }
+        raw_url = entry.get("url")
+        parsed = urlsplit(raw_url.strip()) if isinstance(raw_url, str) and raw_url.strip() else None
+        if parsed is None or not parsed.scheme or not parsed.netloc:
+            return {
+                "name": name,
+                "digest": digest,
+                "transport": "http",
+                "origin": "",
+                "status": "needs_endpoint",
+                "approvable": False,
+            }
+        return {
+            "name": name,
+            "digest": digest,
+            "transport": "http",
+            "origin": f"{parsed.scheme}://{parsed.netloc}",
+            "status": "pending_approval",
+            "approvable": True,
+        }
+
     def get_mcp(self, raw_name: Any) -> dict[str, Any]:
         profile_dir = self._require_profile(self._agent_name(raw_name))
         config = self._read_config(profile_dir)
@@ -49,11 +83,7 @@ class MCPIntegrationMixin:
         pending = extension_imports.pending_imports(profile_dir, visible)
         return {
             "pending_imports": [
-                {
-                    "name": name,
-                    "digest": extension_imports.mcp_server_digest(entry),
-                    "transport": "stdio" if "command" in entry else "http",
-                }
+                self._pending_import_summary(name, entry)
                 for name, entry in pending.items()
                 if isinstance(name, str)
                 and extension_imports.approvable_name(name)
@@ -293,11 +323,14 @@ class MCPIntegrationMixin:
                 "Managed MCP entries cannot be edited", status=422, code="mcp_server_managed"
             )
         action = body["action"]
-        if action == "set_enabled" and current is None:
-            pending = extension_imports.load_imported_mcp_servers(profile_dir)["servers"]
-            if name in pending:
-                current = servers[name] = copy.deepcopy(pending[name])
+        pending = extension_imports.load_imported_mcp_servers(profile_dir)["servers"]
         if action == "create":
+            if name in pending:
+                raise AgentAPIError(
+                    "MCP server name has a pending import",
+                    status=409,
+                    code="mcp_name_pending",
+                )
             if name in servers:
                 raise AgentAPIError(
                     "MCP server already exists", status=409, code="mcp_server_exists"
@@ -329,10 +362,37 @@ class MCPIntegrationMixin:
     def _save_mcp_config(
         self, raw_name: Any, profile_dir: Path, config: dict[str, Any], servers: dict[str, Any]
     ) -> dict[str, Any]:
-        servers = extension_imports.stage_imports(profile_dir, servers)
-        if servers:
-            config["mcp_servers"] = servers
-        else:
-            config.pop("mcp_servers", None)
-        self._write_yaml_atomic(profile_dir / "config.yaml", config)
+        from .extension_policy import load_state, save_state, update_config
+
+        previous_servers = copy.deepcopy(config.get("mcp_servers") or {})
+        staged = extension_imports.stage_imports(profile_dir, servers)
+
+        def _mutate(current: dict[str, Any]) -> None:
+            if staged:
+                current["mcp_servers"] = copy.deepcopy(staged)
+            else:
+                current.pop("mcp_servers", None)
+
+        update_config(profile_dir, _mutate, preserve_mcp=False, normalize_router=False)
+        catalog_names = self._catalog_mcp_names(profile_dir)
+        state = load_state(profile_dir)
+        revs = state.setdefault("custom_mcp_revisions", {})
+        approvals = state.get(extension_imports.APPROVAL_KEY)
+        changed = False
+        all_names = (set(previous_servers) | set(staged)) - catalog_names
+        for server_name in all_names:
+            old_entry = previous_servers.get(server_name)
+            new_entry = staged.get(server_name)
+            if (isinstance(old_entry, dict) and old_entry.get("xnobrain_plugin_shadow")) or (
+                isinstance(new_entry, dict) and new_entry.get("xnobrain_plugin_shadow")
+            ):
+                continue
+            if old_entry != new_entry:
+                revs[server_name] = int(revs.get(server_name, 0)) + 1
+                changed = True
+                if new_entry is None and isinstance(approvals, dict):
+                    approvals.pop(server_name, None)
+        if changed:
+            state["revision"] = int(state.get("revision", 1)) + 1
+            save_state(profile_dir, state)
         return self.get_mcp(raw_name)

@@ -66,15 +66,14 @@ _RUNTIME_V1_PREFIX = "/xnobrain/api/runtime/v1/"
 _AGENT_MANAGEMENT_FAMILIES = frozenset(
     {
         "agents-plugins",
+        "agents-integrations",
         "agents-tools",
         "agents-hooks",
         "agents-extension-operations",
         "agents-mcp",
     }
 )
-_RUN_START_PATH = re.compile(
-    r"^/xnobrain/api/runtime/v1/(?:sessions|conversations)/[^/]+/runs$"
-)
+_RUN_START_PATH = re.compile(r"^/xnobrain/api/runtime/v1/(?:sessions|conversations)/[^/]+/runs$")
 
 
 @dataclass(frozen=True)

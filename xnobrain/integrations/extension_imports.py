@@ -30,7 +30,8 @@ APPROVAL_KEY = "mcp_import_approvals"
 
 def mcp_server_digest(config: Mapping[str, Any]) -> str:
     """Return the digest that binds one approval to one exact server config."""
-    material = json.dumps(config, sort_keys=True, separators=(",", ":"), default=str)
+    normalized = {key: value for key, value in config.items() if key != "enabled"}
+    material = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -131,6 +132,25 @@ def approve_imported_mcp_server(profile: Path, name: str, server: Mapping[str, A
     _save_import_approvals(profile, state, approvals, quarantined)
 
 
+def dismiss_imported_mcp_server(profile: Path, name: str) -> bool:
+    """Remove one pending imported MCP server from quarantine."""
+    quarantine = load_imported_mcp_servers(profile)
+    quarantined = dict(quarantine["servers"])
+    if name not in quarantined:
+        return False
+    quarantined.pop(name, None)
+    _write_imported_mcp_servers(
+        profile,
+        quarantined,
+        {
+            entry_name: mcp_server_digest(server)
+            for entry_name, server in quarantined.items()
+            if isinstance(server, dict)
+        },
+    )
+    return True
+
+
 def approvable_name(name: str) -> bool:
     return ".." not in name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name) is not None
 
@@ -206,7 +226,7 @@ def _installed_managed_mcp(profile: Path) -> dict[str, dict[str, Any]]:
     for catalog_id, record in _archived_records(profile).items():
         if not isinstance(catalog_id, str) or not PLUGIN_ID.fullmatch(catalog_id):
             continue
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or record.get("state") == "removed":
             continue
         server_name = record.get("server_name")
         if server_name != f"xnobrain-{catalog_id}":
@@ -219,6 +239,7 @@ def _installed_managed_mcp(profile: Path) -> dict[str, dict[str, Any]]:
             revision = 1
         records[catalog_id] = {
             "server_name": server_name,
+            "state": "disabled",
             "enabled": False,
             "auth_configured": False,
             "endpoint_mode": mode,

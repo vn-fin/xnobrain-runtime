@@ -92,3 +92,14 @@ class ProbeCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class IntegrationOperationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op_id: str = Field(min_length=1, max_length=256)
+    kind: Literal["catalog_mcp", "plugin", "custom_mcp"]
+    target_id: str = Field(min_length=1, max_length=128)
+    action: Literal["enable", "disable", "detach", "remove"]
+    expected_revision: int = Field(ge=-1)
+    connection_id: str | None = Field(default=None, max_length=128)

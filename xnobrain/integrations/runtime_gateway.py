@@ -161,8 +161,10 @@ def _verified_catalog_recipe_headers(
 ) -> list[tuple[str, str]]:
     """Relay verified recipes only for installs and matching catalog detaches."""
     route = re.fullmatch(
-        r"/xnobrain/api/runtime/v1/agents-plugins/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/"
-        r"(?:install-catalog|([A-Za-z0-9][A-Za-z0-9._-]{0,127})/disconnect)",
+        r"/xnobrain/api/runtime/v1/"
+        r"(?:agents-plugins/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/"
+        r"(?:install-catalog|([A-Za-z0-9][A-Za-z0-9._-]{0,127})/disconnect)"
+        r"|agents-integrations/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/operations)",
         path,
     )
     if method != "POST" or not route or ".." in path:

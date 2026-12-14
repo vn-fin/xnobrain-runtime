@@ -14,7 +14,20 @@ from xnobrain.trusted_context import TrustedRequestContext
 class _MCPAdapter(MCPIntegrationMixin):
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.config: dict = {}
+
+    @property
+    def config(self) -> dict:
+        from xnobrain.integrations import extension_policy
+
+        return extension_policy.read_config(self.root)
+
+    @config.setter
+    def config(self, value: dict) -> None:
+        from xnobrain.integrations import extension_policy
+
+        extension_policy.update_config(
+            self.root, lambda _current: value, preserve_mcp=False, normalize_router=False
+        )
 
     def _agent_name(self, value):
         return str(value)
@@ -22,11 +35,10 @@ class _MCPAdapter(MCPIntegrationMixin):
     def _require_profile(self, _name):
         return self.root
 
-    def _read_config(self, _profile):
-        return dict(self.config)
+    def _read_config(self, profile):
+        from xnobrain.integrations import extension_policy
 
-    def _write_yaml_atomic(self, _path, config):
-        self.config = config
+        return extension_policy.read_config(profile)
 
 
 class MCPValidationTests(unittest.TestCase):

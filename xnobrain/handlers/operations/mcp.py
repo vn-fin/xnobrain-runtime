@@ -33,4 +33,9 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "Imported MCP server approved successfully",
             200,
         ),
+        "mcp_dismiss_imported": (
+            lambda: service.dismiss_imported(path["agent_id"], path["name"], context),
+            "Imported MCP server dismissed successfully",
+            200,
+        ),
     }

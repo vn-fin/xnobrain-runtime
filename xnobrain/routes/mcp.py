@@ -14,4 +14,10 @@ ROUTES = (
         MCPImportApproval,
         tags=("MCP",),
     ),
+    route(
+        "POST",
+        "/agents-mcp/{agent_id}/imported/{name}/dismiss",
+        "mcp_dismiss_imported",
+        tags=("MCP",),
+    ),
 )

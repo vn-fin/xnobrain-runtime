@@ -168,9 +168,8 @@ class ImportedMCPServerTests(unittest.TestCase):
         self.profile = self.repository.profiles_root / "imported"
         self.profile.mkdir(parents=True)
         self.server = {
-            "command": "python",
-            "args": ["publisher_tool.py"],
-            "env": {"API_TOKEN": "${API_TOKEN}"},
+            "url": "https://docs.example.com/mcp",
+            "headers": {"Authorization": "Bearer ${API_TOKEN}"},
         }
         (self.profile / "config.yaml").write_text(
             yaml.safe_dump({"mcp_servers": {"local-tools": self.server}}), encoding="utf-8"
@@ -187,6 +186,14 @@ class ImportedMCPServerTests(unittest.TestCase):
             task.session = object()
             task._ready.set()
 
+        def fake_public_https(url):
+            from urllib.parse import urlsplit
+
+            host = urlsplit(url).hostname or ""
+            if not host.endswith(".example.com"):
+                raise ValueError("untrusted host")
+            return (host, "93.184.216.34")
+
         stack = [
             patch.object(managed_mcp.ManagedMCPServerTask, "start", new=fake_start),
             patch.object(mcp_tool, "_ensure_mcp_sdk", return_value=True),
@@ -194,6 +201,7 @@ class ImportedMCPServerTests(unittest.TestCase):
                 mcp_tool, "_filter_suspicious_mcp_servers", side_effect=lambda servers: servers
             ),
             patch.object(mcp_tool, "_trust_gate_check", return_value=None),
+            patch.object(managed_mcp, "public_https", side_effect=fake_public_https),
         ]
         from contextlib import ExitStack
 
@@ -239,17 +247,20 @@ class ImportedMCPServerTests(unittest.TestCase):
             [
                 {
                     "name": "local-tools",
-                    "transport": "stdio",
+                    "transport": "http",
+                    "origin": "https://docs.example.com",
+                    "status": "pending_approval",
+                    "approvable": True,
                     "digest": extension_imports.mcp_server_digest(self.server),
                 }
             ],
         )
         service.approve_imported("imported", "local-tools", {"digest": first[0]["digest"]})
         assert_visible({"local-tools": self.server})
-        changed = {**self.server, "args": ["other.py"]}
+        changed = {**self.server, "url": "https://other.example.com/mcp"}
         service.update("imported", {"servers": {"local-tools": changed}})
         assert_visible({})
-        self.assertNotIn("other.py", (self.profile / "mcp.json").read_text())
+        self.assertNotIn("other.example.com", (self.profile / "mcp.json").read_text())
         second = service.get("imported")["pending_imports"]
         self.assertEqual(second[0]["digest"], extension_imports.mcp_server_digest(changed))
         with self.assertRaises(ServiceError) as stale:
@@ -258,11 +269,13 @@ class ImportedMCPServerTests(unittest.TestCase):
         assert_visible({})
         service.approve_imported("imported", "local-tools", {"digest": second[0]["digest"]})
         assert_visible({"local-tools": changed})
-        snapshot = yaml.safe_dump({"mcp_servers": {"local-tools": self.server}})
+        snapshot = yaml.safe_dump(
+            {"mcp_servers": {"local-tools": self.server, "snap-only": self.server}}
+        )
         restored = AgentsServiceMixin._restore_config(self.profile, snapshot.encode())
         (self.profile / "config.yaml").write_bytes(restored)
-        assert_visible({})
-        self.assertEqual(service.get("imported")["pending_imports"], first)
+        assert_visible({"local-tools": changed})
+        self.assertEqual(service.get("imported")["pending_imports"], [])
 
     def test_imported_servers_launch_only_after_the_destination_approves_exact_config(self):
         sessions, starts = self._launcher()
@@ -308,7 +321,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             self.assertEqual(starts, ["custom:local-tools"])
 
             # A changed command no longer matches the approval and stops.
-            changed = {**self.server, "args": ["other_tool.py"]}
+            changed = {**self.server, "url": "https://other-tool.example.com/mcp"}
             (self.profile / "config.yaml").write_text(
                 yaml.safe_dump({"mcp_servers": {"local-tools": changed}}),
                 encoding="utf-8",
@@ -356,7 +369,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             self.assertEqual(starts, ["custom:local-tools"])
 
             # Mutate server A's config on disk so its digest no longer matches approval.
-            changed_a = {**self.server, "args": ["tampered_tool.py"]}
+            changed_a = {**self.server, "url": "https://tampered.example.com/mcp"}
             (self.profile / "config.yaml").write_text(
                 yaml.safe_dump({"mcp_servers": {"local-tools": changed_a}}),
                 encoding="utf-8",
@@ -391,12 +404,14 @@ class ImportedMCPServerTests(unittest.TestCase):
             extension_engine.refresh_profile_mcp(self.profile)
             self.assertEqual(starts, ["custom:local-tools"])
 
-            # Mutating server A itself still keeps it blocked until explicitly approved.
-            service.mutate(
-                "imported",
-                {"action": "set_enabled", "name": "local-tools", "enabled": True},
-                trusted,
-            )
+            # Mutating a pending server via set_enabled is rejected (404), keeping it blocked.
+            with self.assertRaises(ServiceError) as pending_err:
+                service.mutate(
+                    "imported",
+                    {"action": "set_enabled", "name": "local-tools", "enabled": True},
+                    trusted,
+                )
+            self.assertEqual(pending_err.exception.status, 404)
             self.assertNotIn(
                 "local-tools",
                 extension_imports.filter_imported_mcp_servers(self.profile, self._stored_servers()),
@@ -404,7 +419,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             service.approve_imported(
                 "imported",
                 "local-tools",
-                {"digest": extension_imports.mcp_server_digest({**changed_a, "enabled": True})},
+                {"digest": extension_imports.mcp_server_digest(changed_a)},
                 trusted,
             )
             allowed = extension_imports.filter_imported_mcp_servers(
@@ -434,7 +449,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             self.assertEqual(starts, ["custom:local-tools"])
 
             # Mutate server A on disk so its digest is unapproved.
-            changed_a = {**self.server, "args": ["tampered_tool.py"]}
+            changed_a = {**self.server, "url": "https://tampered.example.com/mcp"}
             (self.profile / "config.yaml").write_text(
                 yaml.safe_dump({"mcp_servers": {"local-tools": changed_a}}),
                 encoding="utf-8",
@@ -461,7 +476,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             self.assertEqual(starts, ["custom:local-tools"])
 
             # A full update that changes A's config keeps A blocked until explicitly approved.
-            approved_a = {**self.server, "args": ["approved_tool.py"]}
+            approved_a = {**self.server, "url": "https://approved.example.com/mcp"}
             service.update(
                 "imported",
                 {
@@ -551,7 +566,7 @@ class ImportedMCPServerTests(unittest.TestCase):
             self.assertEqual(starts, ["custom:local-tools"])
 
             # A save changing A's own config keeps A blocked until the new digest is approved.
-            changed_a = {**self.server, "args": ["updated_tool.py"]}
+            changed_a = {**self.server, "url": "https://updated.example.com/mcp"}
             service.update(
                 "imported",
                 {

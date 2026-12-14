@@ -312,3 +312,25 @@ class ImportPreparation:
                     digest=entry["digest"],
                     phase="PUBLISHED",
                 )
+                if profile:
+                    self._refilter_published_profile(target)
+
+    @staticmethod
+    def _refilter_published_profile(profile: Path) -> None:
+        """Re-filter prepared import profiles so unapproved MCP never goes live."""
+        from ..integrations.extension_imports import quarantine_imported_mcp_servers
+        from ..integrations.extension_policy import MANAGED_MCP_KEY, read_config, update_config
+
+        config_path = profile / "config.yaml"
+        if not config_path.is_file() or config_path.is_symlink():
+            return
+        current = read_config(profile)
+        if "mcp_servers" not in current and MANAGED_MCP_KEY not in current:
+            return
+
+        def _mutate(config: dict) -> None:
+            config.pop(MANAGED_MCP_KEY, None)
+            if "mcp_servers" in config:
+                quarantine_imported_mcp_servers(profile, config)
+
+        update_config(profile, _mutate, preserve_mcp=False, normalize_router=False)

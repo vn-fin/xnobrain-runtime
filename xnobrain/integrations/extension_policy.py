@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import shutil
 import stat
 import sys
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -120,7 +122,12 @@ def profile_lifecycle_gate(profile: Path):
 
     profile = Path(profile)
     configured = os.environ.get("DATA_DIR", "").strip()
-    root = Path(configured) if configured else profile.parent
+    configured_path = Path(configured) if configured else None
+    root = (
+        configured_path
+        if configured_path is not None and configured_path.is_dir()
+        else profile.parent
+    )
     return lifecycle_gate(root, profile.name)
 
 
@@ -612,6 +619,71 @@ def read_config(profile: Path) -> dict[str, Any]:
     if not isinstance(config, dict):
         fail("Agent configuration is invalid", "invalid_agent_config")
     return config
+
+
+def _write_config_atomic(
+    profile: Path,
+    config: Mapping[str, Any],
+    *,
+    mode: int = 0o600,
+    normalize_router: bool = True,
+) -> dict[str, Any]:
+    payload = copy.deepcopy(dict(config))
+    if normalize_router:
+        from .llm_router_support import normalize_llm_router_config
+
+        normalize_llm_router_config(payload)
+    path = safe_child(profile, "config.yaml")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".config-", dir=profile)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), mode)
+            yaml.safe_dump(payload, stream, sort_keys=False, allow_unicode=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(profile, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return payload
+
+
+def update_config(
+    profile: Path,
+    mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
+    *,
+    preserve_mcp: bool = True,
+    normalize_router: bool = True,
+    mode: int = 0o600,
+) -> dict[str, Any]:
+    """Read-modify-write ``config.yaml`` under the profile lifecycle lock."""
+    profile = Path(profile)
+    profile.mkdir(parents=True, exist_ok=True)
+    with profile_lifecycle_gate(profile):
+        current = read_config(profile)
+        draft = copy.deepcopy(current)
+        result = mutator(draft)
+        next_config = copy.deepcopy(dict(result)) if result is not None else draft
+        if preserve_mcp:
+            if "mcp_servers" in current:
+                next_config["mcp_servers"] = copy.deepcopy(current["mcp_servers"])
+            else:
+                next_config.pop("mcp_servers", None)
+            if MANAGED_MCP_KEY in current:
+                next_config[MANAGED_MCP_KEY] = copy.deepcopy(current[MANAGED_MCP_KEY])
+            else:
+                next_config.pop(MANAGED_MCP_KEY, None)
+        return _write_config_atomic(
+            profile,
+            next_config,
+            mode=mode,
+            normalize_router=normalize_router,
+        )
 
 
 def plugin_recovery_pending(profile: Path) -> str | None:

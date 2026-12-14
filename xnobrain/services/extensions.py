@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import ipaddress
 import json
@@ -737,6 +738,8 @@ class ExtensionsService:
         mcp_rows = []
         by_id = {str(item.get("catalog_id")): item for item in mcp_status if isinstance(item, dict)}
         for catalog_id, record in state["mcp"].items():
+            if not isinstance(record, dict) or record.get("state") == "removed":
+                continue
             server_name = record.get("server_name", "")
             status = by_id.get(catalog_id, {})
             mcp_rows.append(
@@ -753,11 +756,31 @@ class ExtensionsService:
                     "connection_generation": int(status.get("connection_generation", 0)),
                 }
             )
+        config = self._read_profile_config(profile)
+        custom_servers = extension_engine._custom_mcp_servers(profile, config, state)
+        stored_custom_revs = state.get("custom_mcp_revisions") or {}
+        custom_mcp_revisions = {
+            name: int(stored_custom_revs.get(name, 1))
+            for name in custom_servers
+            if isinstance(name, str)
+        }
+        custom_mcp_rows = [
+            {
+                "name": name,
+                "enabled": extension_engine._is_mcp_enabled(entry),
+                "revision": custom_mcp_revisions[name],
+            }
+            for name, entry in custom_servers.items()
+            if isinstance(name, str) and isinstance(entry, dict)
+        ]
         return {
             "agent_id": agent_id,
             "plugins": result,
             "mcp_servers": mcp_rows,
+            "custom_mcp_servers": custom_mcp_rows,
+            "custom_mcp_revisions": custom_mcp_revisions,
             "mcp_detach_version": 2,
+            "integration_ops_version": 1,
         }
 
     @staticmethod
@@ -1012,84 +1035,104 @@ class ExtensionsService:
         profile, _owner = self._profile(agent_id, trusted)
         self._set_mcp_grant(profile, trusted)
         entry = self._catalog_entry(body, trusted, agent_id)
+        with self._lifecycle(agent_id):
+            return self._install_catalog_under_lifecycle(
+                agent_id,
+                profile,
+                entry,
+                body.get("fields", {}),
+                body.get("connection_id"),
+            )
+
+    def _install_catalog_under_lifecycle(
+        self,
+        agent_id: str,
+        profile: Path,
+        entry: dict[str, Any],
+        fields: Any,
+        connection_id: Any,
+    ) -> dict[str, Any]:
         server_config, endpoint_mode, auth_configured = self._catalog_server_config(
-            entry, body.get("fields", {}), body.get("connection_id")
+            entry, fields, connection_id
         )
         server_name = f"xnobrain-{entry['id']}"
-        with self._lifecycle(agent_id):
-            self._recover_mcp_mirror(profile)
-            config_path = profile / "config.yaml"
-            if config_path.is_symlink():
-                raise ServiceError("Unsafe profile config", status=409, code="invalid_profile")
-            try:
-                config = (
-                    yaml.safe_load(config_path.read_text(encoding="utf-8"))
-                    if config_path.is_file()
-                    else {}
-                )
-            except (OSError, yaml.YAMLError) as error:
-                raise ServiceError(
-                    "Profile config is invalid", status=409, code="invalid_profile_config"
-                ) from error
-            if config is None:
-                config = {}
-            if not isinstance(config, dict):
-                raise ServiceError(
-                    "Profile config is invalid", status=409, code="invalid_profile_config"
-                )
-            servers = config.get(extension_policy.MANAGED_MCP_KEY) or {}
-            if not isinstance(servers, dict):
-                raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
-            prior = servers.get(server_name)
-            prior_record = self._state(profile)["mcp"].get(entry["id"])
-            resolved_prior = (
-                extension_engine.catalog_server_name(entry["id"], prior_record, servers)
-                if prior_record
-                else None
+        self._recover_mcp_mirror(profile)
+        config_path = profile / "config.yaml"
+        if config_path.is_symlink():
+            raise ServiceError("Unsafe profile config", status=409, code="invalid_profile")
+        try:
+            config = (
+                yaml.safe_load(config_path.read_text(encoding="utf-8"))
+                if config_path.is_file()
+                else {}
             )
-            if prior and prior_record:
-                if resolved_prior != server_name:
-                    raise ServiceError(
-                        "Server name is already in use", status=409, code="mcp_server_conflict"
-                    )
-            elif prior:
+        except (OSError, yaml.YAMLError) as error:
+            raise ServiceError(
+                "Profile config is invalid", status=409, code="invalid_profile_config"
+            ) from error
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise ServiceError(
+                "Profile config is invalid", status=409, code="invalid_profile_config"
+            )
+        servers = config.get(extension_policy.MANAGED_MCP_KEY) or {}
+        if not isinstance(servers, dict):
+            raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
+        prior = servers.get(server_name)
+        prior_record = self._state(profile)["mcp"].get(entry["id"])
+        resolved_prior = (
+            extension_engine.catalog_server_name(entry["id"], prior_record, servers)
+            if prior_record
+            else None
+        )
+        if prior and prior_record:
+            if resolved_prior != server_name:
                 raise ServiceError(
                     "Server name is already in use", status=409, code="mcp_server_conflict"
                 )
-            if prior_record and resolved_prior and resolved_prior != server_name:
-                servers.pop(resolved_prior, None)
-            servers[server_name] = server_config
-            config[extension_policy.MANAGED_MCP_KEY] = servers
-            from ..integrations.llm_router_support import normalize_llm_router_config
-
-            normalize_llm_router_config(config)
-            self._snapshot_config(agent_id, profile)
-            self._profile_generation(profile, initialize=True)
-            state = self._state(profile)
-            old = state["mcp"].get(entry["id"], {})
-            state["mcp"][entry["id"]] = {
+        elif prior:
+            raise ServiceError(
+                "Server name is already in use", status=409, code="mcp_server_conflict"
+            )
+        self._snapshot_config(agent_id, profile)
+        self._profile_generation(profile, initialize=True)
+        state = self._state(profile)
+        old = state["mcp"].get(entry["id"], {})
+        state["mcp"][entry["id"]] = {
+            "server_name": server_name,
+            "config_digest": self._mcp_config_digest(server_config),
+            "state": "enabled",
+            "enabled": True,
+            "auth_configured": auth_configured,
+            "endpoint_mode": endpoint_mode,
+            "recipe_revision": entry["recipe_revision"],
+            "revision": int(old.get("revision", 0)) + 1,
+        }
+        marker = extension_policy.state_root(profile) / "mcp-recovery.json"
+        extension_policy.atomic_json(
+            marker,
+            {
+                "catalog_id": entry["id"],
                 "server_name": server_name,
                 "config_digest": self._mcp_config_digest(server_config),
-                "enabled": True,
-                "auth_configured": auth_configured,
-                "endpoint_mode": endpoint_mode,
-                "recipe_revision": entry["recipe_revision"],
-                "revision": int(old.get("revision", 0)) + 1,
-            }
-            marker = extension_policy.state_root(profile) / "mcp-recovery.json"
-            extension_policy.atomic_json(
-                marker,
-                {
-                    "catalog_id": entry["id"],
-                    "server_name": server_name,
-                    "config_digest": self._mcp_config_digest(server_config),
-                    "record": state["mcp"][entry["id"]],
-                },
-            )
-            self.repository.atomic_yaml(config_path, config)
-            state["revision"] = int(state.get("revision", 1)) + 1
-            self._save(profile, state)
-            marker.unlink(missing_ok=True)
+                "record": state["mcp"][entry["id"]],
+            },
+        )
+
+        def _mutate(current: dict[str, Any]) -> None:
+            current_servers = current.get(extension_policy.MANAGED_MCP_KEY) or {}
+            if not isinstance(current_servers, dict):
+                current_servers = {}
+            if prior_record and resolved_prior and resolved_prior != server_name:
+                current_servers.pop(resolved_prior, None)
+            current_servers[server_name] = copy.deepcopy(server_config)
+            current[extension_policy.MANAGED_MCP_KEY] = current_servers
+
+        extension_policy.update_config(profile, _mutate, preserve_mcp=False, normalize_router=True)
+        state["revision"] = int(state.get("revision", 1)) + 1
+        self._save(profile, state)
+        marker.unlink(missing_ok=True)
         return {
             "agent_id": agent_id,
             "catalog_id": entry["id"],
@@ -1304,8 +1347,29 @@ class ExtensionsService:
             actual = (
                 self._mcp_config_digest(servers[server_name]) if server_name in servers else None
             )
-            if actual == expected:
-                state = self._state(profile)
+            state = self._state(profile)
+            existing_record = state["mcp"].get(catalog_id)
+            if record.get("state") == "removed" or (
+                isinstance(existing_record, dict) and existing_record.get("state") == "removed"
+            ):
+                # Tombstone: a removed catalog integration must never be revived.
+                if server_name in servers:
+
+                    def _drop_removed(current: dict[str, Any]) -> None:
+                        managed = current.get(extension_policy.MANAGED_MCP_KEY)
+                        if isinstance(managed, dict):
+                            managed.pop(server_name, None)
+
+                    extension_policy.update_config(
+                        profile, _drop_removed, preserve_mcp=False, normalize_router=False
+                    )
+                tombstone = dict(record)
+                tombstone["state"] = "removed"
+                tombstone["enabled"] = False
+                state["mcp"][catalog_id] = tombstone
+                state["revision"] = int(state.get("revision", 1)) + 1
+                self._save(profile, state)
+            elif actual == expected:
                 state["mcp"][catalog_id] = record
                 state["revision"] = int(state.get("revision", 1)) + 1
                 self._save(profile, state)
@@ -1405,9 +1469,16 @@ class ExtensionsService:
                 code="mcp_ownership_unknown",
             )
         self._snapshot_config(agent_id, profile)
-        servers.pop(server_name, None)
-        config[extension_policy.MANAGED_MCP_KEY] = servers
-        self.repository.atomic_yaml(config_path, config)
+
+        def _drop_orphan(current: dict[str, Any]) -> None:
+            managed = current.get(extension_policy.MANAGED_MCP_KEY)
+            if isinstance(managed, dict):
+                managed.pop(server_name, None)
+                current[extension_policy.MANAGED_MCP_KEY] = managed
+
+        extension_policy.update_config(
+            profile, _drop_orphan, preserve_mcp=False, normalize_router=False
+        )
         extension_engine.mcp_disconnect(profile, server_name)
 
     def _detach_catalog(
@@ -1451,7 +1522,12 @@ class ExtensionsService:
                     status=409,
                     code="mcp_ownership_unknown",
                 )
-        if not connected and not remove and kind == "mcp" and not record.get("enabled", True):
+        if (
+            not connected
+            and not remove
+            and kind == "mcp"
+            and (record.get("state") in {"disabled", "removed"} or not record.get("enabled", True))
+        ):
             return "mcp"
         if not connected and not remove and kind != "mcp":
             raise ServiceError(
@@ -1459,11 +1535,9 @@ class ExtensionsService:
             )
         self._snapshot_config(agent_id, profile)
         if connected:
-            removed_config = servers.get(server_name)
-            servers.pop(server_name, None)
-            config[extension_policy.MANAGED_MCP_KEY] = servers
             marker = extension_policy.state_root(profile) / "mcp-recovery.json"
             record["server_name"] = server_name
+            record["state"] = "removed" if remove else "disabled"
             record["enabled"] = False
             record["revision"] = int(record.get("revision", 1)) + 1
             extension_policy.atomic_json(
@@ -1475,10 +1549,29 @@ class ExtensionsService:
                     "record": record,
                 },
             )
-            self.repository.atomic_yaml(config_path, config)
+
+            def _drop_connected(current: dict[str, Any]) -> None:
+                managed = current.get(extension_policy.MANAGED_MCP_KEY)
+                if isinstance(managed, dict):
+                    managed.pop(server_name, None)
+                    current[extension_policy.MANAGED_MCP_KEY] = managed
+
+            extension_policy.update_config(
+                profile, _drop_connected, preserve_mcp=False, normalize_router=False
+            )
         if remove:
-            state["mcp"].pop(catalog_id, None)
+            tombstone = {
+                "server_name": server_name,
+                "state": "removed",
+                "enabled": False,
+                "auth_configured": False,
+                "endpoint_mode": record.get("endpoint_mode", "static"),
+                "recipe_revision": int(record.get("recipe_revision", 0)),
+                "revision": int(record.get("revision", 1)) + (0 if connected else 1),
+            }
+            state["mcp"][catalog_id] = tombstone
         elif not connected:
+            record["state"] = "disabled"
             record["enabled"] = False
             record["revision"] = int(record.get("revision", 1)) + 1
         state["revision"] = int(state.get("revision", 1)) + 1
@@ -1531,6 +1624,11 @@ class ExtensionsService:
                 status=409,
                 code="plugin_still_enabled",
             )
+        state = self._state(profile)
+        plugin_record = state["plugins"].setdefault(plugin_id, {})
+        plugin_record["revision"] = int(plugin_record.get("revision", 0)) + 1
+        state["revision"] = int(state.get("revision", 1)) + 1
+        self._save(profile, state)
 
     def _plugin_enabled(self, profile: Path, plugin_id: str) -> bool:
         settings = self._read_profile_config(profile).get("plugins") or {}
@@ -1649,57 +1747,71 @@ class ExtensionsService:
         if not _PLUGIN_ID.fullmatch(plugin_id):
             raise ServiceError("Plugin id is invalid", status=422, code="invalid_plugin_id")
         with self._lifecycle(agent_id):
-            artifact = profile / "plugins" / plugin_id
-            if not artifact.is_dir() or artifact.is_symlink():
-                raise ServiceError("Plugin not found", status=404, code="plugin_not_found")
-            if enabled:
-                extension_policy.validate_profile_extensions(profile)
-                state = self._state(profile)
-                record = state["plugins"].get(plugin_id, {})
-                artifact = profile / "plugins" / plugin_id
-                extension_policy.normalize_plugin_bytecode(artifact)
-                digest = extension_policy.tree_digest(artifact)
-                scan = record.get("scan") or {}
-                approval = record.get("approval") or {}
-                required = extension_policy.trusted_required(profile, plugin_id)
-                if not required and (
-                    scan.get("status") != "COMPLETED"
-                    or scan.get("verdict") == "dangerous"
-                    or approval.get("approved") is not True
-                    or approval.get("artifact_digest") != digest
-                ):
-                    raise ServiceError(
-                        "Plugin requires a complete scan and approval",
-                        status=409,
-                        code="plugin_approval_required",
-                    )
+            return self._set_plugin_enabled_under_lifecycle(agent_id, profile, plugin_id, enabled)
 
-            elif extension_policy.trusted_required(profile, plugin_id):
+    def _set_plugin_enabled_under_lifecycle(
+        self, agent_id: str, profile: Path, plugin_id: str, enabled: bool
+    ) -> dict[str, Any]:
+        artifact = profile / "plugins" / plugin_id
+        if not artifact.is_dir() or artifact.is_symlink():
+            raise ServiceError("Plugin not found", status=404, code="plugin_not_found")
+        if enabled:
+            extension_policy.validate_profile_extensions(profile)
+            state = self._state(profile)
+            record = state["plugins"].get(plugin_id, {})
+            artifact = profile / "plugins" / plugin_id
+            extension_policy.normalize_plugin_bytecode(artifact)
+            digest = extension_policy.tree_digest(artifact)
+            scan = record.get("scan") or {}
+            approval = record.get("approval") or {}
+            required = extension_policy.trusted_required(profile, plugin_id)
+            if not required and (
+                scan.get("status") != "COMPLETED"
+                or scan.get("verdict") == "dangerous"
+                or approval.get("approved") is not True
+                or approval.get("artifact_digest") != digest
+            ):
                 raise ServiceError(
-                    "Required system plugin cannot be disabled", status=409, code="required_plugin"
-                )
-            elif plugin_id in extension_policy.REQUIRED_PLUGINS:
-                raise ServiceError(
-                    "Required system plugin does not match its packaged source",
+                    "Plugin requires a complete scan and approval",
                     status=409,
-                    code="required_plugin_invalid",
+                    code="plugin_approval_required",
                 )
-            self._snapshot_config(agent_id, profile)
-            try:
-                result = extension_engine.plugin_set_enabled(profile, plugin_id, enabled)
-                self._sync_plugin_mcp_shadows(profile)
-            except (ImportError, AttributeError, RuntimeError, ValueError) as error:
-                raise ServiceError(
-                    "Plugin lifecycle is unavailable",
-                    status=503,
-                    code="extension_engine_unavailable",
-                ) from error
+
+        elif extension_policy.trusted_required(profile, plugin_id):
+            raise ServiceError(
+                "Required system plugin cannot be disabled", status=409, code="required_plugin"
+            )
+        elif plugin_id in extension_policy.REQUIRED_PLUGINS:
+            raise ServiceError(
+                "Required system plugin does not match its packaged source",
+                status=409,
+                code="required_plugin_invalid",
+            )
+        was_enabled = self._plugin_enabled(profile, plugin_id)
+        self._snapshot_config(agent_id, profile)
+        try:
+            result = extension_engine.plugin_set_enabled(profile, plugin_id, enabled)
+            self._sync_plugin_mcp_shadows(profile)
+        except (ImportError, AttributeError, RuntimeError, ValueError) as error:
+            raise ServiceError(
+                "Plugin lifecycle is unavailable",
+                status=503,
+                code="extension_engine_unavailable",
+            ) from error
+        if was_enabled != enabled:
+            state = self._state(profile)
+            record = state["plugins"].setdefault(plugin_id, {})
+            record["revision"] = int(record.get("revision", 0)) + 1
+            state["revision"] = int(state.get("revision", 1)) + 1
+            self._save(profile, state)
         return {"agent_id": agent_id, "plugin_id": plugin_id, "enabled": enabled, "result": result}
 
     def _sync_plugin_mcp_shadows(self, profile: Path) -> None:
         config = self._plugin_mcp_shadows(profile)
         if config is not None:
-            extension_engine._write_config(profile, config)
+            extension_policy.update_config(
+                profile, lambda _current: config, preserve_mcp=False, normalize_router=False
+            )
 
     def _plugin_mcp_shadows(self, profile: Path) -> dict[str, Any] | None:
         """Return the config with one-shot plugin MCP shadows, or None if unchanged."""
@@ -2296,6 +2408,311 @@ class ExtensionsService:
     def cancel_operation(self, agent_id: str, operation_id: str, trusted: Any) -> dict[str, Any]:
         _profile, owner = self._profile(agent_id, trusted)
         return self.store.cancel(agent_id, owner, operation_id)
+
+    _MAX_INTEGRATION_OPS = 500
+    _INTEGRATION_OP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
+
+    @staticmethod
+    def _integration_ops_path(profile: Path) -> Path:
+        return extension_policy.safe_child(profile, ".xnobrain", "extensions", "operations.json")
+
+    def _load_integration_ops(self, profile: Path) -> list[dict[str, Any]]:
+        path = self._integration_ops_path(profile)
+        if not path.exists():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ServiceError(
+                "Integration operations ledger is unavailable",
+                status=503,
+                code="extension_state_invalid",
+            ) from error
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return []
+        return [entry for entry in entries if isinstance(entry, dict)]
+
+    def _save_integration_ops(self, profile: Path, entries: list[dict[str, Any]]) -> None:
+        extension_policy.atomic_json(
+            self._integration_ops_path(profile),
+            {"version": 1, "entries": entries[-self._MAX_INTEGRATION_OPS :]},
+        )
+
+    @staticmethod
+    def _integration_op_digest(payload: Mapping[str, Any]) -> str:
+        canonical = {
+            "op_id": payload["op_id"],
+            "kind": payload["kind"],
+            "target_id": payload["target_id"],
+            "action": payload["action"],
+            "expected_revision": payload["expected_revision"],
+            "connection_id": payload.get("connection_id"),
+        }
+        return hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    def get_integration_operation(self, agent_id: str, op_id: str, trusted: Any) -> dict[str, Any]:
+        profile, _owner = self._profile(agent_id, trusted, write_owner=False)
+        if not self._INTEGRATION_OP_ID.fullmatch(op_id) or ".." in op_id:
+            raise ServiceError(
+                "Integration operation not found", status=404, code="integration_op_unknown"
+            )
+        for entry in self._load_integration_ops(profile):
+            if entry.get("op_id") == op_id and isinstance(entry.get("result"), dict):
+                return dict(entry["result"])
+        raise ServiceError(
+            "Integration operation not found", status=404, code="integration_op_unknown"
+        )
+
+    def apply_integration_operation(
+        self, agent_id: str, body: Mapping[str, Any], trusted: Any
+    ) -> dict[str, Any]:
+        profile, _owner = self._profile(agent_id, trusted)
+        op_id = str(body.get("op_id") or "")
+        if not self._INTEGRATION_OP_ID.fullmatch(op_id) or ".." in op_id:
+            raise ServiceError("Invalid operation id", status=422, code="invalid_op_id")
+        kind = str(body.get("kind") or "")
+        target_id = str(body.get("target_id") or "")
+        action = str(body.get("action") or "")
+        expected_revision = int(body["expected_revision"])
+        connection_id = body.get("connection_id")
+        if kind in {"catalog_mcp", "plugin"}:
+            if not _PLUGIN_ID.fullmatch(target_id):
+                raise ServiceError("Invalid target id", status=422, code="invalid_target_id")
+        elif kind == "custom_mcp":
+            from ..integrations.extension_imports import approvable_name
+
+            if not approvable_name(target_id):
+                raise ServiceError("Invalid target id", status=422, code="invalid_target_id")
+        else:
+            raise ServiceError("Invalid integration kind", status=422, code="invalid_kind")
+
+        request_digest = self._integration_op_digest(
+            {
+                "op_id": op_id,
+                "kind": kind,
+                "target_id": target_id,
+                "action": action,
+                "expected_revision": expected_revision,
+                "connection_id": connection_id,
+            }
+        )
+        with self._lifecycle(agent_id):
+            entries = self._load_integration_ops(profile)
+            for existing in entries:
+                if existing.get("op_id") != op_id:
+                    continue
+                if existing.get("request_digest") == request_digest and isinstance(
+                    existing.get("result"), dict
+                ):
+                    return dict(existing["result"])
+                raise ServiceError(
+                    "Operation id reused with a different request body",
+                    status=409,
+                    code="integration_op_conflict",
+                )
+
+            outcome, revision = self._execute_integration_operation(
+                agent_id,
+                profile,
+                kind=kind,
+                target_id=target_id,
+                action=action,
+                expected_revision=expected_revision,
+                connection_id=connection_id,
+                trusted=trusted,
+            )
+            result = {
+                "op_id": op_id,
+                "kind": kind,
+                "target_id": target_id,
+                "action": action,
+                "outcome": outcome,
+                "revision": revision,
+            }
+            entries.append(
+                {
+                    "op_id": op_id,
+                    "request_digest": request_digest,
+                    "result": result,
+                }
+            )
+            self._save_integration_ops(profile, entries)
+            return result
+
+    def _execute_integration_operation(
+        self,
+        agent_id: str,
+        profile: Path,
+        *,
+        kind: str,
+        target_id: str,
+        action: str,
+        expected_revision: int,
+        connection_id: Any,
+        trusted: Any,
+    ) -> tuple[str, int]:
+        state = self._state(profile)
+        if expected_revision == -1 and action not in {"disable", "detach"}:
+            raise ServiceError(
+                "Integration revision conflict",
+                status=409,
+                code="runtime_revision_conflict",
+            )
+
+        if kind == "catalog_mcp":
+            record = state["mcp"].get(target_id)
+            exists = isinstance(record, dict) and record.get("state") != "removed"
+            current_rev = int(record.get("revision", 1)) if exists else 0
+            self._check_expected_revision(expected_revision, exists, current_rev)
+            if action == "enable":
+                self._set_mcp_grant(profile, trusted)
+                recipe = getattr(trusted, "catalog_recipe", None)
+                recipe_rev = recipe.get("recipe_revision") if isinstance(recipe, dict) else None
+                entry = self._catalog_entry(
+                    {"catalog_id": target_id, "recipe_revision": recipe_rev},
+                    trusted,
+                    agent_id,
+                )
+                installed = self._install_catalog_under_lifecycle(
+                    agent_id, profile, entry, {}, connection_id
+                )
+                return "applied", int(installed["revision"])
+            remove_flag = action == "remove"
+            if not exists and expected_revision == -1:
+                self._detach_catalog(
+                    agent_id, profile, target_id, remove=False, kind="mcp", trusted=trusted
+                )
+                return "noop", 0
+            was_enabled = bool(record.get("enabled", False)) if isinstance(record, dict) else False
+            self._detach_catalog(
+                agent_id, profile, target_id, remove=remove_flag, kind="mcp", trusted=trusted
+            )
+            updated = self._state(profile)["mcp"].get(target_id)
+            new_rev = (
+                int(updated.get("revision", current_rev))
+                if isinstance(updated, dict)
+                else current_rev
+            )
+            if not remove_flag and not was_enabled and new_rev == current_rev:
+                return "noop", new_rev
+            return "applied", new_rev
+
+        if kind == "plugin":
+            record = state["plugins"].get(target_id)
+            artifact = profile / "plugins" / target_id
+            exists = isinstance(record, dict) or (artifact.is_dir() and not artifact.is_symlink())
+            current_rev = (
+                int(record.get("revision", 1)) if isinstance(record, dict) else (1 if exists else 0)
+            )
+            self._check_expected_revision(expected_revision, exists, current_rev)
+            if action == "enable":
+                was_enabled = self._plugin_enabled(profile, target_id)
+                self._set_plugin_enabled_under_lifecycle(agent_id, profile, target_id, True)
+                updated = self._state(profile)["plugins"].get(target_id, {})
+                new_rev = int(updated.get("revision", current_rev))
+                return ("noop" if was_enabled else "applied"), new_rev
+            if not exists:
+                return "noop", 0
+            if action == "remove":
+                self._detach_native_entry(agent_id, profile, target_id, remove=True)
+                return "applied", current_rev + 1
+            was_enabled = self._plugin_enabled(profile, target_id)
+            if not was_enabled:
+                return "noop", current_rev
+            self._detach_native_entry(agent_id, profile, target_id, remove=False)
+            updated = self._state(profile)["plugins"].get(target_id, {})
+            return "applied", int(updated.get("revision", current_rev + 1))
+
+        # kind == "custom_mcp"
+        config = self._read_profile_config(profile)
+        servers = config.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
+        custom = extension_engine._custom_mcp_servers(profile, config, state)
+        exists = target_id in custom
+        revs = state.setdefault("custom_mcp_revisions", {})
+        current_rev = int(revs.get(target_id, 1)) if exists else 0
+        self._check_expected_revision(expected_revision, exists, current_rev)
+        if action == "enable":
+            if not exists:
+                raise ServiceError("MCP server not found", status=404, code="mcp_server_not_found")
+            if extension_engine._is_mcp_enabled(custom[target_id]):
+                return "noop", current_rev
+
+            def _enable_custom(current: dict[str, Any]) -> None:
+                entry = (current.get("mcp_servers") or {}).get(target_id)
+                if isinstance(entry, dict):
+                    entry["enabled"] = True
+
+            extension_policy.update_config(
+                profile, _enable_custom, preserve_mcp=False, normalize_router=False
+            )
+            revs[target_id] = current_rev + 1
+            state["revision"] = int(state.get("revision", 1)) + 1
+            self._save(profile, state)
+            return "applied", revs[target_id]
+        if action in {"disable", "detach"}:
+            if not exists or not extension_engine._is_mcp_enabled(custom[target_id]):
+                return "noop", current_rev
+
+            def _disable_custom(current: dict[str, Any]) -> None:
+                entry = (current.get("mcp_servers") or {}).get(target_id)
+                if isinstance(entry, dict):
+                    entry["enabled"] = False
+
+            extension_policy.update_config(
+                profile, _disable_custom, preserve_mcp=False, normalize_router=False
+            )
+            revs[target_id] = current_rev + 1
+            state["revision"] = int(state.get("revision", 1)) + 1
+            self._save(profile, state)
+            return "applied", revs[target_id]
+
+        # action == "remove"
+        if not exists:
+            return "noop", current_rev
+
+        def _remove_custom(current: dict[str, Any]) -> None:
+            current_servers = current.get("mcp_servers")
+            if isinstance(current_servers, dict):
+                current_servers.pop(target_id, None)
+                if not current_servers:
+                    current.pop("mcp_servers", None)
+
+        extension_policy.update_config(
+            profile, _remove_custom, preserve_mcp=False, normalize_router=False
+        )
+        from ..integrations.extension_imports import APPROVAL_KEY
+
+        approvals = state.get(APPROVAL_KEY)
+        if isinstance(approvals, dict):
+            approvals.pop(target_id, None)
+        revs[target_id] = current_rev + 1
+        state["revision"] = int(state.get("revision", 1)) + 1
+        self._save(profile, state)
+        return "applied", revs[target_id]
+
+    @staticmethod
+    def _check_expected_revision(expected_revision: int, exists: bool, current_rev: int) -> None:
+        if expected_revision == -1:
+            return
+        if expected_revision == 0:
+            if exists:
+                raise ServiceError(
+                    "Integration revision conflict",
+                    status=409,
+                    code="runtime_revision_conflict",
+                )
+            return
+        if not exists or current_rev != expected_revision:
+            raise ServiceError(
+                "Integration revision conflict",
+                status=409,
+                code="runtime_revision_conflict",
+            )
 
     @staticmethod
     def _require_revision(record: dict[str, Any], expected: int) -> None:

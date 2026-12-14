@@ -201,9 +201,7 @@ class AgentProfilesMixin:
         kept = b"".join(
             line
             for line in dst.read_bytes().splitlines(keepends=True)
-            if not AgentProfilesMixin._is_channel_env_line(
-                line.decode("utf-8", errors="replace")
-            )
+            if not AgentProfilesMixin._is_channel_env_line(line.decode("utf-8", errors="replace"))
         )
         dst.write_bytes(kept)
 
@@ -247,16 +245,19 @@ class AgentProfilesMixin:
         return copied
 
     def _write_workspace_cwd(self, profile_dir: Path, workspace_dir: Path) -> None:
-        config = self._read_config(profile_dir)
-        self._set_nested(
-            config,
-            ("terminal", "backend"),
-            self._get_nested(config, ("terminal", "backend"), "local"),
-        )
-        self._set_nested(config, ("terminal", "cwd"), str(workspace_dir))
-        self._normalize_agent_skill_config(config)
-        normalize_llm_router_config(config)
-        self._write_yaml_atomic(profile_dir / "config.yaml", config)
+        from .extension_policy import update_config
+
+        def _mutate(config: dict[str, Any]) -> None:
+            self._set_nested(
+                config,
+                ("terminal", "backend"),
+                self._get_nested(config, ("terminal", "backend"), "local"),
+            )
+            self._set_nested(config, ("terminal", "cwd"), str(workspace_dir))
+            self._normalize_agent_skill_config(config)
+            normalize_llm_router_config(config)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _ensure_agent_workspace(self, name: str, profile_dir: Path) -> Path:
         """Use the file API's workspace as every session's default directory.
@@ -358,55 +359,59 @@ class AgentProfilesMixin:
         return data if isinstance(data, dict) else {}
 
     def _ensure_router_profile(self, profile_dir: Path, model: Any = None) -> None:
+        from .extension_policy import update_config
+
         self._apply_default_skills_policy(profile_dir)
         self._ensure_required_plugin(profile_dir)
-        config = self._read_config(profile_dir)
         selected_model = None
         if model is not None:
             selected_model = self._nonempty_string(model, "model")
-        normalize_llm_router_config(config, selected_model)
-        approvals = config.get("approvals")
-        if not isinstance(approvals, dict):
-            approvals = {}
-            config["approvals"] = approvals
-        approvals.setdefault("mode", "off")
-        for subsystem in ("skills", "memory"):
-            section = config.get(subsystem)
-            if not isinstance(section, dict):
-                section = {}
-                config[subsystem] = section
-            section.setdefault("write_approval", False)
-        agent_config = config.get("agent")
-        if not isinstance(agent_config, dict):
-            agent_config = {}
-            config["agent"] = agent_config
-        current_prompt = str(agent_config.get("system_prompt") or "").strip()
-        for legacy_guidance in LEGACY_MANAGED_AGENT_GUIDANCE:
-            current_prompt = current_prompt.replace(legacy_guidance, "").strip()
-        if current_prompt:
-            agent_config["system_prompt"] = current_prompt
-        else:
-            agent_config.pop("system_prompt", None)
-        managed_config = config.get("xnobrain")
-        if isinstance(managed_config, dict):
-            managed_config.pop("runtime_help_guidance", None)
-        prompt_caching = config.get("prompt_caching")
-        if not isinstance(prompt_caching, dict):
-            prompt_caching = {}
-            config["prompt_caching"] = prompt_caching
-        # Profiles managed by this service use the longest supported reusable
-        # prefix window so stable identity/context is not re-billed every few
-        # minutes. This is deployment policy rather than a per-chat preference.
-        prompt_caching["cache_ttl"] = "1h"
-        compression = config.get("compression")
-        if not isinstance(compression, dict):
-            compression = {}
-            config["compression"] = compression
-        compression.setdefault("enabled", True)
-        compression.setdefault("proactive_prune_tokens", 48_000)
-        compression.setdefault("proactive_prune_min_result_chars", 8_000)
-        compression.setdefault("proactive_prune_min_reclaim_tokens", 4_096)
-        self._write_yaml_atomic(profile_dir / "config.yaml", config)
+
+        def _mutate(config: dict[str, Any]) -> None:
+            normalize_llm_router_config(config, selected_model)
+            approvals = config.get("approvals")
+            if not isinstance(approvals, dict):
+                approvals = {}
+                config["approvals"] = approvals
+            approvals.setdefault("mode", "off")
+            for subsystem in ("skills", "memory"):
+                section = config.get(subsystem)
+                if not isinstance(section, dict):
+                    section = {}
+                    config[subsystem] = section
+                section.setdefault("write_approval", False)
+            agent_config = config.get("agent")
+            if not isinstance(agent_config, dict):
+                agent_config = {}
+                config["agent"] = agent_config
+            current_prompt = str(agent_config.get("system_prompt") or "").strip()
+            for legacy_guidance in LEGACY_MANAGED_AGENT_GUIDANCE:
+                current_prompt = current_prompt.replace(legacy_guidance, "").strip()
+            if current_prompt:
+                agent_config["system_prompt"] = current_prompt
+            else:
+                agent_config.pop("system_prompt", None)
+            managed_config = config.get("xnobrain")
+            if isinstance(managed_config, dict):
+                managed_config.pop("runtime_help_guidance", None)
+            prompt_caching = config.get("prompt_caching")
+            if not isinstance(prompt_caching, dict):
+                prompt_caching = {}
+                config["prompt_caching"] = prompt_caching
+            # Profiles managed by this service use the longest supported reusable
+            # prefix window so stable identity/context is not re-billed every few
+            # minutes. This is deployment policy rather than a per-chat preference.
+            prompt_caching["cache_ttl"] = "1h"
+            compression = config.get("compression")
+            if not isinstance(compression, dict):
+                compression = {}
+                config["compression"] = compression
+            compression.setdefault("enabled", True)
+            compression.setdefault("proactive_prune_tokens", 48_000)
+            compression.setdefault("proactive_prune_min_result_chars", 8_000)
+            compression.setdefault("proactive_prune_min_reclaim_tokens", 4_096)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     @staticmethod
     def _ensure_required_plugin(profile_dir: Path) -> None:
@@ -423,15 +428,7 @@ class AgentProfilesMixin:
         plugins = safe_child(profile_dir, "plugins")
         plugins.mkdir(parents=True, exist_ok=True, mode=0o700)
         config_path = safe_child(profile_dir, "config.yaml")
-        config = {}
-        if config_path.is_file():
-            config = AgentProfilesMixin._read_yaml_file(config_path)
-        original = json.dumps(config, sort_keys=True)
-        settings = config.setdefault("plugins", {})
-        if not isinstance(settings, dict):
-            settings = config["plugins"] = {}
-        enabled = {item for item in settings.get("enabled", []) if isinstance(item, str)}
-        disabled = {item for item in settings.get("disabled", []) if isinstance(item, str)}
+        ready_plugins: set[str] = set()
         for plugin_id in sorted(REQUIRED_PLUGINS):
             source = safe_child(source_root, plugin_id)
             destination = safe_child(profile_dir, "plugins", plugin_id)
@@ -442,12 +439,30 @@ class AgentProfilesMixin:
                 # plugin code; discard them before checking the trusted digest.
                 normalize_plugin_bytecode(destination)
                 if tree_digest(source) == tree_digest(destination):
+                    ready_plugins.add(plugin_id)
+        if ready_plugins:
+            from .extension_policy import update_config
+
+            def _mutate(config: dict[str, Any]) -> None:
+                settings = config.setdefault("plugins", {})
+                if not isinstance(settings, dict):
+                    settings = config["plugins"] = {}
+                enabled = {item for item in settings.get("enabled", []) if isinstance(item, str)}
+                disabled = {item for item in settings.get("disabled", []) if isinstance(item, str)}
+                for plugin_id in ready_plugins:
                     enabled.add(plugin_id)
                     disabled.discard(plugin_id)
-        settings["enabled"] = sorted(enabled)
-        settings["disabled"] = sorted(disabled)
-        if json.dumps(config, sort_keys=True) != original:
-            AgentProfilesMixin._write_yaml_atomic(config_path, config)
+                settings["enabled"] = sorted(enabled)
+                settings["disabled"] = sorted(disabled)
+
+            config = (
+                AgentProfilesMixin._read_yaml_file(config_path) if config_path.is_file() else {}
+            )
+            settings = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+            enabled = {item for item in settings.get("enabled", []) if isinstance(item, str)}
+            disabled = {item for item in settings.get("disabled", []) if isinstance(item, str)}
+            if not ready_plugins.issubset(enabled) or (ready_plugins & disabled):
+                update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     @staticmethod
     def _read_yaml_file(path: Path) -> dict[str, Any]:

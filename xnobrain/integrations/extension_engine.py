@@ -147,25 +147,9 @@ def _profile_secret_context(profile: Path):
 
 
 def _write_config(profile: Path, config: dict[str, Any]) -> None:
-    from .llm_router_support import normalize_llm_router_config
+    from .extension_policy import update_config
 
-    normalize_llm_router_config(config)
-    path = safe_child(profile, "config.yaml")
-    fd, temporary = tempfile.mkstemp(prefix=".extension-config-", dir=profile)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            yaml.safe_dump(config, stream, sort_keys=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        directory = os.open(profile, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    update_config(profile, lambda _current: config, preserve_mcp=True)
 
 
 def plugin_inventory(profile: Path) -> list[dict[str, Any]]:
@@ -1072,7 +1056,11 @@ def active_catalog_servers(config: dict[str, Any], state: dict[str, Any]) -> dic
         fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
     active = {}
     for catalog_id, record in (state.get("mcp") or {}).items():
-        if not isinstance(record, dict) or record.get("enabled", True) is not True:
+        if (
+            not isinstance(record, dict)
+            or record.get("state") in {"disabled", "removed"}
+            or record.get("enabled", True) is not True
+        ):
             continue
         name = catalog_server_name(catalog_id, record, servers)
         entry = servers.get(name)
@@ -1097,6 +1085,8 @@ def mcp_status(profile: Path) -> list[dict[str, Any]]:
     live = profile_mcp_status(profile, generation) if _GENERATION.fullmatch(generation) else {}
     rows = []
     for catalog_id, record in state["mcp"].items():
+        if not isinstance(record, dict) or record.get("state") == "removed":
+            continue
         name = catalog_server_name(catalog_id, record, servers)
         server = servers.get(name)
         configured = isinstance(server, dict)
@@ -1229,13 +1219,21 @@ def _valid_control_proxy(server: Any) -> bool:
         return False
 
 
-def refresh_profile_mcp(profile: Path) -> None:
-    """Reconcile this profile's MCP connections before constructing an agent.
+def _is_mcp_enabled(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    enabled = entry.get("enabled", True)
+    if isinstance(enabled, bool):
+        return enabled
+    if isinstance(enabled, str):
+        return enabled.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(enabled)
 
-    Catalog servers, the profile's own ``mcp_servers`` and MCP servers of
-    enabled portable plugins all run through the profile-scoped adapter, so
-    native turns never share MCP registrations across profiles.
-    """
+
+def _effective_mcp_parts(
+    profile: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    """Compute the single authoritative runnable MCP server sets for ``profile``."""
     config = read_config(profile)
     state = load_state(profile)
     servers = active_catalog_servers(config, state)
@@ -1243,7 +1241,8 @@ def refresh_profile_mcp(profile: Path) -> None:
     custom = {
         name: server
         for name, server in custom.items()
-        if not (is_control_proxy(server) and not _valid_control_proxy(server))
+        if _is_mcp_enabled(server)
+        and not (is_control_proxy(server) and not _valid_control_proxy(server))
     }
     plugin_servers = _portable_plugin_mcp_servers(profile)
     plugin_state = state.get("plugins") or {}
@@ -1287,6 +1286,66 @@ def refresh_profile_mcp(profile: Path) -> None:
     # Organization workspaces run XNO-hosted servers without a catalog install.
     platform = organization_platform_servers()
     generation = str(state.get("profile_generation") or "")
+    return servers, custom, plugin_servers, platform, generation
+
+
+def effective_mcp_servers(profile: Path) -> dict[str, dict[str, Any]]:
+    """Return the single runnable MCP server map for chat, Team Test, and workers."""
+    import copy
+
+    servers, custom, plugin_servers, platform, _generation = _effective_mcp_parts(Path(profile))
+    merged: dict[str, dict[str, Any]] = {}
+    for source in (platform, servers, plugin_servers, custom):
+        for name, entry in source.items():
+            if isinstance(name, str) and isinstance(entry, dict):
+                merged[name] = copy.deepcopy(entry)
+    return merged
+
+
+def install_worker_mcp_policy() -> None:
+    """Enforce ``XNOBRAIN_EFFECTIVE_MCP_SERVERS`` in worker subprocesses.
+
+    A worker without a valid effective MCP list runs no custom MCP servers
+    (never falling back to raw ``config.yaml`` ``mcp_servers``).
+    """
+    from tools import mcp_tool
+
+    def _load_effective_mcp_config() -> dict[str, dict[str, Any]]:
+        if os.environ.get("HERMES_SAFE_MODE", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return {}
+        raw = os.environ.get("XNOBRAIN_EFFECTIVE_MCP_SERVERS", "")
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        try:
+            from hermes_cli.env_loader import load_hermes_dotenv
+
+            load_hermes_dotenv()
+        except Exception:
+            pass
+        safe_servers: dict[str, dict[str, Any]] = {}
+        for name, cfg in mcp_tool._filter_suspicious_mcp_servers(parsed).items():
+            interpolated = mcp_tool._interpolate_env_vars(cfg)
+            if isinstance(interpolated, dict):
+                safe_servers[name] = interpolated
+        return safe_servers
+
+    mcp_tool._load_mcp_config = _load_effective_mcp_config
+
+
+def refresh_profile_mcp(profile: Path) -> None:
+    """Reconcile this profile's MCP connections before constructing an agent.
+
+    Catalog servers, the profile's own ``mcp_servers`` and MCP servers of
+    enabled portable plugins all run through the profile-scoped adapter, so
+    native turns never share MCP registrations across profiles.
+    """
+    servers, custom, plugin_servers, platform, generation = _effective_mcp_parts(profile)
     if not servers and not custom and not plugin_servers and not platform and not generation:
         return
     from .managed_mcp import ensure_profile_generation, sync_profile_mcp
@@ -1295,7 +1354,6 @@ def refresh_profile_mcp(profile: Path) -> None:
         if servers:
             fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
         generation = ensure_profile_generation(profile)
-    # An installed server of the same name keeps its own declaration.
     servers = {**platform, **servers}
 
     with profile_context(profile), _profile_secret_context(profile):

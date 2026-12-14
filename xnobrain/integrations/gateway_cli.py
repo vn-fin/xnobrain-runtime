@@ -278,9 +278,7 @@ def install_gateway_group_approval() -> None:
             if profile_home is not None and _group_is_approved(profile_home, platform, group_id):
                 # Open group access admits every group without writing it, so
                 # remember the ones actually seen for the dashboard.
-                _record_open_group_seen(
-                    profile_home, platform, group_id, _seen_group_name(source)
-                )
+                _record_open_group_seen(profile_home, platform, group_id, _seen_group_name(source))
                 return True
             if profile_home is not None and group_id:
                 _report_group_seen(runner, source, profile_home, group_id)
@@ -510,9 +508,7 @@ _GATEWAY_CREDENTIAL_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 _GATEWAY_CREDENTIAL_RETRY_BUDGET_SECONDS = 19.0
 
 
-def sync_gateway_channel_credentials(
-    *, migrate: bool = False, retry: bool = False
-) -> dict:
+def sync_gateway_channel_credentials(*, migrate: bool = False, retry: bool = False) -> dict:
     """Fetch Control credentials and expose root-profile values to Hermes.
 
     Runs before Hermes loads gateway config or creates platform adapters. When
@@ -801,9 +797,7 @@ def install_gateway_session_profile_isolation() -> None:
     try:
         from gateway import session as gateway_session
     except Exception:
-        _LOGGER.warning(
-            "gateway session profile isolation unavailable: gateway import failed"
-        )
+        _LOGGER.warning("gateway session profile isolation unavailable: gateway import failed")
         return
     store = getattr(gateway_session, "SessionStore", None)
     original = getattr(store, "_recovered_row_allowed_for_active_profile", None)
@@ -833,13 +827,9 @@ def install_gateway_session_profile_isolation() -> None:
         recovered_key = str(recovered.get("session_key") or "")
         if recovered_key == requested_session_key:
             return True
-        requested_profile = _gateway_session_key_profile(
-            store_instance, requested_session_key
-        )
+        requested_profile = _gateway_session_key_profile(store_instance, requested_session_key)
         recovered_profile = (
-            _gateway_session_key_profile(store_instance, recovered_key)
-            if recovered_key
-            else None
+            _gateway_session_key_profile(store_instance, recovered_key) if recovered_key else None
         )
         if recovered_profile is None:
             # Legacy rows carry no profile namespace; they belong to main only.
@@ -848,9 +838,7 @@ def install_gateway_session_profile_isolation() -> None:
 
     recovered_row_allowed_for_active_profile._xnobrain_profile_isolation = True
     recovered_row_allowed_for_active_profile._xnobrain_original = original
-    store._recovered_row_allowed_for_active_profile = (
-        recovered_row_allowed_for_active_profile
-    )
+    store._recovered_row_allowed_for_active_profile = recovered_row_allowed_for_active_profile
 
 
 def _env_enabled(name: str) -> bool:
@@ -1057,7 +1045,9 @@ def _wrap_zalo_bot_open_access(adapter_class) -> None:
                 home = self._resolve_state_home()
             except Exception:
                 home = None
-            return home is not None and _group_is_approved(Path(home), "zalo_bot", str(chat_id or ""))
+            return home is not None and _group_is_approved(
+                Path(home), "zalo_bot", str(chat_id or "")
+            )
 
         adapter_class._group_is_approved = group_is_approved
     adapter_class._xnobrain_open_access_wrapper = True
@@ -1282,9 +1272,7 @@ def _group_limit(value) -> int:
     return limit
 
 
-def _read_group_state(
-    profile_home: Path, platform: str
-) -> tuple[frozenset[str], int, str]:
+def _read_group_state(profile_home: Path, platform: str) -> tuple[frozenset[str], int, str]:
     """Return (approved group IDs, daily limit, group access) for one platform.
 
     The cache is keyed by file path and platform, so a ``zalo_bot`` entry never
@@ -1822,11 +1810,13 @@ def main():
         from hermes_cli.main import main as native_main
         from hermes_cli.plugins import get_plugin_manager
 
+        from .extension_engine import install_worker_mcp_policy
         from .plugin_registration_policy import bootstrap, enforce
 
         # Install policy before any gateway/import path can discover plugins.
         manager = get_plugin_manager()
         bootstrap(manager)
+        install_worker_mcp_policy()
 
         # Applied before config load so the gateway's own startup scope and
         # every multiplexed per-turn scope see the workspace Router key.

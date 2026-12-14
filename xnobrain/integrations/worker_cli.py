@@ -84,10 +84,12 @@ def main():
     from hermes_cli.main import main as native_main
     from hermes_cli.plugins import get_plugin_manager
 
+    from .extension_engine import install_worker_mcp_policy
     from .plugin_registration_policy import bootstrap, enforce
 
     manager = get_plugin_manager()
     bootstrap(manager)
+    install_worker_mcp_policy()
     from .code_tools import install_code_tools
 
     install_code_tools()
