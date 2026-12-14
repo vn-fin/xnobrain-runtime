@@ -175,6 +175,33 @@ def lifecycle_gate(root: Path, agent: str):
             release(descriptor)
 
 
+@contextmanager
+def config_gate(root: Path, agent: str):
+    """Serialize config writes without requiring the agent to be idle.
+
+    The shared lease keeps lifecycle writers out, and the config lock orders
+    writers that share it, so a chat turn can write while it holds its lease.
+    A thread that already owns the exclusive gate needs neither lock.
+    """
+    key = (os.getpid(), str(root.resolve()), _identifier(agent))
+    if key in (getattr(_EXCLUSIVE, "held", None) or ()):
+        yield
+        return
+    from .runtime_update_gate import WorkspaceActivity
+
+    name = execution_name(agent)
+    with WorkspaceActivity(root):
+        lease = acquire(root, name, shared=True, timeout=2)
+        try:
+            lock = acquire(root, name.replace("-execution-", "-config-"), shared=False, timeout=5)
+            try:
+                yield
+            finally:
+                release(lock)
+        finally:
+            release(lease)
+
+
 def execution_active(root: Path, agent: str) -> bool:
     try:
         descriptor = acquire(root, execution_name(agent), shared=False)

@@ -18,6 +18,7 @@ from tools import mcp_tool
 from xnobrain.integrations import managed_mcp
 from xnobrain.integrations.extension_engine import profile_context
 from xnobrain.integrations.extension_policy import load_state, save_state
+from xnobrain.integrations.hermes_support import AgentAPIError
 
 
 class _FixtureSession:
@@ -533,7 +534,7 @@ class ManagedMCPTests(unittest.TestCase):
             self.assertEqual(len(starts), 1)
             self.assertIs(managed_mcp._MANAGED_TASKS[key], reconnecting)
 
-    def test_api_key_catalog_failure_still_raises(self):
+    def test_api_key_catalog_failure_does_not_fail_the_turn(self):
         profile = self.profiles[0]
         generation = self.generations[0]
         catalog = {
@@ -550,8 +551,9 @@ class ManagedMCPTests(unittest.TestCase):
                 managed_mcp.ManagedMCPServerTask, "start", side_effect=ConnectionError("down")
             ),
         ):
-            with self.assertRaises(ConnectionError):
-                managed_mcp.sync_profile_mcp(profile, generation, catalog)
+            self.assertEqual(
+                managed_mcp.sync_profile_mcp(profile, generation, catalog), {"connected": []}
+            )
 
     def _custom_patches(self, sessions, starts, down_hosts=()):
         """Patch transport so fixture servers answer with the profile token."""
@@ -693,17 +695,66 @@ class ManagedMCPTests(unittest.TestCase):
             self.assertEqual([host for _, host in starts].count("down.example.test"), 2)
             self.assertEqual(self._call_installed(profile), ["token-a@ok.test"])
 
-    def test_catalog_server_failure_still_fails_closed(self):
+    def test_unreachable_catalog_server_does_not_fail_the_turn(self):
         sessions, starts = {}, []
+        profile, generation = self.profiles[0], self.generations[0]
+        catalog = {"docs": self._server("down.example.test"), "ok": self._server("ok.test")}
+        with self._custom_patches(sessions, starts, down_hosts={"down.example.test"}):
+            for _ in range(2):
+                self.assertEqual(
+                    managed_mcp.sync_profile_mcp(profile, generation, catalog),
+                    {"connected": ["ok"]},
+                )
+            # Inside the cooldown the dead server is not contacted again.
+            self.assertEqual([host for _, host in starts].count("down.example.test"), 1)
+            self.assertEqual(self._call_installed(profile), ["token-a@ok.test"])
+
+    def test_offline_runtime_skips_servers_and_recovers(self):
+        sessions, starts = {}, []
+        profile, generation = self.profiles[0], self.generations[0]
+        catalog = {"docs": self._server("docs.example.test")}
+        custom = {"mine": self._server("mine.example.test")}
+        lookups, clock, offline = [], [1000.0], [True]
+
+        def resolve(url):
+            lookups.append(url)
+            if offline[0]:
+                raise AgentAPIError("no DNS", code="dependency_unavailable", status=503)
+            return "host", "203.0.113.10"
+
         with (
-            self._custom_patches(sessions, starts, down_hosts={"down.example.test"}),
-            self.assertRaises(ConnectionError),
+            self._custom_patches(sessions, starts),
+            patch.object(managed_mcp, "public_https", new=resolve),
+            patch.object(managed_mcp.time, "monotonic", side_effect=lambda: clock[0]),
         ):
-            managed_mcp.sync_profile_mcp(
-                self.profiles[0],
-                self.generations[0],
-                {"docs": self._server("down.example.test")},
+            for _ in range(2):
+                self.assertEqual(
+                    managed_mcp.sync_profile_mcp(profile, generation, catalog, custom),
+                    {"connected": []},
+                )
+            self.assertEqual(len(lookups), 2)
+            self.assertEqual(
+                managed_mcp.profile_custom_mcp_status(profile, generation),
+                {"mine": "unavailable"},
             )
+
+            offline[0] = False
+            clock[0] += managed_mcp._RETRY_BASE_SECONDS + 1
+            result = managed_mcp.sync_profile_mcp(profile, generation, catalog, custom)
+            self.assertEqual(sorted(result["connected"]), ["custom:mine", "docs"])
+
+    def test_catalog_endpoint_refused_by_policy_still_fails_closed(self):
+        sessions, starts = {}, []
+        refused = AgentAPIError("private address", code="invalid_source", status=422)
+        catalog = {"docs": self._server("docs.example.test")}
+        for target in ("public_https", "_start_task"):
+            with (
+                self.subTest(target),
+                self._custom_patches(sessions, starts),
+                patch.object(managed_mcp, target, side_effect=refused),
+                self.assertRaises(AgentAPIError),
+            ):
+                managed_mcp.sync_profile_mcp(self.profiles[0], self.generations[0], catalog)
 
     def test_disabled_custom_server_is_stopped_until_reenabled(self):
         sessions, starts = {}, []

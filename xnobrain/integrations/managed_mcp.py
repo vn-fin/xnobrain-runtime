@@ -31,6 +31,7 @@ from tools.mcp_tool import MCPServerTask
 from .control_mcp import is_control_proxy, proxy_url
 from .extension_engine import profile_context, public_https
 from .extension_policy import load_state, profile_lifecycle_gate, save_state
+from .hermes_support import AgentAPIError
 
 _LOGGER = logging.getLogger(__name__)
 _GENERATION = re.compile(r"^[a-f0-9]{32}$")
@@ -805,6 +806,35 @@ def _stop_task(task: ManagedMCPServerTask) -> None:
         _remove_task(task)
 
 
+def _is_unresolved(error: Exception) -> bool:
+    """Return whether the endpoint's DNS lookup failed, rather than its policy check."""
+    return isinstance(error, AgentAPIError) and error.code == "dependency_unavailable"
+
+
+def _resolution_cooling_down(key: tuple[str, str, str], source: str) -> bool:
+    entry = _CUSTOM_STATUS.get(key) or {}
+    return (
+        bool(entry.get("unresolved"))
+        and entry.get("source") == source
+        and entry.get("retry_after", 0.0) > time.monotonic()
+    )
+
+
+def _mark_unresolved(key: tuple[str, str, str], source: str) -> None:
+    previous = _CUSTOM_STATUS.get(key) or {}
+    same = previous.get("unresolved") and previous.get("source") == source
+    failures = (int(previous.get("failures", 0)) if same else 0) + 1
+    delay = min(_RETRY_BASE_SECONDS * 2 ** (failures - 1), _RETRY_MAX_SECONDS)
+    _CUSTOM_STATUS[key] = {
+        "status": "unavailable",
+        "unresolved": True,
+        "source": source,
+        "failures": failures,
+        "retry_after": time.monotonic() + delay,
+    }
+    _LOGGER.warning("MCP server %r could not be resolved; retrying in %ds", key[2], int(delay))
+
+
 def sync_profile_mcp(
     profile: Path,
     generation: str,
@@ -814,11 +844,11 @@ def sync_profile_mcp(
 ) -> dict[str, Any]:
     """Connect/update this profile generation's MCP servers.
 
-    Catalog servers in ``managed_servers`` fail closed: an invalid or
-    unreachable one raises. Profile-defined ``custom_servers`` and the
-    ``plugin_servers`` of enabled portable plugins are optional: each invalid
-    one is skipped as ``rejected`` and each unreachable one as ``unavailable``
-    with a retry cooldown, so one bad server never blocks a turn. Plugin
+    An invalid catalog server in ``managed_servers`` raises. Profile-defined
+    ``custom_servers`` and the ``plugin_servers`` of enabled portable plugins
+    are optional: each invalid one is skipped as ``rejected``. An unreachable
+    server from any source is skipped as ``unavailable`` with a retry
+    cooldown, so lost network access never blocks a turn. Plugin
     servers never get secret placeholders resolved. All sources share one
     desired set because stale tasks in the profile scope are stopped.
     """
@@ -850,19 +880,22 @@ def sync_profile_mcp(
                 continue
             key = _task_key(scope, generation, logical_name)
             sources[key] = _source_digest(raw_config)
+            if _resolution_cooling_down(key, sources[key]):
+                rejected.add(key)
+                continue
             try:
                 resolved = _accepted_config(profile, generation, logical_name, raw_config)
-            except Exception:
-                proxied = is_control_proxy(raw_config)
-                if not proxied:
+            except Exception as error:
+                if _is_unresolved(error):
+                    _mark_unresolved(key, sources[key])
+                elif is_control_proxy(raw_config):
+                    _CUSTOM_STATUS[key] = {"status": "unavailable"}
+                else:
                     raise
-                _CUSTOM_STATUS[key] = {"status": "unavailable"}
                 rejected.add(key)
                 continue
             desired[key] = (_config_digest(resolved), resolved)
-            proxied = is_control_proxy(raw_config)
-            if proxied:
-                optional.add(key)
+            optional.add(key)
         optional_sources = (
             (CUSTOM_PREFIX, custom_servers, True),
             (PLUGIN_PREFIX, plugin_servers, False),
@@ -878,6 +911,9 @@ def sync_profile_mcp(
                 logical_name = prefix + name
                 key = _task_key(scope, generation, logical_name)
                 sources[key] = _source_digest(raw_config)
+                if _resolution_cooling_down(key, sources[key]):
+                    rejected.add(key)
+                    continue
                 try:
                     resolved = _accepted_config(
                         profile,
@@ -887,13 +923,16 @@ def sync_profile_mcp(
                         interpolate=interpolate,
                         stdio=prefix == CUSTOM_PREFIX,
                     )
-                except Exception:
+                except Exception as error:
+                    rejected.add(key)
+                    if _is_unresolved(error):
+                        _mark_unresolved(key, sources[key])
+                        continue
                     proxied = is_control_proxy(raw_config)
                     _CUSTOM_STATUS[key] = {
                         "status": "needs_sign_in" if proxied else "rejected",
                         "source": sources[key],
                     }
-                    rejected.add(key)
                     _LOGGER.warning("MCP server %r was rejected for native turns", logical_name)
                     continue
                 desired[key] = (_config_digest(resolved), resolved)
@@ -944,7 +983,12 @@ def sync_profile_mcp(
                             _start_task(task, config)
                     except Exception as error:
                         _MANAGED_TASKS.pop(key, None)
-                        if key not in optional:
+                        if (
+                            key[2] in managed_servers
+                            and isinstance(error, AgentAPIError)
+                            and not _is_unresolved(error)
+                        ):
+                            # A catalog endpoint the network policy refuses.
                             raise
                         failures = (
                             int(previous.get("failures", 0))
@@ -1150,6 +1194,7 @@ def disconnect_profile_mcp(
             if selected is not None and key[2] not in selected:
                 continue
             _MANAGED_TASKS.pop(key, None)
+            _CUSTOM_STATUS.pop(key, None)
             _stop_task(task)
     if selected is None:
         with _STDERR_LOCK:

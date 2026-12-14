@@ -112,23 +112,35 @@ def save_state(profile: Path, state: dict[str, Any]) -> None:
     atomic_json(state_root(profile) / "state.json", state)
 
 
-def profile_lifecycle_gate(profile: Path):
-    """Return the lifecycle gate that guards this profile's extension state.
+def _lock_root(profile: Path) -> Path:
+    """Return the directory that holds this profile's coordination locks.
 
     Repository writers lock ``DATA_DIR``; Runtime exports it in every packaged
     environment. A bare profile path keeps source tests self-contained.
     """
-    from ..repositories.custom_page_locks import lifecycle_gate
-
-    profile = Path(profile)
     configured = os.environ.get("DATA_DIR", "").strip()
     configured_path = Path(configured) if configured else None
-    root = (
+    return (
         configured_path
         if configured_path is not None and configured_path.is_dir()
         else profile.parent
     )
-    return lifecycle_gate(root, profile.name)
+
+
+def profile_lifecycle_gate(profile: Path):
+    """Return the exclusive gate that guards this profile's extension state."""
+    from ..repositories.custom_page_locks import lifecycle_gate
+
+    profile = Path(profile)
+    return lifecycle_gate(_lock_root(profile), profile.name)
+
+
+def profile_config_gate(profile: Path):
+    """Return the gate for config writes that leave MCP entries unchanged."""
+    from ..repositories.custom_page_locks import config_gate
+
+    profile = Path(profile)
+    return config_gate(_lock_root(profile), profile.name)
 
 
 def hook_digest(event: str, command: str, matcher: str | None, timeout: int) -> str:
@@ -661,10 +673,16 @@ def update_config(
     normalize_router: bool = True,
     mode: int = 0o600,
 ) -> dict[str, Any]:
-    """Read-modify-write ``config.yaml`` under the profile lifecycle lock."""
+    """Read-modify-write ``config.yaml`` under the lock its change needs.
+
+    A write that may change MCP entries needs the exclusive lifecycle gate. Any
+    other write keeps the stored MCP entries, so it also has to work inside a
+    chat turn, which already holds the shared execution lease.
+    """
     profile = Path(profile)
     profile.mkdir(parents=True, exist_ok=True)
-    with profile_lifecycle_gate(profile):
+    gate = profile_config_gate if preserve_mcp else profile_lifecycle_gate
+    with gate(profile):
         current = read_config(profile)
         draft = copy.deepcopy(current)
         result = mutator(draft)
