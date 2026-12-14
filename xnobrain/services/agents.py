@@ -12,9 +12,9 @@ import re
 import time
 import unicodedata
 import uuid
-from datetime import timedelta
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
@@ -37,26 +37,10 @@ from ..defaults import (
     LEGACY_BRAIN_TOOLSET,
     is_brain_skill,
 )
-from ..integrations import AgentAPIError, ConfigAPIError, LLMRouterAPIError
 from ..repositories import StoreError
-from .base import ServiceError, iso, utc_now
-from .constants import (
-    API_KEY_PROVIDERS,
-    DEFAULT_TEAM_COORDINATOR_PROMPT,
-    DEFAULT_TEAM_SYNTHESIS_PROMPT,
-    EVERY_SCHEDULE,
-    FREE_MODEL_PROVIDERS,
-    NO_AUTH_PROVIDERS,
-    OPENAI_COMPATIBLE_PROVIDER_DEFINITIONS,
-    PROVIDER_DEFINITIONS,
-    SAFE_TOOLSETS,
-    SUPPORTED_PROVIDERS,
-)
-from .cron import CronServiceError
+from .base import ServiceError, iso
 from .helpers import cached_method
 from .storage_budget import require_storage_growth
-from .workspace_preview import WorkspacePreview, WorkspacePreviewError
-from .workspace_upload import WorkspaceUploadError
 
 AGENT_ACTIVITY_KANBAN_TTL_SECONDS = 10.0
 _BRAIN_INTEGRATIONS_SKILL_ROOT = (
@@ -363,7 +347,7 @@ class AgentsServiceMixin:
             if not isinstance(model, dict):
                 model = {}
                 config["model"] = model
-            model["default"] = DEFAULT_PROFILE_MODEL
+            model.setdefault("default", DEFAULT_PROFILE_MODEL)
             xnobrain_config[BRAIN_MODEL_DEFAULT_MARKER] = True
             changed = True
         if not bool(xnobrain_config.get(BRAIN_APPROVAL_DEFAULT_MARKER)):
@@ -434,13 +418,28 @@ class AgentsServiceMixin:
                         "agent ownership is unavailable", status=403, code="permission_denied"
                     )
         raw, status = self.agents.create_agent(payload)
-        if status == 201 and getattr(trusted_context, "subject", ""):
-            from ..services.portability import PortabilityService
+        if status == 201:
+            created_profile = self.repository.profile_path(raw["name"])
+            metadata_path = created_profile / "agent.json"
+            with self.repository._lock:
+                meta = {}
+                if metadata_path.is_file():
+                    try:
+                        loaded_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_meta, Mapping):
+                            meta = dict(loaded_meta)
+                    except (OSError, json.JSONDecodeError):
+                        meta = {}
+                if not meta.get("profile_instance_id"):
+                    meta["profile_instance_id"] = uuid.uuid4().hex
+                    self.repository.atomic_json(metadata_path, meta)
+            if getattr(trusted_context, "subject", ""):
+                from ..services.portability import PortabilityService
 
-            self.repository.atomic_json(
-                self.repository.profile_path(raw["name"]) / ".community-profile-owner.json",
-                PortabilityService.owner_record(trusted_context),
-            )
+                self.repository.atomic_json(
+                    created_profile / ".community-profile-owner.json",
+                    PortabilityService.owner_record(trusted_context),
+                )
         self._cache.invalidate("agents")
         return self._agent_dto(raw)
 
@@ -495,31 +494,178 @@ class AgentsServiceMixin:
             "created_at": time.time(),
         }
 
+    def _validate_agent_config_patch(self, config_body: Mapping[str, Any]) -> dict[str, Any]:
+        translated = dict(config_body)
+        if "reasoning_effort" in translated:
+            translated["effort"] = translated.pop("reasoning_effort")
+        if translated.get("effort") == "ultra":
+            raise ServiceError(
+                "ultra reasoning is unavailable",
+                status=422,
+                code="unsupported_reasoning_effort",
+            )
+        return translated
+
     def update_agent_metadata(self, agent_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        profile = self._agent_profile_path(agent_id)
-        metadata_path = profile / "agent.json"
-        current = {}
-        if metadata_path.is_file():
-            current = json.loads(metadata_path.read_text(encoding="utf-8"))
-        for key in ("display_name", "title", "description"):
-            if key in body:
-                current[key] = str(body[key] or "").strip()
-        if "display_name" in body:
-            current["title"] = current["display_name"]
-        elif "title" in body:
-            current["display_name"] = current["title"]
-        current["updated_at"] = time.time()
-        self.repository.atomic_json(metadata_path, current)
-        self.agents.update_profile_registry(
-            agent_id,
-            display_name=str(current.get("display_name") or current.get("title") or ""),
-            description=str(current.get("description") or ""),
+        from contextlib import nullcontext
+
+        from ..repositories.custom_page_locks import lifecycle_gate
+
+        config_patch = body.get("config")
+        if config_patch is not None:
+            if not isinstance(config_patch, Mapping):
+                raise ServiceError(
+                    "config must be an object",
+                    status=422,
+                    code="invalid_agent_config",
+                )
+            self._validate_agent_config_patch(config_patch)
+
+        gate = (
+            nullcontext()
+            if self._is_brain(agent_id)
+            else lifecycle_gate(self.repository.data_dir, agent_id)
         )
-        self._cache.invalidate("agents")
-        return self.get_agent(agent_id)
+        with gate:
+            profile = self._agent_profile_path(agent_id)
+            if profile.is_symlink() or not profile.is_dir():
+                raise StoreError("agent not found", status=404, code="not_found")
+            metadata_path = profile / "agent.json"
+            instructions_path = profile / "workspace" / "AGENTS.md"
+            soul_path = profile / "SOUL.md"
+            config_path = profile / "config.yaml"
+
+            with self.repository._lock:
+                current: dict[str, Any] = {}
+                if metadata_path.is_file():
+                    current = json.loads(metadata_path.read_text(encoding="utf-8"))
+                current_revision = max(1, int(current.get("revision") or 1))
+                expected_rev = body.get("expected_revision")
+                if expected_rev is None:
+                    expected_rev = body.get("revision")
+                if expected_rev is not None:
+                    if int(expected_rev) != current_revision:
+                        raise ServiceError(
+                            "agent revision conflict",
+                            status=409,
+                            code="agent_revision_conflict",
+                        )
+
+                backups: dict[Path, bytes | None] = {
+                    path: (path.read_bytes() if path.is_file() else None)
+                    for path in (metadata_path, instructions_path, soul_path, config_path)
+                }
+                next_meta = dict(current)
+                if "name" in body and body["name"] is not None and body.get("display_name") is None:
+                    next_meta["display_name"] = str(body["name"] or "").strip()
+                    next_meta["title"] = next_meta["display_name"]
+                for key in ("display_name", "title", "description"):
+                    if key in body and body[key] is not None:
+                        next_meta[key] = str(body[key] or "").strip()
+                if "display_name" in body and body["display_name"] is not None:
+                    next_meta["title"] = next_meta["display_name"]
+                elif "title" in body and body["title"] is not None:
+                    next_meta["display_name"] = next_meta["title"]
+                prev_test_status = str(next_meta.get("test_status") or "untested")
+                next_meta["revision"] = current_revision + 1
+                next_meta["test_status"] = (
+                    "stale" if prev_test_status in {"passed", "failed", "running"} else "untested"
+                )
+                next_meta["updated_at"] = time.time()
+
+                try:
+                    # Apply config first so invalid config keys/values fail before any
+                    # other profile file is mutated, and rollback all files on any error.
+                    if isinstance(config_patch, Mapping) and config_patch:
+                        self.update_agent_config(agent_id, config_patch)
+                    if "instructions" in body and body["instructions"] is not None:
+                        workspace = profile / "workspace"
+                        workspace.mkdir(parents=True, exist_ok=True)
+                        if backups[instructions_path] is not None:
+                            self._snapshot_agent(
+                                agent_id,
+                                "memory",
+                                "agents-instructions",
+                                backups[instructions_path],
+                            )
+                        self.repository.atomic_write(
+                            instructions_path,
+                            str(body["instructions"]).encode("utf-8"),
+                            mode=0o640,
+                        )
+                    if "soul" in body and body["soul"] is not None:
+                        if backups[soul_path] is not None:
+                            self._snapshot_agent(agent_id, "memory", "soul", backups[soul_path])
+                        self.repository.atomic_write(
+                            soul_path,
+                            str(body["soul"]).encode("utf-8"),
+                            mode=0o640,
+                        )
+                    self.repository.atomic_json(metadata_path, next_meta)
+                except Exception:
+                    for path, original_bytes in backups.items():
+                        try:
+                            if original_bytes is None:
+                                if path.exists() and not path.is_symlink():
+                                    path.unlink()
+                            else:
+                                path.parent.mkdir(parents=True, exist_ok=True)
+                                self.repository.atomic_write(path, original_bytes, mode=0o640)
+                        except OSError:
+                            logging.getLogger(__name__).warning(
+                                "Failed to restore profile file during metadata rollback"
+                            )
+                    self._cache.invalidate("agents")
+                    raise
+                current = next_meta
+            self.agents.update_profile_registry(
+                agent_id,
+                display_name=str(current.get("display_name") or current.get("title") or ""),
+                description=str(current.get("description") or ""),
+            )
+            self._cache.invalidate("agents")
+            detail = self.get_agent(agent_id)
+            return {
+                **detail,
+                "agent_id": detail["id"],
+                "name": detail["display_name"],
+                "updated_at": iso(),
+            }
+
+    def verify_agent_revision(
+        self,
+        agent_id: str,
+        expected_revision: int | None,
+    ) -> None:
+        if expected_revision is None:
+            return
+        raw_profile = self.repository.profiles_root / self.repository._id(agent_id)
+        profile = self.repository.profile_path(agent_id)
+        if raw_profile.is_symlink() or not profile.is_dir():
+            raise StoreError("agent not found", status=404, code="not_found")
+        metadata_path = profile / "agent.json"
+        current_meta: dict[str, Any] = {}
+        if metadata_path.is_file():
+            try:
+                loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    current_meta = dict(loaded)
+            except (OSError, json.JSONDecodeError):
+                current_meta = {}
+        current_revision = max(1, int(current_meta.get("revision") or 1))
+        if current_revision != int(expected_revision):
+            raise ServiceError(
+                "agent revision conflict",
+                status=409,
+                code="agent_revision_conflict",
+            )
 
     def delete_agent(
-        self, agent_id: str, *, retained_page_owner: str | None = None
+        self,
+        agent_id: str,
+        *,
+        retained_page_owner: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         if self._is_brain(agent_id):
             raise ServiceError(
@@ -544,6 +690,23 @@ class AgentsServiceMixin:
             profile = self.repository.profile_path(agent_id)
             if raw_profile.is_symlink() or not profile.is_dir():
                 raise StoreError("agent not found", status=404, code="not_found")
+            if expected_revision is not None:
+                metadata_path = profile / "agent.json"
+                current_meta: dict[str, Any] = {}
+                if metadata_path.is_file():
+                    try:
+                        loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            current_meta = dict(loaded)
+                    except (OSError, json.JSONDecodeError):
+                        current_meta = {}
+                current_revision = max(1, int(current_meta.get("revision") or 1))
+                if current_revision != int(expected_revision):
+                    raise ServiceError(
+                        "agent revision conflict",
+                        status=409,
+                        code="agent_revision_conflict",
+                    )
             app = pages.directory(agent_id)
             # Damaged files/backups still require deliberate resolution.
             if app.exists() and any(app.iterdir()):
@@ -582,6 +745,7 @@ class AgentsServiceMixin:
             self._cache.invalidate("agents")
             return {
                 "deleted": True,
+                "agent_id": agent_id,
                 "recoverable": False,
                 "kanban_tasks_deleted": deleted_tasks,
             }
@@ -996,7 +1160,7 @@ class AgentsServiceMixin:
             "description": str(metadata.get("description") or ""),
         }
         public_config = {
-            "model": str(config.get("model") or "auto"),
+            "model": str(config.get("model") or ""),
             "reasoning_effort": str(config.get("effort") or "medium"),
             "approval_mode": str(config.get("approval_mode") or "off"),
             "skills_write_approval": bool(config.get("skills_write_approval", False)),
@@ -1007,6 +1171,15 @@ class AgentsServiceMixin:
         selected_provider = str(config.get("provider") or "").strip()
         if selected_provider and selected_provider != "xnobrain":
             public_config["provider"] = selected_provider
+        raw_source_draft_rev = metadata.get("source_draft_revision")
+        source_draft_revision: int | None = None
+        if raw_source_draft_rev is not None:
+            try:
+                parsed_rev = int(raw_source_draft_rev)
+                if parsed_rev > 0:
+                    source_draft_revision = parsed_rev
+            except (TypeError, ValueError):
+                source_draft_revision = None
         result = {
             "id": name,
             "name": display_name,
@@ -1014,6 +1187,13 @@ class AgentsServiceMixin:
             "title": display_name,
             "description": str(metadata.get("description") or ""),
             "status": str(metadata.get("status") or "active"),
+            "revision": max(1, int(metadata.get("revision") or 1)),
+            "test_status": str(metadata.get("test_status") or "untested"),
+            "profile_instance_id": metadata.get("profile_instance_id"),
+            "source_draft_id": metadata.get("source_draft_id"),
+            "source_draft_revision": source_draft_revision,
+            "approved_digest": metadata.get("approved_digest"),
+            "snapshot_id": metadata.get("snapshot_id"),
             "workspace_path": str(item.get("workspace_path") or ""),
             "config": public_config,
             "created_at": metadata.get("created_at"),
@@ -1022,4 +1202,14 @@ class AgentsServiceMixin:
         }
         if include_soul:
             result["soul"] = str(item.get("soul") or "")
+            instructions = str(item.get("instructions") or "")
+            workspace_path = str(item.get("workspace_path") or "").strip()
+            if not instructions and workspace_path:
+                agents_md = Path(workspace_path) / "AGENTS.md"
+                if agents_md.is_file():
+                    try:
+                        instructions = agents_md.read_text(encoding="utf-8")
+                    except OSError:
+                        instructions = ""
+            result["instructions"] = instructions
         return result

@@ -12,7 +12,6 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC
-from pathlib import Path
 
 from ..models.custom_page import PageManifest, canonical, digest
 from .base import StoreError
@@ -217,7 +216,15 @@ class CustomPageRepository:
             ]
             return state
 
-    def remove_agent(self, agent_id, owner, expected, remove_profile):
+    def remove_agent(
+        self,
+        agent_id,
+        owner,
+        expected,
+        remove_profile,
+        *,
+        verify_profile=None,
+    ):
         """Journal before deleting a profile; never delete a replacement on replay."""
         if agent_id == "big-brother":
             fail("protected_agent", 409)
@@ -236,6 +243,8 @@ class CustomPageRepository:
                     return {"deleted": True, "app_retained": True, "active_revision": expected}
                 if receipt:
                     fail("custom_page_agent_removal_interrupted")
+                if verify_profile is not None and self.files.live_profile_path(agent_id).is_dir():
+                    verify_profile()
                 initialize(db, self.files.live_profile_path(agent_id), expected)
             if self.files.live_profile_path(agent_id).is_dir():
                 remove_profile()
@@ -250,7 +259,16 @@ class CustomPageRepository:
         with self.database(agent_id, owner) as db:
             return plan(db, self.files.live_profile_path(agent_id), agent_id)
 
-    def recover_removal(self, agent_id, owner, selected, remove_profile, finalize):
+    def recover_removal(
+        self,
+        agent_id,
+        owner,
+        selected,
+        remove_profile,
+        finalize,
+        *,
+        verify_profile=None,
+    ):
         from .custom_page_removal import journal, plan
 
         if agent_id == "big-brother":
@@ -277,6 +295,8 @@ class CustomPageRepository:
                 if current["state"] != "recoverable" or current["digest"] != selected["digest"]:
                     fail("custom_page_agent_removal_plan_changed")
                 CustomPageScheduleRepository.quiescent(db)
+                if current["next_action"] == "remove_original" and verify_profile is not None:
+                    verify_profile()
                 db.execute(
                     "UPDATE agent_removal SET recovery_digest=? WHERE singleton=1",
                     (selected["digest"],),
