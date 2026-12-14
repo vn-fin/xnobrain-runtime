@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -23,6 +24,7 @@ from ..defaults import (
     BRAIN_APPROVAL_DEFAULT_MARKER,
     BRAIN_DESCRIPTION,
     BRAIN_DISPLAY_NAME,
+    BRAIN_INTEGRATIONS_SKILL_ID,
     BRAIN_MODEL_DEFAULT_MARKER,
     BRAIN_NAME_ALIAS,
     BRAIN_NATIVE_TOOLSETS,
@@ -41,6 +43,9 @@ from .helpers import cached_method
 from .storage_budget import require_storage_growth
 
 AGENT_ACTIVITY_KANBAN_TTL_SECONDS = 10.0
+_BRAIN_INTEGRATIONS_SKILL_ROOT = (
+    Path(__file__).resolve().parent.parent / "assets" / "skills" / BRAIN_INTEGRATIONS_SKILL_ID
+)
 
 
 class AgentsServiceMixin:
@@ -184,6 +189,14 @@ class AgentsServiceMixin:
                 BRAIN_SKILL_ID,
                 {"enabled": True},
             )
+        try:
+            self._sync_brain_skill_bundle(
+                profile,
+                _BRAIN_INTEGRATIONS_SKILL_ROOT,
+                BRAIN_INTEGRATIONS_SKILL_ID,
+            )
+        except OSError:
+            logging.getLogger(__name__).warning("Brain integrations skill sync failed")
         self.agents.update_profile_registry(
             BRAIN_AGENT_ID,
             display_name=BRAIN_DISPLAY_NAME,
@@ -197,8 +210,8 @@ class AgentsServiceMixin:
 
         A root-level or ``custom`` copy of the current skill moves into the
         Brain-only category. Installs that still use the former
-        ``big-brother-control`` ID are archived because the bundled skill is
-        reinstalled under its current ID right after this migration. The
+        ``big-brother-control`` ID and integrations guidance in the former
+        category are archived before the current bundles are installed. The
         emptied former category is removed, so repeated calls are no-ops.
         """
         skills = profile / "skills"
@@ -218,6 +231,7 @@ class AgentsServiceMixin:
             skills / LEGACY_BRAIN_SKILL_ID,
             skills / CUSTOM_SKILL_CATEGORY / LEGACY_BRAIN_SKILL_ID,
             skills / LEGACY_BRAIN_SKILL_CATEGORY / LEGACY_BRAIN_SKILL_ID,
+            skills / LEGACY_BRAIN_SKILL_CATEGORY / BRAIN_INTEGRATIONS_SKILL_ID,
         ):
             if legacy.is_dir() or legacy.is_symlink():
                 self._archive_legacy_brain_skill(profile, legacy)
@@ -232,6 +246,44 @@ class AgentsServiceMixin:
         archive = profile / "snapshots" / "migrations" / f"legacy-{legacy.name}-{time.time_ns()}"
         archive.parent.mkdir(parents=True, exist_ok=True)
         os.replace(legacy, archive)
+
+    @staticmethod
+    def _packaged_skill_bundle(root: Path) -> dict[str, bytes]:
+        if not root.is_dir():
+            return {}
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file() and not path.is_symlink()
+        }
+
+    def _sync_brain_skill_bundle(self, profile: Path, root: Path, skill_id: str) -> bool:
+        """Keep one packaged multi-file skill identical to its installed copy."""
+        packaged = self._packaged_skill_bundle(root)
+        if not packaged:
+            return False
+        skill_dir = profile / "skills" / BRAIN_SKILL_CATEGORY / skill_id
+        current = profile
+        for part in ("skills", BRAIN_SKILL_CATEGORY, skill_id):
+            current = current / part
+            if current.is_symlink():
+                raise OSError("bundled skill path is a symlink")
+        changed = False
+        for relative, payload in packaged.items():
+            try:
+                installed = (skill_dir / relative).read_bytes()
+            except OSError:
+                changed = True
+                break
+            if installed != payload:
+                changed = True
+                break
+        if changed:
+            for relative, payload in packaged.items():
+                self.repository.atomic_write(skill_dir / relative, payload)
+        if skill_id in self.agents._disabled_skills(self.agents._read_config(profile)):
+            self.agents._set_skill_enabled(profile, skill_id, True)
+        return changed
 
     def _ensure_brain_toolsets(self, profile: Path) -> None:
         """Repair required capabilities without removing user-added toolsets."""
@@ -671,6 +723,14 @@ class AgentsServiceMixin:
                             status=409,
                             code="custom_page_archive_required",
                         )
+            try:
+                from ..integrations.extension_engine import mcp_disconnect
+
+                mcp_disconnect(profile)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "MCP sessions were not stopped for a deleted agent"
+                )
             deleted_tasks = self.kanban.delete_assignee_tasks(agent_id)
             self.repository.hard_delete_profile(agent_id)
             projects = getattr(self, "agent_projects", None)
@@ -983,11 +1043,35 @@ class AgentsServiceMixin:
             return self._list_root_snapshots(kind)
         return self.repository.list_snapshots(agent_id, kind)
 
+    @staticmethod
+    def _restore_config(profile: Path, payload: bytes) -> bytes:
+        """Snapshots restore preferences, never MCP servers or catalog grants."""
+        from ..integrations.extension_policy import MANAGED_MCP_KEY, read_config
+
+        config = yaml.safe_load(payload)
+        if not isinstance(config, dict):
+            raise StoreError("invalid config snapshot", status=409, code="invalid_profile")
+        current = read_config(profile)
+        # Catalog lifecycle and MCP servers are never restored from snapshots;
+        # keep live entries and drop snapshot-only MCP entries without staging.
+        config.pop(MANAGED_MCP_KEY, None)
+        if MANAGED_MCP_KEY in current:
+            config[MANAGED_MCP_KEY] = copy.deepcopy(current[MANAGED_MCP_KEY])
+        config.pop("mcp_servers", None)
+        if "mcp_servers" in current:
+            config["mcp_servers"] = copy.deepcopy(current["mcp_servers"])
+        return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode()
+
     def restore_snapshot(self, agent_id: str, snapshot_id: str) -> dict[str, Any]:
-        if self._is_brain(agent_id):
-            result = self._restore_root_snapshot(snapshot_id)
-        else:
-            result = self.repository.restore_snapshot(agent_id, snapshot_id)
+        from ..repositories.custom_page_locks import lifecycle_gate
+
+        with lifecycle_gate(self.repository.data_dir, self.agents._agent_name(agent_id)):
+            if self._is_brain(agent_id):
+                result = self._restore_root_snapshot(snapshot_id)
+            else:
+                result = self.repository.restore_snapshot(
+                    agent_id, snapshot_id, prepare_config=self._restore_config
+                )
         self._cache.invalidate("agents")
         return result
 
@@ -1039,7 +1123,24 @@ class AgentsServiceMixin:
         else:
             skill_relative = Path(*relative.parts[2:-1])
             destination = self.config.root_profile / "skills" / skill_relative / "SKILL.md"
-        self.repository.atomic_write(destination, source.read_bytes(), mode=0o640)
+        payload = source.read_bytes()
+        if item["kind"] == "config":
+            from ..integrations.extension_policy import update_config
+
+            def _apply_restored(_current: dict[str, Any]) -> dict[str, Any]:
+                restored_bytes = self._restore_config(self.config.root_profile, payload)
+                restored = yaml.safe_load(restored_bytes)
+                return restored if isinstance(restored, dict) else {}
+
+            update_config(
+                self.config.root_profile,
+                _apply_restored,
+                preserve_mcp=True,
+                normalize_router=False,
+                mode=0o640,
+            )
+        else:
+            self.repository.atomic_write(destination, payload, mode=0o640)
         return item
 
     @staticmethod

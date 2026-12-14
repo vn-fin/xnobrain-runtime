@@ -237,7 +237,7 @@ def is_coordination_file(path: Path, root: Path) -> bool:
         ".custom-page-storage.lock",
     } or bool(
         re.fullmatch(
-            r"\.(?:custom-page-(?:execution|conversation|schedule)|conversation-creation)-[a-f0-9]{64}\.lock",
+            r"\.(?:custom-page-(?:execution|conversation|schedule|config)|conversation-creation)-[a-f0-9]{64}\.lock",
             name,
         )
     )

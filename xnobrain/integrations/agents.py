@@ -1,5 +1,7 @@
 """Agent operations methods for the Hermes runtime adapter."""
 
+import logging
+
 from ..repositories.custom_page_locks import acquire, release
 from .hermes_support import (
     _SAFE_ID_RE,
@@ -513,6 +515,12 @@ class AgentOperationsMixin:
                 status=409,
             )
         profile_dir = self._require_profile(name)
+        try:
+            from .extension_engine import mcp_disconnect
+
+            mcp_disconnect(profile_dir)
+        except Exception:
+            logging.getLogger(__name__).warning("MCP sessions were not stopped for a deleted agent")
         if profile_dir == self._legacy_profile_dir(name):
             shutil.rmtree(self._legacy_agent_dir(name))
         else:
@@ -520,10 +528,10 @@ class AgentOperationsMixin:
         return {"object": "xnobrain.agent_delete", "agent": name, "deleted": True}
 
     def update_config(self, raw_name: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+        from .extension_policy import update_config as locked_update_config
+
         name = self._agent_name(raw_name)
         profile_dir = self._require_profile(name)
-        config_path = profile_dir / "config.yaml"
-        config = self._read_config(profile_dir)
 
         allowed = {
             "provider",
@@ -554,109 +562,114 @@ class AgentOperationsMixin:
             selection_provider = self._nonempty_string(body["provider"], "provider").lower()
             if not _SAFE_ID_RE.fullmatch(selection_provider):
                 raise AgentAPIError("provider is invalid", code="unsupported_provider")
-        if "model" in body:
-            model = self._nonempty_string(body["model"], "model")
-            self._set_nested(config, ("model", "default"), model)
-        if "assignment_id" in body:
-            assignment_id = str(body.get("assignment_id") or "").strip()
-            if assignment_id and not _SAFE_ID_RE.fullmatch(assignment_id):
-                raise AgentAPIError(
-                    "assignment_id is invalid",
-                    code="invalid_agent_config",
+
+        def _mutate(config: dict[str, Any]) -> None:
+            if "model" in body:
+                model = self._nonempty_string(body["model"], "model")
+                self._set_nested(config, ("model", "default"), model)
+            if "assignment_id" in body:
+                assignment_id = str(body.get("assignment_id") or "").strip()
+                if assignment_id and not _SAFE_ID_RE.fullmatch(assignment_id):
+                    raise AgentAPIError(
+                        "assignment_id is invalid",
+                        code="invalid_agent_config",
+                    )
+                if assignment_id:
+                    self._set_nested(config, ("model", "assignment_id"), assignment_id)
+                else:
+                    model_config = config.get("model")
+                    if isinstance(model_config, dict):
+                        model_config.pop("assignment_id", None)
+            if isinstance(body.get("config"), Mapping):
+                self._deep_merge(config, dict(body["config"]))
+            if "reasoning" in body or "effort" in body:
+                effort = (
+                    str(
+                        body.get("effort")
+                        or self._get_nested(config, ("agent", "reasoning_effort"), "medium")
+                    )
+                    .strip()
+                    .lower()
                 )
-            if assignment_id:
-                self._set_nested(config, ("model", "assignment_id"), assignment_id)
-            else:
-                model_config = config.get("model")
-                if isinstance(model_config, dict):
-                    model_config.pop("assignment_id", None)
-        if isinstance(body.get("config"), Mapping):
-            self._deep_merge(config, dict(body["config"]))
-        if "reasoning" in body or "effort" in body:
-            effort = (
-                str(
-                    body.get("effort")
-                    or self._get_nested(config, ("agent", "reasoning_effort"), "medium")
+                if "reasoning" in body and not self._coerce_bool(body["reasoning"]):
+                    effort = "none"
+                elif "reasoning" in body and effort == "none":
+                    effort = "medium"
+                if effort not in {
+                    "auto",
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra",
+                }:
+                    raise AgentAPIError(
+                        "effort must be one of: auto, none, minimal, low, medium, high, xhigh, max, ultra",
+                        code="invalid_agent_config",
+                    )
+                self._set_nested(config, ("agent", "reasoning_effort"), effort)
+            if "approval_mode" in body:
+                mode = self._approval_mode(body["approval_mode"])
+                self._set_nested(config, ("approvals", "mode"), "manual" if mode == "on" else "off")
+            if "skills_write_approval" in body:
+                self._set_nested(
+                    config,
+                    ("skills", "write_approval"),
+                    self._coerce_bool(body["skills_write_approval"]),
                 )
-                .strip()
-                .lower()
-            )
-            if "reasoning" in body and not self._coerce_bool(body["reasoning"]):
-                effort = "none"
-            elif "reasoning" in body and effort == "none":
-                effort = "medium"
-            if effort not in {
-                "auto",
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-            }:
-                raise AgentAPIError(
-                    "effort must be one of: auto, none, minimal, low, medium, high, xhigh, max, ultra",
-                    code="invalid_agent_config",
+            if "memory_write_approval" in body:
+                self._set_nested(
+                    config,
+                    ("memory", "write_approval"),
+                    self._coerce_bool(body["memory_write_approval"]),
                 )
-            self._set_nested(config, ("agent", "reasoning_effort"), effort)
-        if "approval_mode" in body:
-            mode = self._approval_mode(body["approval_mode"])
-            self._set_nested(config, ("approvals", "mode"), "manual" if mode == "on" else "off")
-        if "skills_write_approval" in body:
-            self._set_nested(
-                config,
-                ("skills", "write_approval"),
-                self._coerce_bool(body["skills_write_approval"]),
-            )
-        if "memory_write_approval" in body:
-            self._set_nested(
-                config,
-                ("memory", "write_approval"),
-                self._coerce_bool(body["memory_write_approval"]),
-            )
-        if "checkpoints_enabled" in body:
-            self._set_nested(
-                config,
-                ("checkpoints", "enabled"),
-                self._coerce_bool(body["checkpoints_enabled"]),
-            )
-        if "goal_max_turns" in body:
-            goal_max_turns = int(body["goal_max_turns"])
-            if goal_max_turns not in {10, 15, 20, 25, 30}:
-                raise AgentAPIError(
-                    "goal_max_turns must be one of: 10, 15, 20, 25, 30",
-                    code="invalid_agent_config",
+            if "checkpoints_enabled" in body:
+                self._set_nested(
+                    config,
+                    ("checkpoints", "enabled"),
+                    self._coerce_bool(body["checkpoints_enabled"]),
                 )
-            self._set_nested(config, ("goals", "max_turns"), goal_max_turns)
-        if "system_prompt" in body:
-            prompt = self._text_value(
-                body["system_prompt"], field="system_prompt", max_chars=20_000
-            )
-            self._set_nested(config, ("agent", "system_prompt"), prompt)
-        if "language" in body:
-            language = self._text_value(body["language"], field="language", max_chars=128).strip()
-            self._set_nested(config, ("agent", "language"), language)
-        if "stream_output" in body:
-            self._set_nested(
-                config, ("agent", "stream_output"), self._coerce_bool(body["stream_output"])
-            )
-        if name != BRAIN_AGENT_ID:
-            self._set_nested(
+            if "goal_max_turns" in body:
+                goal_max_turns = int(body["goal_max_turns"])
+                if goal_max_turns not in {10, 15, 20, 25, 30}:
+                    raise AgentAPIError(
+                        "goal_max_turns must be one of: 10, 15, 20, 25, 30",
+                        code="invalid_agent_config",
+                    )
+                self._set_nested(config, ("goals", "max_turns"), goal_max_turns)
+            if "system_prompt" in body:
+                prompt = self._text_value(
+                    body["system_prompt"], field="system_prompt", max_chars=20_000
+                )
+                self._set_nested(config, ("agent", "system_prompt"), prompt)
+            if "language" in body:
+                language = self._text_value(
+                    body["language"], field="language", max_chars=128
+                ).strip()
+                self._set_nested(config, ("agent", "language"), language)
+            if "stream_output" in body:
+                self._set_nested(
+                    config, ("agent", "stream_output"), self._coerce_bool(body["stream_output"])
+                )
+            if name != BRAIN_AGENT_ID:
+                self._set_nested(
+                    config,
+                    ("terminal", "backend"),
+                    self._get_nested(config, ("terminal", "backend"), "local"),
+                )
+                self._set_nested(config, ("terminal", "cwd"), str(self._workspace_dir(name)))
+            self._normalize_agent_skill_config(config)
+            normalize_llm_router_config(
                 config,
-                ("terminal", "backend"),
-                self._get_nested(config, ("terminal", "backend"), "local"),
+                str(body["model"]).strip() if "model" in body else None,
+                selection_provider=selection_provider,
             )
-            self._set_nested(config, ("terminal", "cwd"), str(self._workspace_dir(name)))
-        self._normalize_agent_skill_config(config)
-        normalize_llm_router_config(
-            config,
-            str(body["model"]).strip() if "model" in body else None,
-            selection_provider=selection_provider,
-        )
+
         if "soul" in body:
             self._write_text(profile_dir / "SOUL.md", body["soul"])
 
-        self._write_yaml_atomic(config_path, config)
+        locked_update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
         return self.describe_agent(name)

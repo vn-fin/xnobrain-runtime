@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ExtensionOperationCreate(BaseModel):
@@ -92,3 +92,33 @@ class ProbeCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class IntegrationOperationServer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    xnobrain_connection_id: str | None = Field(default=None, max_length=128)
+
+
+class IntegrationOperationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op_id: str = Field(min_length=1, max_length=256)
+    kind: Literal["catalog_mcp", "plugin", "custom_mcp"]
+    target_id: str = Field(min_length=1, max_length=128)
+    action: Literal["enable", "disable", "detach", "remove", "create"]
+    expected_revision: int = Field(ge=-1)
+    connection_id: str | None = Field(default=None, max_length=128)
+    server: IntegrationOperationServer | None = None
+
+    @model_validator(mode="after")
+    def validate_create_action(self) -> "IntegrationOperationRequest":
+        if self.action == "create":
+            if self.kind != "custom_mcp" or self.expected_revision != 0 or self.server is None:
+                raise ValueError(
+                    "create is only valid for custom_mcp with expected_revision 0 and server"
+                )
+        elif self.server is not None:
+            raise ValueError("server is only valid when action is create")
+        return self

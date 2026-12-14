@@ -3,6 +3,7 @@
 import copy
 import ipaddress
 import json
+import re
 import threading
 import uuid
 from contextlib import contextmanager
@@ -25,13 +26,36 @@ _SCHEMAS = {}
 
 TOOL_NAME = "xnobrain_integration_connect"
 TOOLSET = "xnobrain_integration_connect"
-CONNECT_KINDS = {"catalog_mcp", "plugin_mcp", "custom_mcp"}
+CONNECT_KINDS = {
+    "catalog_mcp",
+    "plugin_mcp",
+    "custom_mcp",
+    "manage_mcp",
+    "toolset",
+    "library_plugin",
+}
 CHANNEL_KIND = "channel"
+TOOLSET_KIND = "toolset"
+LIBRARY_PLUGIN_KIND = "library_plugin"
 CHANNEL_PLATFORMS = set(platform_ids())
 AUTH_KINDS = {"oauth", "api_key", "none"}
+SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Channel messaging tools live behind the agent's social-tools owner switch,
+# never behind a toolset toggle.
+SOCIAL_TOOLSETS = {
+    "social_tools",
+    "social_channels",
+    "xnobrain_channels",
+    "channels",
+}
 MAX_CATALOG_CANDIDATES = 5
 _CONNECT_PLATFORM_EXAMPLES = " or ".join(
     f"platform='{entry.id}' for {entry.label}" for entry in PLATFORMS.values()
+)
+CLI_INTEGRATION_RULE = (
+    "Never install, enable or connect plugins, MCP servers or toolsets with "
+    "`agent plugins`, `agent mcp` or `agent tools` commands, for any agent."
 )
 CONNECT_GUIDANCE = (
     "When the user asks to add, connect or sign in to an MCP server, integration, "
@@ -41,21 +65,44 @@ CONNECT_GUIDANCE = (
     f"{_CONNECT_PLATFORM_EXAMPLES}. For an "
     "app, try kind='catalog_mcp' with catalog_id set to the lowercase app name "
     "first (for example 'composio'); the XNOBrain catalog is not the Hermes plugin "
-    "index, so do not use `hermes plugins search` to decide. If the result is "
+    "index, so do not use `hermes plugins search` to decide. When the user says "
+    '"plugin", "app" or a service name, use kind=\'catalog_mcp\'; use '
+    "kind='plugin_mcp' only for an MCP server declared by a plugin already installed "
+    "on the agent. If the result is "
     "catalog_unknown, retry with one of its candidates; use kind='custom_mcp' only "
-    "when no candidate fits. It shows "
-    "a connect card where the user enters credentials or signs in. Do not use "
+    "when no candidate fits, and it accepts an optional server_name. To list or "
+    "disconnect an agent's MCP servers, use kind='manage_mcp', but only when the "
+    "user asks for that; never add it to an add or connect request. It shows a connect "
+    "card where the user enters credentials or signs in. Do not use "
     "`agent mcp add`, the terminal or config edits for this, and never ask for API "
-    "keys, tokens or QR callback values in chat."
+    "keys, tokens or QR callback values in chat. To change one of the agent's "
+    "toolsets, use kind='toolset' with the toolset id and enabled=true or false; "
+    "social channel tools are not a toolset and always use kind='channel'. To "
+    "install or enable an executable Library plugin, use kind='library_plugin' with "
+    "the catalog plugin_id. Both show a card, and only the user confirms the change. "
+    "When you are unsure what the "
+    "agent already has, call xnobrain_integration_status first and follow the "
+    "brain-integrations skill. " + CLI_INTEGRATION_RULE
 )
 INSTRUCTION = (
     "A connect card is shown in the web chat. Ask the user to finish there. "
     "Never ask for credentials in chat."
 )
 ORGANIZATION_CONNECT_GUIDANCE = (
-    "When an organization administrator asks to connect a messaging channel, "
-    "call xnobrain_integration_connect with kind='channel' and the requested platform. "
-    "The card configures this agent. Never ask for tokens or QR callback values in chat."
+    "When an organization administrator asks to connect a messaging channel, an MCP "
+    "server, integration, connector or app, call xnobrain_integration_connect. Use "
+    "kind='channel' with the requested platform, or kind='catalog_mcp' (then "
+    "kind='plugin_mcp', 'custom_mcp' or 'manage_mcp') for an agent this organization "
+    'workspace manages. When the administrator says "plugin", "app" or a service '
+    "name, use kind='catalog_mcp'; use kind='plugin_mcp' only for an MCP server "
+    "declared by a plugin already installed on this agent. The card configures this "
+    "agent. Never ask for tokens, API keys or QR callback values in chat. To change "
+    "a toolset, use kind='toolset' with the toolset id and enabled=true or false; "
+    "social channel tools are not a toolset and always use kind='channel'. To "
+    "install or enable an executable Library plugin, use kind='library_plugin' with "
+    "the catalog plugin_id. Both show a card, and only the user confirms. When you "
+    "are unsure what the agent already has, call xnobrain_integration_status first "
+    "and follow the brain-integrations skill. " + CLI_INTEGRATION_RULE
 )
 
 
@@ -64,13 +111,23 @@ class IntegrationConnectArguments(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["catalog_mcp", "plugin_mcp", "custom_mcp", "channel"]
+    kind: Literal[
+        "catalog_mcp",
+        "plugin_mcp",
+        "custom_mcp",
+        "manage_mcp",
+        "channel",
+        "toolset",
+        "library_plugin",
+    ]
     agent_id: str | None = None
     platform: ChannelPlatformId | None = None
     catalog_id: str | None = None
     plugin_id: str | None = None
     server_name: str | None = None
     url: str | None = None
+    toolset: str | None = Field(default=None, max_length=128)
+    enabled: bool | None = None
     reason: str | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
@@ -85,12 +142,40 @@ class IntegrationConnectArguments(BaseModel):
                     self.plugin_id,
                     self.server_name,
                     self.url,
+                    self.toolset,
+                    self.enabled,
                 )
             ):
                 raise ValueError("channel connect accepts no MCP fields")
             return self
         if self.platform is not None:
             raise ValueError("platform is only valid for channel connect")
+        if self.kind == TOOLSET_KIND:
+            if not str(self.toolset or "").strip() or self.enabled is None:
+                raise ValueError("toolset connect requires a toolset and enabled")
+            if any(
+                value is not None
+                for value in (self.catalog_id, self.plugin_id, self.server_name, self.url)
+            ):
+                raise ValueError("toolset connect accepts no MCP fields")
+            return self
+        if self.kind == LIBRARY_PLUGIN_KIND:
+            if not str(self.plugin_id or "").strip():
+                raise ValueError("library plugin connect requires a plugin_id")
+            if any(
+                value is not None
+                for value in (
+                    self.catalog_id,
+                    self.server_name,
+                    self.url,
+                    self.toolset,
+                    self.enabled,
+                )
+            ):
+                raise ValueError("library plugin connect accepts no MCP fields")
+            return self
+        if self.toolset is not None or self.enabled is not None:
+            raise ValueError("toolset and enabled are only valid for kind='toolset'")
         return self
 
 
@@ -110,11 +195,10 @@ def _error(code: str, candidates: list[str] | None = None) -> str:
 
 def call(name, args, **kwargs):
     session = str(kwargs.get("session_id") or "")
-    with _LOCK:
-        binding = _BINDINGS.get(session)
-        if binding is None:
-            return _error("integration_connect_authority_required")
-        service, channels_service, trusted, host_authority, mcp_grant = binding
+    binding = current_binding(session)
+    if binding is None:
+        return _error("integration_connect_authority_required")
+    service, channels_service, trusted, host_authority, mcp_grant = binding[:5]
     try:
         request = IntegrationConnectArguments.model_validate(args or {})
         payload = _connect_request(
@@ -140,6 +224,42 @@ def call(name, args, **kwargs):
     )
 
 
+def current_binding(session):
+    """Return the verified binding for a run, shared by the connect tools."""
+    with _LOCK:
+        return _BINDINGS.get(str(session or ""))
+
+
+def resolve_target(
+    trusted,
+    requested_agent_id=None,
+    *,
+    allow_organization_channel: bool = False,
+) -> tuple[str, str]:
+    """Resolve and authorize the agent targeted by an integration card.
+
+    Organization workspaces may act only on the single agent named by the
+    Control-signed management grant. Channel connects keep their historical
+    owner check inside the channel service, so only callers that explicitly
+    allow it may skip the grant requirement.
+    """
+    organization_id = str(getattr(trusted, "organization_id", "") or "")
+    managed_agent_id = str(getattr(trusted, "channel_manage_agent_id", "") or "")
+    target = str(requested_agent_id or managed_agent_id or BRAIN_AGENT_ID).strip()
+    has_subject = isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)
+    if (
+        organization_id
+        and not allow_organization_channel
+        and not (managed_agent_id and has_subject and target == managed_agent_id)
+    ):
+        raise _ConnectError("integration_connect_authority_required")
+    if not target:
+        raise _ConnectError("agent_not_found")
+    if not allow_organization_channel and not has_subject:
+        raise _ConnectError("trusted_context_required")
+    return target, organization_id
+
+
 def _connect_request(
     service,
     channels_service,
@@ -148,18 +268,11 @@ def _connect_request(
     host_authority,
     mcp_grant: str = "",
 ) -> dict:
-    organization_id = str(getattr(trusted, "organization_id", "") or "")
-    managed_agent_id = getattr(trusted, "channel_manage_agent_id", "")
-    if organization_id and request.kind != CHANNEL_KIND:
-        raise _ConnectError("integration_connect_authority_required")
-    target = str(request.agent_id or managed_agent_id or BRAIN_AGENT_ID).strip()
-    if not target:
-        raise _ConnectError("agent_not_found")
-    if request.kind != CHANNEL_KIND and not (
-        isinstance(trusted, TrustedRequestContext) and trusted.subject
-    ):
-        raise _ConnectError("trusted_context_required")
-
+    target, organization_id = resolve_target(
+        trusted,
+        request.agent_id,
+        allow_organization_channel=request.kind == CHANNEL_KIND,
+    )
     if request.kind == CHANNEL_KIND:
         if channels_service is None:
             raise _ConnectError("channel_connect_unavailable")
@@ -176,6 +289,20 @@ def _connect_request(
         payload = _channel_request(request, target)
         if organization_id:
             payload["organization_id"] = organization_id
+    elif request.kind == TOOLSET_KIND:
+        try:
+            payload = _toolset_request(service, request, target, trusted)
+        except ServiceError as error:
+            if error.code in {"not_found", "agent_not_found"}:
+                raise _ConnectError("agent_not_found") from error
+            raise
+    elif request.kind == LIBRARY_PLUGIN_KIND:
+        try:
+            payload = _library_plugin_request(service, request, target, trusted, mcp_grant)
+        except ServiceError as error:
+            if error.code in {"not_found", "agent_not_found"}:
+                raise _ConnectError("agent_not_found") from error
+            raise
     else:
         try:
             service.connect_target(target, trusted)
@@ -186,7 +313,14 @@ def _connect_request(
         if request.kind == "catalog_mcp":
             payload = _catalog_request(service, request, target, mcp_grant)
         elif request.kind == "plugin_mcp":
-            payload = _plugin_request(service, request, target, trusted)
+            try:
+                payload = _plugin_request(service, request, target, trusted)
+            except _ConnectError as error:
+                if error.code != "plugin_mcp_unknown":
+                    raise
+                payload = _plugin_catalog_fallback(service, request, target, mcp_grant)
+        elif request.kind == "manage_mcp":
+            payload = _manage_request(target)
         else:
             payload = _custom_request(request, target)
 
@@ -305,6 +439,38 @@ def _plugin_request(service, request: IntegrationConnectArguments, target: str, 
     return payload
 
 
+def _plugin_catalog_fallback(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    mcp_grant: str = "",
+) -> dict:
+    """Resolve a plugin_mcp request through the catalog by its name.
+
+    Models often say "plugin" for an app that only lives in the XNOBrain catalog.
+    Retry the plugin and server names as catalog ids, exactly like a
+    kind='catalog_mcp' request, so one wrong guess costs no extra model turn.
+    """
+    names = (str(request.plugin_id or "").strip(), str(request.server_name or "").strip())
+    candidates_error = None
+    for name in dict.fromkeys(names):
+        if not name:
+            continue
+        catalog_request = request.model_copy(
+            update={"kind": "catalog_mcp", "catalog_id": name.lower()}
+        )
+        try:
+            return _catalog_request(service, catalog_request, target, mcp_grant)
+        except _ConnectError as error:
+            if error.code != "catalog_unknown":
+                raise
+            if error.candidates:
+                candidates_error = error
+    if candidates_error is not None:
+        raise candidates_error
+    raise _ConnectError("plugin_mcp_unknown")
+
+
 def _custom_request(request: IntegrationConnectArguments, target: str) -> dict:
     url = str(request.url or "").strip()
     if len(url) > 200:
@@ -318,8 +484,163 @@ def _custom_request(request: IntegrationConnectArguments, target: str) -> dict:
         "agent_id": target,
         "display_name": host[:200],
         "auth_kind": "none",
+        "server_name": _custom_server_name(request.server_name, host),
         "url": url,
     }
+
+
+def _manage_request(target: str) -> dict:
+    return {
+        "id": uuid.uuid4().hex,
+        "kind": "manage_mcp",
+        "agent_id": target,
+        "display_name": target[:200],
+    }
+
+
+def _toolset_request(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    trusted,
+) -> dict:
+    """Build a toolset card request; the card performs the change."""
+    toolset = str(request.toolset or "").strip()
+    if _is_social_toolset(toolset):
+        raise _ConnectError("social_tools_use_channel")
+    if service is None:
+        raise _ConnectError("toolset_unavailable")
+    inventory = service.list_toolsets(target, trusted, read_only=True)
+    rows = inventory.get("toolsets") if isinstance(inventory, dict) else None
+    item = next(
+        (
+            row
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and str(row.get("id") or "") == toolset
+        ),
+        None,
+    )
+    if item is None:
+        raise _ConnectError("toolset_unknown")
+    if not bool(item.get("mutable")):
+        raise _ConnectError("toolset_not_mutable")
+    enabled = bool(request.enabled)
+    if enabled and not bool(item.get("available")):
+        raise _ConnectError("toolset_unavailable")
+    payload = {
+        "id": uuid.uuid4().hex,
+        "kind": TOOLSET_KIND,
+        "agent_id": target,
+        "display_name": str(item.get("name") or toolset)[:200],
+        "toolset": toolset[:128],
+        "enabled": enabled,
+        "current_enabled": bool(item.get("enabled")),
+    }
+    revision = item.get("revision")
+    if isinstance(revision, int) and not isinstance(revision, bool) and revision >= 1:
+        payload["revision"] = revision
+    return payload
+
+
+def _library_plugin_request(
+    service,
+    request: IntegrationConnectArguments,
+    target: str,
+    trusted,
+    mcp_grant: str = "",
+) -> dict:
+    """Build a Library plugin card request from the Plugins page's source."""
+    plugin_id = str(request.plugin_id or "").strip()
+    if not PLUGIN_ID_RE.fullmatch(plugin_id):
+        raise _ConnectError("library_plugin_unknown")
+    if service is None:
+        raise _ConnectError("library_plugin_unavailable")
+    inventory = service.list_plugins(
+        target,
+        trusted,
+        recover_publication=False,
+        read_only=True,
+    )
+    plugins = inventory.get("plugins") if isinstance(inventory, dict) else None
+    plugin = next(
+        (
+            row
+            for row in (plugins if isinstance(plugins, list) else [])
+            if isinstance(row, dict) and str(row.get("id") or "") == plugin_id
+        ),
+        None,
+    )
+    if plugin is not None:
+        approval = plugin.get("approval") if isinstance(plugin.get("approval"), dict) else {}
+        scan = plugin.get("scan") if isinstance(plugin.get("scan"), dict) else {}
+        return {
+            "id": uuid.uuid4().hex,
+            "kind": LIBRARY_PLUGIN_KIND,
+            "agent_id": target,
+            "display_name": str(plugin.get("name") or plugin_id)[:200],
+            "plugin_id": plugin_id,
+            "installed": True,
+            "enabled": bool(plugin.get("enabled")),
+            "approval_required": bool(approval.get("required")),
+            "approved": bool(approval.get("approved")),
+            "scan_status": str(scan.get("status") or "NOT_SCANNED")[:40],
+        }
+
+    entry = _catalog_library_plugin(plugin_id, mcp_grant)
+    if entry is None:
+        raise _ConnectError("library_plugin_unknown")
+    return {
+        "id": uuid.uuid4().hex,
+        "kind": LIBRARY_PLUGIN_KIND,
+        "agent_id": target,
+        "display_name": str(entry.get("name") or plugin_id)[:200],
+        "plugin_id": plugin_id,
+        "source": f"bundled:{plugin_id}"[:512],
+        "installed": False,
+        "enabled": False,
+        "approval_required": False,
+        "approved": False,
+        "scan_status": "NOT_SCANNED",
+    }
+
+
+def _catalog_library_plugin(plugin_id: str, mcp_grant: str) -> dict | None:
+    """Find an installable executable plugin in Control's plugin catalog."""
+    try:
+        catalog = control_mcp.fetch_catalog(mcp_grant)
+    except ValueError:
+        raise _ConnectError("library_plugin_unavailable") from None
+    entries = catalog.get("entries") if isinstance(catalog, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("id") != plugin_id:
+            continue
+        if entry.get("kind") != "native":
+            return None
+        if entry.get("installability") != "installable":
+            return None
+        capability = entry.get("capability")
+        if isinstance(capability, dict) and capability.get("installable") is False:
+            return None
+        return entry
+    return None
+
+
+def _is_social_toolset(name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "_", str(name or "").casefold()).strip("_")
+    return normalized in SOCIAL_TOOLSETS
+
+
+def _custom_server_name(raw_name: str | None, host: str) -> str:
+    name = str(raw_name or "").strip()
+    if name:
+        if not SERVER_NAME_RE.fullmatch(name):
+            raise _ConnectError("invalid_server_name")
+        return name
+    derived = re.sub(r"[^a-z0-9_-]", "-", host.lower()).strip("-")
+    derived = derived[:64].strip("-")
+    if not derived:
+        raise _ConnectError("invalid_server_name")
+    return derived
 
 
 def _validated_public_https(url: str) -> str:
@@ -400,11 +721,24 @@ def _function_schema() -> dict:
             f"{' or '.join(repr(entry.id) for entry in PLATFORMS.values())}. "
             "For an app, try kind='catalog_mcp' with catalog_id (lowercase app name, "
             "e.g. 'composio') first; on catalog_unknown retry with a returned candidate, "
-            "and use kind='custom_mcp' only when nothing fits. The XNOBrain catalog is "
-            "not the Hermes plugin index. "
-            "It shows a connect card in the web chat where the user enters credentials "
-            "or signs in themselves, so never use `agent mcp add`, the terminal, config "
-            "edits, or ask for keys or tokens in chat. Read-only: it never installs, "
+            "and use kind='custom_mcp' only when nothing fits; custom_mcp accepts an "
+            'optional server_name. When the user says "plugin", "app" or a '
+            "service name, use kind='catalog_mcp'; use kind='plugin_mcp' only for an "
+            "MCP server declared by a plugin already installed on the agent. To list "
+            "or disconnect an agent's MCP servers, use "
+            "kind='manage_mcp', only when the user asks for that and never alongside an "
+            "add or connect request. For one of the agent's toolsets, pass "
+            "kind='toolset' with the toolset id and enabled=true or false; channel "
+            "messaging tools are not a toolset and always use kind='channel'. To "
+            "install or enable an executable Library plugin, pass kind='library_plugin' "
+            "with the catalog plugin_id. The XNOBrain catalog is not the "
+            "Hermes plugin index. It shows a connect card in the web chat "
+            "where the user enters credentials, signs in, or confirms the change "
+            "themselves, so never use "
+            "`agent mcp add`, the terminal, config "
+            "edits, or ask for keys or tokens in chat. "
+            + CLI_INTEGRATION_RULE
+            + " Read-only: it never installs, "
             "never changes settings, and never accepts credentials."
         ),
         "parameters": IntegrationConnectArguments.model_json_schema(),
@@ -446,6 +780,7 @@ def bind_run(
     channels_service=None,
     host_authority=None,
     mcp_grant="",
+    mcp_service=None,
 ):
     verified = (isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)) or (
         isinstance(host_authority, HostAuthority) and bool(host_authority.subject)
@@ -460,7 +795,14 @@ def bind_run(
             raise ServiceError(
                 "Session already bound", status=409, code="integration_connect_session_busy"
             )
-        _BINDINGS[session] = (service, channels_service, trusted, host_authority, grant)
+        _BINDINGS[session] = (
+            service,
+            channels_service,
+            trusted,
+            host_authority,
+            grant,
+            mcp_service,
+        )
     try:
         yield True
     finally:

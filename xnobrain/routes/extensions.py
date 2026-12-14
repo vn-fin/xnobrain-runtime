@@ -8,6 +8,7 @@ from ..models.extensions import (
     ExtensionOperationCreate,
     HookApproval,
     HookCreate,
+    IntegrationOperationRequest,
     PluginMcpConnection,
     PluginVisibility,
     ProbeCreate,
@@ -125,6 +126,19 @@ ROUTES = (
         "POST",
         "/agents-plugins/{agent_id}/{plugin_id}/disconnect",
         "extensions_plugin_disconnect",
+        tags=_TAG,
+    ),
+    route(
+        "POST",
+        "/agents-integrations/{agent_id}/operations",
+        "integrations_operation_apply",
+        IntegrationOperationRequest,
+        tags=_TAG,
+    ),
+    route(
+        "GET",
+        "/agents-integrations/{agent_id}/operations/{op_id}",
+        "integrations_operation_get",
         tags=_TAG,
     ),
     route(

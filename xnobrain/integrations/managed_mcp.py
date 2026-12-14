@@ -11,6 +11,7 @@ processes still use native discovery for their single profile.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import json
@@ -30,6 +31,7 @@ from tools.mcp_tool import MCPServerTask
 from .control_mcp import is_control_proxy, proxy_url
 from .extension_engine import profile_context, public_https
 from .extension_policy import load_state, profile_lifecycle_gate, save_state
+from .hermes_support import AgentAPIError
 
 _LOGGER = logging.getLogger(__name__)
 _GENERATION = re.compile(r"^[a-f0-9]{32}$")
@@ -47,6 +49,18 @@ _CUSTOM_STATUS: dict[tuple[str, str, str], dict[str, Any]] = {}
 _RETRY_BASE_SECONDS = 30.0
 _RETRY_MAX_SECONDS = 600.0
 _MAX_CONNECT_SECONDS = 20.0
+# A profile's own stdio server stops after this idle time unless its config
+# sets ``idle_timeout_seconds``; Hermes reconnects it lazily on the next call.
+_DEFAULT_STDIO_IDLE_SECONDS = 600
+# Hermes opens one process-wide stderr log under the first profile that starts
+# a stdio server; tasks route to their own profile's log through this variable.
+_STDERR_PROFILE: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "xnobrain_mcp_stderr_profile", default=None
+)
+_STDERR_LOGS: dict[Path, Any] = {}
+# Separate from _MANAGER_LOCK, which sync holds while waiting on the MCP loop.
+_STDERR_LOCK = threading.Lock()
+_STDERR_PATCHED = False
 
 
 def guarded_httpx_client_factory(default_headers: dict[str, str], connect_timeout: float):
@@ -256,23 +270,127 @@ def reconnect_control_tasks(scope: str) -> None:
                 event.set()
 
 
-def reconnect_profile_mcp(profile: Path) -> None:
-    """Retry every sign-in-parked server for this profile after a fresh grant.
+def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> str:
+    """Force a fresh connection for this profile's named catalog server.
 
-    A failed proxy start leaves ``_MANAGED_TASKS`` and records its retry state
-    in ``_CUSTOM_STATUS``. Clearing that backoff and running the normal sync
-    path reconnects immediately instead of waiting for the next chat turn.
+    A sign-in only changes one catalog server's grant. Refreshing the whole
+    profile here stopped the target before another server could fail to
+    prepare, and it restarted unrelated servers. Reconnect therefore prepares
+    and swaps only the named server while holding the agent lifecycle gate;
+    an in-flight turn returns ``pending`` instead of stopping a live MCP
+    session. Each successful start advances its connection generation, which
+    Control verifies before it marks the agent ready.
     """
     profile = Path(profile)
+    from ..repositories.base import StoreError
+
+    try:
+        with profile_lifecycle_gate(profile):
+            return _reconnect_profile_mcp_locked(profile, catalog_id)
+    except StoreError as error:
+        if error.code in {"custom_page_jobs_active", "custom_page_storage_busy"}:
+            return "pending"
+        raise
+
+
+def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
+    """Prepare and swap catalog sessions for one profile under its gate."""
+    from .control_mcp import organization_platform_servers
+    from .extension_engine import active_catalog_servers, read_config
+
+    state = load_state(profile)
+    generation = str(state.get("profile_generation") or "")
+    if not _GENERATION.fullmatch(generation):
+        return "not_configured"
+    try:
+        configured = active_catalog_servers(read_config(profile), state)
+    except Exception:
+        return "unavailable"
+    if not isinstance(configured, dict):
+        return "unavailable"
+    servers = {**organization_platform_servers(), **configured}
+    target = f"xnobrain-{catalog_id}" if catalog_id else None
+    if target is not None:
+        raw_config = servers.get(target)
+        if raw_config is None:
+            return "not_configured"
+        candidates = {target: raw_config}
+    else:
+        candidates = servers
     scope = _profile_scope(profile)
-    with _MANAGER_LOCK:
-        for key, entry in _CUSTOM_STATUS.items():
-            if key[0] == scope and entry.get("status") == "needs_sign_in":
+
+    # Prepare every candidate before touching any live session, so a config
+    # that cannot be accepted leaves the old task running.
+    prepared: list[tuple[str, dict[str, Any], str, dict[str, Any]]] = []
+    for logical_name, raw_config in candidates.items():
+        try:
+            resolved = _accepted_config(profile, generation, logical_name, raw_config)
+        except Exception:
+            key = _task_key(scope, generation, logical_name)
+            proxied = is_control_proxy(raw_config)
+            _CUSTOM_STATUS[key] = {
+                "status": "needs_sign_in" if proxied else "unavailable",
+                "source": _source_digest(raw_config),
+            }
+            _LOGGER.warning("MCP server %r could not be reconnected", logical_name)
+            continue
+        prepared.append((logical_name, raw_config, _config_digest(resolved), resolved))
+
+    reconnected = False
+    for logical_name, raw_config, config_digest, resolved in prepared:
+        key = _task_key(scope, generation, logical_name)
+        with _MANAGER_LOCK:
+            old = _MANAGED_TASKS.pop(key, None)
+            if old is not None:
+                _stop_task(old)
+            entry = _CUSTOM_STATUS.get(key)
+            if entry is not None:
                 entry.pop("retry_after", None)
                 entry.pop("failures", None)
-    from .extension_engine import refresh_profile_mcp
-
-    refresh_profile_mcp(profile)
+            task = ManagedMCPServerTask(
+                _server_id(profile, generation, logical_name), scope, generation, logical_name
+            )
+            task._config_digest = config_digest
+            task._control_proxy = is_control_proxy(resolved)
+            task._profile_home = profile
+            _install_stderr_routing()
+            try:
+                _register_task(task)
+                _MANAGED_TASKS[key] = task
+                with profile_context(profile):
+                    _start_task(task, resolved)
+            except Exception as error:
+                _MANAGED_TASKS.pop(key, None)
+                _CUSTOM_STATUS[key] = {
+                    "status": _status_from_control_error(error)
+                    if task._control_proxy
+                    else "unavailable",
+                    "digest": config_digest,
+                    "source": _source_digest(raw_config),
+                }
+                _LOGGER.warning("MCP server %r is unavailable after reconnect", logical_name)
+                continue
+            try:
+                _require_generation(profile, generation)
+            except ValueError:
+                _MANAGED_TASKS.pop(key, None)
+                _stop_task(task)
+                raise
+            if task.session is None:
+                continue
+            previous = _CUSTOM_STATUS.get(key) or {}
+            connection_generation = int(getattr(task, "_connection_generation", 0))
+            if connection_generation <= 0:
+                connection_generation = int(previous.get("generation", 0)) + 1
+                task._connection_generation = connection_generation
+            _CUSTOM_STATUS[key] = {
+                "status": "connected",
+                "digest": config_digest,
+                "generation": connection_generation,
+                "source": _source_digest(raw_config),
+            }
+            reconnected = True
+    return "reconnected" if reconnected else "unavailable"
 
 
 def _is_unauthorized(error: BaseException) -> bool:
@@ -305,16 +423,37 @@ def _status_from_control_error(error: BaseException) -> str:
     return "unavailable"
 
 
+def _is_stdio(config: dict[str, Any]) -> bool:
+    command = config.get("command")
+    return isinstance(command, str) and bool(command.strip())
+
+
 def _resolved_config(
     profile: Path,
     config: dict[str, Any],
     *,
     interpolate: bool = True,
+    allow_query: bool = False,
+    stdio: bool = False,
 ) -> dict[str, Any]:
     from tools import mcp_tool
 
     from .extension_engine import _profile_secret_context
 
+    if stdio and isinstance(config, dict) and _is_stdio(config):
+        # The profile's own server runs as the Runtime user, unsandboxed; only
+        # a mixed or OAuth entry is refused. Same ${VAR} scope as HTTP servers.
+        if "url" in config or "xnobrain_connection_id" in config:
+            raise ValueError("A stdio MCP server cannot also define a URL or connection")
+        if str(config.get("auth") or "").lower() == "oauth":
+            raise ValueError("Managed MCP integrations support remote header authentication only")
+        with profile_context(profile), _profile_secret_context(profile):
+            resolved = _bounded_timeout(mcp_tool._interpolate_env_vars(config))
+        if "idle_timeout_seconds" not in resolved and "idle_timeout_seconds" not in (
+            resolved.get("lifecycle") or {}
+        ):
+            resolved["idle_timeout_seconds"] = _DEFAULT_STDIO_IDLE_SECONDS
+        return resolved
     if not isinstance(config, dict) or not isinstance(config.get("url"), str):
         raise ValueError("Managed MCP integrations require an HTTPS endpoint")
     oauth = str(config.get("auth") or "").lower() == "oauth"
@@ -328,7 +467,7 @@ def _resolved_config(
     else:
         public_https(config["url"])
     parsed = urlsplit(config["url"])
-    if parsed.query:
+    if parsed.query and (control_proxy or not allow_query):
         raise ValueError("Managed MCP endpoint query strings are unsupported")
 
     if control_proxy:
@@ -347,6 +486,10 @@ def _resolved_config(
         # to another routed workspace.
         with profile_context(profile), _profile_secret_context(profile):
             resolved = mcp_tool._interpolate_env_vars(config)
+    return _bounded_timeout(resolved)
+
+
+def _bounded_timeout(resolved: Any) -> dict[str, Any]:
     if not isinstance(resolved, dict):
         raise ValueError("Managed MCP configuration is invalid")
     # Connecting holds the process-wide manager lock, so a server's own timeout
@@ -427,6 +570,41 @@ class _PinnedHTTPSMCPServerTask:
             return self._reconnect_or_reraise_group(error)
 
 
+def _profile_stderr_log() -> Any:
+    """Return the append-mode stderr log of the profile running this task."""
+    profile = _STDERR_PROFILE.get()
+    if profile is None:
+        return _HERMES_STDERR_LOG()
+    with _STDERR_LOCK:
+        handle = _STDERR_LOGS.get(profile)
+        if handle is None or handle.closed:
+            try:
+                log_dir = profile / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                handle = open(
+                    log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1
+                )
+            except OSError:
+                return open(os.devnull, "w", encoding="utf-8")
+            _STDERR_LOGS[profile] = handle
+        return handle
+
+
+def _install_stderr_routing() -> None:
+    """Make Hermes' stderr helper follow the task's profile, without editing Hermes."""
+    global _STDERR_PATCHED, _HERMES_STDERR_LOG
+    from tools import mcp_tool
+
+    with _STDERR_LOCK:
+        if not _STDERR_PATCHED:
+            _HERMES_STDERR_LOG = mcp_tool._get_mcp_stderr_log
+            mcp_tool._get_mcp_stderr_log = _profile_stderr_log
+            _STDERR_PATCHED = True
+
+
+_HERMES_STDERR_LOG: Any = None
+
+
 class ManagedMCPServerTask(_PinnedHTTPSMCPServerTask, MCPServerTask):
     """Native MCP task with profile-scoped tool registration and ownership."""
 
@@ -438,6 +616,7 @@ class ManagedMCPServerTask(_PinnedHTTPSMCPServerTask, MCPServerTask):
         "_registration_current",
         "_config_digest",
         "_control_proxy",
+        "_profile_home",
     )
 
     def __init__(self, server_id: str, scope: str, generation: str, logical_name: str):
@@ -448,6 +627,14 @@ class ManagedMCPServerTask(_PinnedHTTPSMCPServerTask, MCPServerTask):
         self._registration_previous: dict[str, Any] = {}
         self._registration_current: dict[str, Any] = {}
         self._control_proxy = False
+        self._profile_home: Path | None = None
+
+    async def _run_stdio(self, config: dict[str, Any]):
+        token = _STDERR_PROFILE.set(self._profile_home)
+        try:
+            return await super()._run_stdio(config)
+        finally:
+            _STDERR_PROFILE.reset(token)
 
     def _register_profile_tools(self) -> list[str]:
         from tools import mcp_tool
@@ -619,6 +806,35 @@ def _stop_task(task: ManagedMCPServerTask) -> None:
         _remove_task(task)
 
 
+def _is_unresolved(error: Exception) -> bool:
+    """Return whether the endpoint's DNS lookup failed, rather than its policy check."""
+    return isinstance(error, AgentAPIError) and error.code == "dependency_unavailable"
+
+
+def _resolution_cooling_down(key: tuple[str, str, str], source: str) -> bool:
+    entry = _CUSTOM_STATUS.get(key) or {}
+    return (
+        bool(entry.get("unresolved"))
+        and entry.get("source") == source
+        and entry.get("retry_after", 0.0) > time.monotonic()
+    )
+
+
+def _mark_unresolved(key: tuple[str, str, str], source: str) -> None:
+    previous = _CUSTOM_STATUS.get(key) or {}
+    same = previous.get("unresolved") and previous.get("source") == source
+    failures = (int(previous.get("failures", 0)) if same else 0) + 1
+    delay = min(_RETRY_BASE_SECONDS * 2 ** (failures - 1), _RETRY_MAX_SECONDS)
+    _CUSTOM_STATUS[key] = {
+        "status": "unavailable",
+        "unresolved": True,
+        "source": source,
+        "failures": failures,
+        "retry_after": time.monotonic() + delay,
+    }
+    _LOGGER.warning("MCP server %r could not be resolved; retrying in %ds", key[2], int(delay))
+
+
 def sync_profile_mcp(
     profile: Path,
     generation: str,
@@ -628,11 +844,11 @@ def sync_profile_mcp(
 ) -> dict[str, Any]:
     """Connect/update this profile generation's MCP servers.
 
-    Catalog servers in ``managed_servers`` fail closed: an invalid or
-    unreachable one raises. Profile-defined ``custom_servers`` and the
-    ``plugin_servers`` of enabled portable plugins are optional: each invalid
-    one is skipped as ``rejected`` and each unreachable one as ``unavailable``
-    with a retry cooldown, so one bad server never blocks a turn. Plugin
+    An invalid catalog server in ``managed_servers`` raises. Profile-defined
+    ``custom_servers`` and the ``plugin_servers`` of enabled portable plugins
+    are optional: each invalid one is skipped as ``rejected``. An unreachable
+    server from any source is skipped as ``unavailable`` with a retry
+    cooldown, so lost network access never blocks a turn. Plugin
     servers never get secret placeholders resolved. All sources share one
     desired set because stale tasks in the profile scope are stopped.
     """
@@ -664,19 +880,22 @@ def sync_profile_mcp(
                 continue
             key = _task_key(scope, generation, logical_name)
             sources[key] = _source_digest(raw_config)
+            if _resolution_cooling_down(key, sources[key]):
+                rejected.add(key)
+                continue
             try:
                 resolved = _accepted_config(profile, generation, logical_name, raw_config)
-            except Exception:
-                proxied = is_control_proxy(raw_config)
-                if not proxied:
+            except Exception as error:
+                if _is_unresolved(error):
+                    _mark_unresolved(key, sources[key])
+                elif is_control_proxy(raw_config):
+                    _CUSTOM_STATUS[key] = {"status": "unavailable"}
+                else:
                     raise
-                _CUSTOM_STATUS[key] = {"status": "unavailable"}
                 rejected.add(key)
                 continue
             desired[key] = (_config_digest(resolved), resolved)
-            proxied = is_control_proxy(raw_config)
-            if proxied:
-                optional.add(key)
+            optional.add(key)
         optional_sources = (
             (CUSTOM_PREFIX, custom_servers, True),
             (PLUGIN_PREFIX, plugin_servers, False),
@@ -692,17 +911,28 @@ def sync_profile_mcp(
                 logical_name = prefix + name
                 key = _task_key(scope, generation, logical_name)
                 sources[key] = _source_digest(raw_config)
+                if _resolution_cooling_down(key, sources[key]):
+                    rejected.add(key)
+                    continue
                 try:
                     resolved = _accepted_config(
-                        profile, generation, logical_name, raw_config, interpolate=interpolate
+                        profile,
+                        generation,
+                        logical_name,
+                        raw_config,
+                        interpolate=interpolate,
+                        stdio=prefix == CUSTOM_PREFIX,
                     )
-                except Exception:
+                except Exception as error:
+                    rejected.add(key)
+                    if _is_unresolved(error):
+                        _mark_unresolved(key, sources[key])
+                        continue
                     proxied = is_control_proxy(raw_config)
                     _CUSTOM_STATUS[key] = {
                         "status": "needs_sign_in" if proxied else "rejected",
                         "source": sources[key],
                     }
-                    rejected.add(key)
                     _LOGGER.warning("MCP server %r was rejected for native turns", logical_name)
                     continue
                 desired[key] = (_config_digest(resolved), resolved)
@@ -744,6 +974,8 @@ def sync_profile_mcp(
                     task = ManagedMCPServerTask(server_id, scope, generation, key[2])
                     task._config_digest = config_digest
                     task._control_proxy = is_control_proxy(config)
+                    task._profile_home = profile
+                    _install_stderr_routing()
                     try:
                         _register_task(task)
                         _MANAGED_TASKS[key] = task
@@ -751,7 +983,12 @@ def sync_profile_mcp(
                             _start_task(task, config)
                     except Exception as error:
                         _MANAGED_TASKS.pop(key, None)
-                        if key not in optional:
+                        if (
+                            key[2] in managed_servers
+                            and isinstance(error, AgentAPIError)
+                            and not _is_unresolved(error)
+                        ):
+                            # A catalog endpoint the network policy refuses.
                             raise
                         failures = (
                             int(previous.get("failures", 0))
@@ -786,7 +1023,16 @@ def sync_profile_mcp(
                 if task.session is not None:
                     connected.append(key[2])
                     if key in optional:
-                        _CUSTOM_STATUS[key] = {"status": "connected", "digest": config_digest}
+                        status_previous = _CUSTOM_STATUS.get(key) or {}
+                        connection_generation = int(getattr(task, "_connection_generation", 0))
+                        if connection_generation <= 0:
+                            connection_generation = int(status_previous.get("generation", 0)) + 1
+                            task._connection_generation = connection_generation
+                        _CUSTOM_STATUS[key] = {
+                            "status": "connected",
+                            "digest": config_digest,
+                            "generation": connection_generation,
+                        }
             # Remember which saved config each status describes, so a status
             # is never shown for a config that changed after this turn.
             for key, source in sources.items():
@@ -803,11 +1049,18 @@ def _accepted_config(
     raw_config: Any,
     *,
     interpolate: bool = True,
+    stdio: bool = False,
 ) -> dict[str, Any]:
     from tools import mcp_tool
 
     server_id = _server_id(profile, generation, logical_name)
-    resolved = _resolved_config(profile, raw_config, interpolate=interpolate)
+    resolved = _resolved_config(
+        profile,
+        raw_config,
+        interpolate=interpolate,
+        allow_query=logical_name.startswith(PLUGIN_PREFIX),
+        stdio=stdio,
+    )
     filtered = mcp_tool._filter_suspicious_mcp_servers({server_id: resolved})
     if server_id not in filtered:
         raise ValueError("Managed MCP server configuration was rejected")
@@ -835,6 +1088,9 @@ def _unsupported_in_chat(config: dict[str, Any]) -> bool:
     rejection needs DNS and is reported after a native turn instead.
     """
     oauth = str(config.get("auth") or "").lower() == "oauth"
+    if _is_stdio(config):
+        # Only profile-defined servers reach here, and those may run stdio.
+        return "url" in config or "xnobrain_connection_id" in config or oauth
     if "command" in config or oauth:
         return True
     url = config.get("url")
@@ -938,7 +1194,13 @@ def disconnect_profile_mcp(
             if selected is not None and key[2] not in selected:
                 continue
             _MANAGED_TASKS.pop(key, None)
+            _CUSTOM_STATUS.pop(key, None)
             _stop_task(task)
+    if selected is None:
+        with _STDERR_LOCK:
+            handle = _STDERR_LOGS.pop(profile, None)
+        if handle is not None:
+            handle.close()
 
 
 def profile_mcp_status(profile: Path, generation: str) -> dict[str, dict[str, Any]]:
@@ -959,6 +1221,7 @@ def profile_mcp_status(profile: Path, generation: str) -> dict[str, dict[str, An
                 if task.session is not None and task._ready.is_set()
                 else "unavailable",
                 "tools_count": len(task._registered_tool_names),
+                "generation": int(getattr(task, "_connection_generation", 0)),
             }
             for logical_name, task in tasks.items()
         }
@@ -968,6 +1231,7 @@ def profile_mcp_status(profile: Path, generation: str) -> dict[str, dict[str, An
                     "connected": False,
                     "status": str(entry.get("status") or "unavailable"),
                     "tools_count": 0,
+                    "generation": int(entry.get("generation", 0)),
                 }
                 for key, entry in _CUSTOM_STATUS.items()
                 if key[0] == scope

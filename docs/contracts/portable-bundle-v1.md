@@ -46,6 +46,16 @@ limit at the destination; older Runtimes still reject bundles over 20,000 files.
 
 Apply uses staging and atomic publish. Ownership and conflicting IDs are remapped consistently, crons are paused, persistent approvals reset, providers disconnected, and custom executable content quarantined. An import report lists every transformation and warning.
 
+An imported profile keeps the recipe record of each managed catalog MCP install
+(catalog ID, server name, endpoint mode, recipe revision), but never its
+endpoint, headers or Control connection: an archive must not choose where the
+agent connects. Each install comes back installed but disabled
+(`auth_configured: false`) and is listed as `disabled`; enabling it from the
+Library or the Brain connect card re-resolves the endpoint from Control's
+catalog recipe, exactly like a fresh install. The channel owner binding is not
+portable either; an imported profile drops a binding that names another agent
+so the normal connect flow binds it to the importing owner.
+
 Imported profiles discard archive credentials and authentication files. The
 server copies authentication and provider connection material from its default
 profile, then accepts values only for environment names reported missing by

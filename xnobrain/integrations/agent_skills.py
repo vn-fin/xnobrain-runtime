@@ -449,21 +449,37 @@ class AgentSkillsMixin:
         profile_dir: Path,
         before: set[str],
     ) -> set[str]:
+        from .extension_policy import update_config
+
         new_skill_ids = self._skill_ids_for_profile(profile_dir) - before
         if not new_skill_ids:
             return set()
-        config = self._read_config(profile_dir)
-        disabled = self._disabled_skills(config)
-        self._write_disabled_skills(profile_dir, config, disabled | new_skill_ids)
+
+        def _mutate(config: dict[str, Any]) -> None:
+            disabled = self._disabled_skills(config) | new_skill_ids
+            self._normalize_agent_skill_config(config)
+            skills_config = config.get("skills")
+            if not isinstance(skills_config, dict):
+                skills_config = {}
+                config["skills"] = skills_config
+            skills_config["disabled"] = sorted(disabled)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
         return new_skill_ids
 
     def _clear_seeded_disabled_skills(self, profile_dir: Path) -> None:
+        from .extension_policy import update_config
+
         config = self._read_config(profile_dir)
-        skills_config = config.get("skills")
-        if isinstance(skills_config, dict):
-            skills_config["disabled"] = []
-            with (profile_dir / "config.yaml").open("w", encoding="utf-8") as file:
-                yaml.safe_dump(config, file, sort_keys=False, allow_unicode=False)
+        if not isinstance(config.get("skills"), dict):
+            return
+
+        def _mutate(current: dict[str, Any]) -> None:
+            skills_config = current.get("skills")
+            if isinstance(skills_config, dict):
+                skills_config["disabled"] = []
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _normalize_agent_skill_config(self, config: dict[str, Any]) -> None:
         shared_dir = str(self.root_profile / "skills")
@@ -555,13 +571,22 @@ class AgentSkillsMixin:
         return disabled
 
     def _set_skill_enabled(self, profile_dir: Path, skill_id: str, enabled: bool) -> None:
-        config = self._read_config(profile_dir)
-        disabled = self._disabled_skills(config)
-        if enabled:
-            disabled.discard(skill_id)
-        else:
-            disabled.add(skill_id)
-        self._write_disabled_skills(profile_dir, config, disabled)
+        from .extension_policy import update_config
+
+        def _mutate(config: dict[str, Any]) -> None:
+            disabled = self._disabled_skills(config)
+            if enabled:
+                disabled.discard(skill_id)
+            else:
+                disabled.add(skill_id)
+            self._normalize_agent_skill_config(config)
+            skills_config = config.get("skills")
+            if not isinstance(skills_config, dict):
+                skills_config = {}
+                config["skills"] = skills_config
+            skills_config["disabled"] = sorted(disabled)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _write_disabled_skills(
         self,
@@ -569,14 +594,17 @@ class AgentSkillsMixin:
         config: dict[str, Any],
         disabled: set[str],
     ) -> None:
-        self._normalize_agent_skill_config(config)
-        skills_config = config.get("skills")
-        if not isinstance(skills_config, dict):
-            skills_config = {}
-            config["skills"] = skills_config
-        skills_config["disabled"] = sorted(disabled)
-        with (profile_dir / "config.yaml").open("w", encoding="utf-8") as file:
-            yaml.safe_dump(config, file, sort_keys=False, allow_unicode=False)
+        from .extension_policy import update_config
+
+        def _mutate(current: dict[str, Any]) -> None:
+            self._normalize_agent_skill_config(current)
+            skills_config = current.get("skills")
+            if not isinstance(skills_config, dict):
+                skills_config = {}
+                current["skills"] = skills_config
+            skills_config["disabled"] = sorted(disabled)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _read_skill_frontmatter(self, path: Path) -> dict[str, Any]:
         try:

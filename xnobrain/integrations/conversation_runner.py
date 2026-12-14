@@ -1628,6 +1628,9 @@ class ConversationRunnerMixin:
                     from .integration_connect_tools import install_tools as install_connect_tools
 
                     install_connect_tools(agent, conversation_id, profile_dir)
+                    from .integration_status_tools import install_tools as install_status_tools
+
+                    install_status_tools(agent, conversation_id, profile_dir)
                 if channel_bots:
                     from .channel_bot_tools import install_tools as install_channel_bot_tools
 
@@ -1818,6 +1821,7 @@ class ConversationRunnerMixin:
                     channels_service=getattr(manager, "channels_service", None),
                     host_authority=connect_host,
                     mcp_grant=prepared.get("_mcp_grant") or "",
+                    mcp_service=getattr(manager, "mcp", None),
                 )
             )
         if channel_bots and getattr(manager, "channel_bots_service", None):

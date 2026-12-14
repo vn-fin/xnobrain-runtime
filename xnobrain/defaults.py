@@ -13,12 +13,15 @@ BRAIN_AGENT_ALIASES = frozenset({BRAIN_AGENT_ID, "big brother", "default"})
 BRAIN_NAME_ALIAS = "brain"
 BRAIN_DESCRIPTION = "Platform coordinator for agents, skills, usage, and Kanban work."
 BRAIN_SKILL_ID = "brain-control"
+BRAIN_INTEGRATIONS_SKILL_ID = "brain-integrations"
 BRAIN_SKILL_CATEGORY = "brain"
 # Former control-skill identifiers remain protected so a stale install can
 # never be copied into, edited from, or removed through a named profile.
 LEGACY_BRAIN_SKILL_ID = "big-brother-control"
 LEGACY_BRAIN_SKILL_CATEGORY = "big-brother"
-BRAIN_PROTECTED_SKILL_IDS = frozenset({BRAIN_SKILL_ID, LEGACY_BRAIN_SKILL_ID})
+BRAIN_PROTECTED_SKILL_IDS = frozenset(
+    {BRAIN_SKILL_ID, BRAIN_INTEGRATIONS_SKILL_ID, LEGACY_BRAIN_SKILL_ID}
+)
 BRAIN_PROTECTED_SKILL_CATEGORIES = frozenset({BRAIN_SKILL_CATEGORY, LEGACY_BRAIN_SKILL_CATEGORY})
 CUSTOM_SKILL_CATEGORY = "custom"
 BRAIN_NATIVE_TOOLSETS = (

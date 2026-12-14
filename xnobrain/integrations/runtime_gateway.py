@@ -35,10 +35,12 @@ from xnobrain.trusted_context import (
     TRUSTED_SIGNATURE_HEADER,
     TRUSTED_SUBJECT_HEADER,
     TRUSTED_TENANT_HEADER,
+    agent_management_path_agent,
     decode_verified_catalog_recipe,
     decode_verified_conversation_context,
     decode_verified_native_provider_intent,
     principal_signature,
+    run_start_agent,
     snapshot_intent,
     snapshot_signature,
     verify_channel_manager,
@@ -157,12 +159,15 @@ def _verified_catalog_recipe_headers(
     tenant_id: str,
     organization_id: str,
 ) -> list[tuple[str, str]]:
-    """Relay only the Control-signed install recipe for the exact install route."""
-    if (
-        method != "POST"
-        or not path.startswith("/xnobrain/api/runtime/v1/agents-plugins/")
-        or not path.endswith("/install-catalog")
-    ):
+    """Relay verified recipes only for installs and matching catalog detaches."""
+    route = re.fullmatch(
+        r"/xnobrain/api/runtime/v1/"
+        r"(?:agents-plugins/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/"
+        r"(?:install-catalog|([A-Za-z0-9][A-Za-z0-9._-]{0,127})/disconnect)"
+        r"|agents-integrations/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/operations)",
+        path,
+    )
+    if method != "POST" or not route or ".." in path:
         return []
     captured: dict[str, list[str]] = {}
     for header in values:
@@ -189,7 +194,7 @@ def _verified_catalog_recipe_headers(
         encoded_recipe,
         signature,
     )
-    if verified is None:
+    if verified is None or (route[1] is not None and verified.get("id") != route[1]):
         return []
     return [
         (TRUSTED_CATALOG_RECIPE_HEADER, encoded_recipe),
@@ -247,8 +252,19 @@ def _verified_native_provider_intent_headers(
 
 
 def _verified_channel_manager_headers(
-    values, token: str, method: str, path: str, subject: str, tenant_id: str, organization_id: str
+    values,
+    token: str,
+    method: str,
+    path: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+    raw_query: str = "",
 ) -> list[tuple[str, str]]:
+    """Relay one Control-signed management grant for the path's exact agent."""
+    path_agent = agent_management_path_agent(path) or run_start_agent(path, method, raw_query)
+    if not path_agent:
+        return []
     captured = {CHANNEL_MANAGE_AGENT_HEADER: [], CHANNEL_MANAGE_SIGNATURE_HEADER: []}
     for header in values:
         name = str(header.name or "").strip().lower()
@@ -258,11 +274,16 @@ def _verified_channel_manager_headers(
     signatures = captured[CHANNEL_MANAGE_SIGNATURE_HEADER]
     if len(agents) != 1 or len(signatures) != 1:
         return []
+    if agents[0] != path_agent:
+        return []
     if not verify_channel_manager(
         token, method, path, subject, tenant_id, organization_id, agents[0], signatures[0]
     ):
         return []
-    return [(CHANNEL_MANAGE_AGENT_HEADER, agents[0]), (CHANNEL_MANAGE_SIGNATURE_HEADER, signatures[0])]
+    return [
+        (CHANNEL_MANAGE_AGENT_HEADER, agents[0]),
+        (CHANNEL_MANAGE_SIGNATURE_HEADER, signatures[0]),
+    ]
 
 
 def _verified_snapshot_headers(
@@ -547,7 +568,14 @@ class RuntimeGatewayService(
         )
         relay_headers.extend(
             _verified_channel_manager_headers(
-                head.headers, self._token, method, path, subject, tenant_id, organization_id
+                head.headers,
+                self._token,
+                method,
+                path,
+                subject,
+                tenant_id,
+                organization_id,
+                raw_query,
             )
         )
         relay_headers.extend(
