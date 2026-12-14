@@ -23,6 +23,16 @@ def install_extension_validation_handler(app) -> None:
 
     async def handle(request, error):
         operation = getattr(request.scope.get("route"), "name", "")
+        if operation == "integrations_operation_apply":
+            return JSONResponse(
+                {
+                    "success": False,
+                    "message": "Invalid integration operation",
+                    "error": {"code": "invalid_integration_operation"},
+                    "status_code": 422,
+                },
+                status_code=422,
+            )
         if operation.startswith("team_rooms_") or operation == "organization_team_execution":
             return JSONResponse(
                 {

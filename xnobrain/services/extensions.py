@@ -18,7 +18,9 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -780,7 +782,7 @@ class ExtensionsService:
             "custom_mcp_servers": custom_mcp_rows,
             "custom_mcp_revisions": custom_mcp_revisions,
             "mcp_detach_version": 2,
-            "integration_ops_version": 1,
+            "integration_ops_version": 2,
         }
 
     @staticmethod
@@ -2410,7 +2412,46 @@ class ExtensionsService:
         return self.store.cancel(agent_id, owner, operation_id)
 
     _MAX_INTEGRATION_OPS = 500
+    _INTEGRATION_OPS_RETENTION_DAYS = 30
     _INTEGRATION_OP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
+
+    @staticmethod
+    def _utc_now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _parse_integration_op_timestamp(value: Any) -> datetime | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @classmethod
+    def _prune_integration_ops(
+        cls, entries: list[dict[str, Any]], *, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        current = now or datetime.now(timezone.utc)
+        cutoff = current - timedelta(days=cls._INTEGRATION_OPS_RETENTION_DAYS)
+        done_indices = [
+            idx for idx, entry in enumerate(entries) if entry.get("state") != "applying"
+        ]
+        if len(done_indices) <= cls._MAX_INTEGRATION_OPS:
+            return list(entries)
+        recent_tail = set(done_indices[-cls._MAX_INTEGRATION_OPS :])
+        kept: list[dict[str, Any]] = []
+        for idx, entry in enumerate(entries):
+            if entry.get("state") == "applying" or idx in recent_tail:
+                kept.append(entry)
+                continue
+            recorded_at = cls._parse_integration_op_timestamp(entry.get("recorded_at"))
+            if recorded_at is not None and recorded_at >= cutoff:
+                kept.append(entry)
+        return kept
 
     @staticmethod
     def _integration_ops_path(profile: Path) -> Path:
@@ -2436,12 +2477,12 @@ class ExtensionsService:
     def _save_integration_ops(self, profile: Path, entries: list[dict[str, Any]]) -> None:
         extension_policy.atomic_json(
             self._integration_ops_path(profile),
-            {"version": 1, "entries": entries[-self._MAX_INTEGRATION_OPS :]},
+            {"version": 1, "entries": self._prune_integration_ops(entries)},
         )
 
     @staticmethod
     def _integration_op_digest(payload: Mapping[str, Any]) -> str:
-        canonical = {
+        canonical: dict[str, Any] = {
             "op_id": payload["op_id"],
             "kind": payload["kind"],
             "target_id": payload["target_id"],
@@ -2449,9 +2490,86 @@ class ExtensionsService:
             "expected_revision": payload["expected_revision"],
             "connection_id": payload.get("connection_id"),
         }
+        if payload.get("server") is not None:
+            canonical["server"] = payload["server"]
         return hashlib.sha256(
             json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+
+    def _integration_target_snapshot(
+        self, profile: Path, kind: str, target_id: str
+    ) -> tuple[bool, int, dict[str, Any]]:
+        state = self._state(profile)
+        if kind == "catalog_mcp":
+            record = state["mcp"].get(target_id)
+            exists = isinstance(record, dict) and record.get("state") != "removed"
+            current_rev = int(record.get("revision", 1)) if isinstance(record, dict) else 0
+            enabled = exists and bool(record.get("enabled", False))
+            return exists, current_rev, {"enabled": enabled}
+        if kind == "plugin":
+            record = state["plugins"].get(target_id)
+            artifact = profile / "plugins" / target_id
+            exists = isinstance(record, dict) or (artifact.is_dir() and not artifact.is_symlink())
+            current_rev = (
+                int(record.get("revision", 1)) if isinstance(record, dict) else (1 if exists else 0)
+            )
+            enabled = exists and self._plugin_enabled(profile, target_id)
+            return exists, current_rev, {"enabled": enabled}
+        config = self._read_profile_config(profile)
+        servers = config.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            raise ServiceError("MCP config is invalid", status=409, code="invalid_mcp_config")
+        custom = extension_engine._custom_mcp_servers(profile, config, state)
+        exists = target_id in custom
+        revs = state.get("custom_mcp_revisions") or {}
+        current_rev = int(revs.get(target_id, 1)) if exists else int(revs.get(target_id, 0))
+        entry = custom.get(target_id)
+        enabled = exists and extension_engine._is_mcp_enabled(entry)
+        conn_id = entry.get("xnobrain_connection_id") if isinstance(entry, dict) else None
+        return exists, current_rev, {"enabled": enabled, "connection_id": conn_id}
+
+    @staticmethod
+    def _integration_has_action_effect(
+        kind: str,
+        action: str,
+        exists: bool,
+        info: Mapping[str, Any],
+        applying_entry: Mapping[str, Any],
+    ) -> bool:
+        if action == "enable":
+            return exists and bool(info.get("enabled"))
+        if action in {"disable", "detach"}:
+            return (not exists) or (not bool(info.get("enabled")))
+        if action == "remove":
+            return not exists
+        if action == "create":
+            return (
+                kind == "custom_mcp"
+                and exists
+                and info.get("connection_id") == applying_entry.get("connection_id")
+            )
+        return False
+
+    def _resolve_applying_entry(
+        self, profile: Path, entry: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        kind = str(entry.get("kind") or "")
+        target_id = str(entry.get("target_id") or "")
+        action = str(entry.get("action") or "")
+        before_revision = int(entry.get("before_revision", -1))
+        exists, current_rev, info = self._integration_target_snapshot(profile, kind, target_id)
+        if current_rev != before_revision and self._integration_has_action_effect(
+            kind, action, exists, info, entry
+        ):
+            return {
+                "op_id": str(entry.get("op_id") or ""),
+                "kind": kind,
+                "target_id": target_id,
+                "action": action,
+                "outcome": "applied",
+                "revision": current_rev,
+            }
+        return None
 
     def get_integration_operation(self, agent_id: str, op_id: str, trusted: Any) -> dict[str, Any]:
         profile, _owner = self._profile(agent_id, trusted, write_owner=False)
@@ -2459,9 +2577,32 @@ class ExtensionsService:
             raise ServiceError(
                 "Integration operation not found", status=404, code="integration_op_unknown"
             )
-        for entry in self._load_integration_ops(profile):
-            if entry.get("op_id") == op_id and isinstance(entry.get("result"), dict):
-                return dict(entry["result"])
+        with self._lifecycle(agent_id):
+            entries = self._load_integration_ops(profile)
+            for idx, entry in enumerate(entries):
+                if entry.get("op_id") != op_id:
+                    continue
+                if entry.get("state") == "applying":
+                    resolved = self._resolve_applying_entry(profile, entry)
+                    if resolved is not None:
+                        entries[idx] = {
+                            "op_id": op_id,
+                            "request_digest": entry.get("request_digest"),
+                            "state": "done",
+                            "result": resolved,
+                            "recorded_at": self._utc_now_iso(),
+                        }
+                        self._save_integration_ops(profile, entries)
+                        return resolved
+                    del entries[idx]
+                    self._save_integration_ops(profile, entries)
+                    raise ServiceError(
+                        "Integration operation not found",
+                        status=404,
+                        code="integration_op_unknown",
+                    )
+                if isinstance(entry.get("result"), dict):
+                    return dict(entry["result"])
         raise ServiceError(
             "Integration operation not found", status=404, code="integration_op_unknown"
         )
@@ -2478,6 +2619,7 @@ class ExtensionsService:
         action = str(body.get("action") or "")
         expected_revision = int(body["expected_revision"])
         connection_id = body.get("connection_id")
+        server = body.get("server")
         if kind in {"catalog_mcp", "plugin"}:
             if not _PLUGIN_ID.fullmatch(target_id):
                 raise ServiceError("Invalid target id", status=422, code="invalid_target_id")
@@ -2489,6 +2631,35 @@ class ExtensionsService:
         else:
             raise ServiceError("Invalid integration kind", status=422, code="invalid_kind")
 
+        if action not in {"enable", "disable", "detach", "remove", "create"}:
+            raise ServiceError(
+                "Invalid integration operation",
+                status=422,
+                code="invalid_integration_operation",
+            )
+        server_payload: dict[str, Any] | None = None
+        if action == "create":
+            if (
+                kind != "custom_mcp"
+                or expected_revision != 0
+                or not isinstance(server, Mapping)
+                or not isinstance(server.get("url"), str)
+            ):
+                raise ServiceError(
+                    "Invalid integration operation",
+                    status=422,
+                    code="invalid_integration_operation",
+                )
+            server_payload = {"url": str(server["url"])}
+            if server.get("xnobrain_connection_id") is not None:
+                server_payload["xnobrain_connection_id"] = str(server["xnobrain_connection_id"])
+        elif server is not None:
+            raise ServiceError(
+                "Invalid integration operation",
+                status=422,
+                code="invalid_integration_operation",
+            )
+
         request_digest = self._integration_op_digest(
             {
                 "op_id": op_id,
@@ -2497,22 +2668,62 @@ class ExtensionsService:
                 "action": action,
                 "expected_revision": expected_revision,
                 "connection_id": connection_id,
+                "server": server_payload,
             }
         )
         with self._lifecycle(agent_id):
             entries = self._load_integration_ops(profile)
-            for existing in entries:
+            for idx, existing in enumerate(entries):
                 if existing.get("op_id") != op_id:
                     continue
-                if existing.get("request_digest") == request_digest and isinstance(
-                    existing.get("result"), dict
-                ):
+                if existing.get("request_digest") != request_digest:
+                    raise ServiceError(
+                        "Operation id reused with a different request body",
+                        status=409,
+                        code="integration_op_conflict",
+                    )
+                if existing.get("state") == "applying":
+                    resolved = self._resolve_applying_entry(profile, existing)
+                    if resolved is not None:
+                        entries[idx] = {
+                            "op_id": op_id,
+                            "request_digest": request_digest,
+                            "state": "done",
+                            "result": resolved,
+                            "recorded_at": self._utc_now_iso(),
+                        }
+                        self._save_integration_ops(profile, entries)
+                        return resolved
+                    entries = [e for e in entries if e.get("op_id") != op_id]
+                    break
+                if isinstance(existing.get("result"), dict):
                     return dict(existing["result"])
+
+            if expected_revision == -1 and action not in {"disable", "detach"}:
                 raise ServiceError(
-                    "Operation id reused with a different request body",
+                    "Integration revision conflict",
                     status=409,
-                    code="integration_op_conflict",
+                    code="runtime_revision_conflict",
                 )
+            exists, before_revision, _info = self._integration_target_snapshot(
+                profile, kind, target_id
+            )
+            self._check_expected_revision(expected_revision, exists, before_revision)
+
+            applying_entry: dict[str, Any] = {
+                "op_id": op_id,
+                "request_digest": request_digest,
+                "state": "applying",
+                "kind": kind,
+                "target_id": target_id,
+                "action": action,
+                "before_revision": before_revision,
+                "recorded_at": self._utc_now_iso(),
+            }
+            if action == "create" and server_payload is not None:
+                applying_entry["connection_id"] = server_payload.get("xnobrain_connection_id")
+            entries.append(applying_entry)
+            self._save_integration_ops(profile, entries)
 
             outcome, revision = self._execute_integration_operation(
                 agent_id,
@@ -2522,6 +2733,7 @@ class ExtensionsService:
                 action=action,
                 expected_revision=expected_revision,
                 connection_id=connection_id,
+                server=server_payload,
                 trusted=trusted,
             )
             result = {
@@ -2532,11 +2744,14 @@ class ExtensionsService:
                 "outcome": outcome,
                 "revision": revision,
             }
+            entries = [e for e in entries if e.get("op_id") != op_id]
             entries.append(
                 {
                     "op_id": op_id,
                     "request_digest": request_digest,
+                    "state": "done",
                     "result": result,
+                    "recorded_at": self._utc_now_iso(),
                 }
             )
             self._save_integration_ops(profile, entries)
@@ -2552,6 +2767,7 @@ class ExtensionsService:
         action: str,
         expected_revision: int,
         connection_id: Any,
+        server: Mapping[str, Any] | None = None,
         trusted: Any,
     ) -> tuple[str, int]:
         state = self._state(profile)
@@ -2636,6 +2852,21 @@ class ExtensionsService:
         revs = state.setdefault("custom_mcp_revisions", {})
         current_rev = int(revs.get(target_id, 1)) if exists else 0
         self._check_expected_revision(expected_revision, exists, current_rev)
+        if action == "create":
+            self._snapshot_config(agent_id, profile)
+            try:
+                self.agents.mutate_mcp(
+                    agent_id,
+                    {
+                        "action": "create",
+                        "name": target_id,
+                        "server": dict(server or {}),
+                    },
+                )
+            except AgentAPIError as exc:
+                raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
+            updated_revs = self._state(profile).get("custom_mcp_revisions") or {}
+            return "applied", int(updated_revs.get(target_id, 1))
         if action == "enable":
             if not exists:
                 raise ServiceError("MCP server not found", status=404, code="mcp_server_not_found")

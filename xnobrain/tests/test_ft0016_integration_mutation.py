@@ -401,13 +401,13 @@ class FT0016ContractTests(unittest.TestCase):
         self.assertIn("docs", extension_engine.effective_mcp_servers(self.profile))
 
     def test_item6_and_7_operations_ledger_revisions_and_gateway(self):
-        # Inventory reports integration_ops_version: 1.
+        # Inventory reports integration_ops_version: 2.
         with (
             patch.object(extension_engine, "plugin_inventory", return_value=[]),
             patch.object(extension_engine, "mcp_status", return_value=[]),
         ):
             inv = self.ext_service.list_plugins("research", self.trusted)
-        self.assertEqual(inv["integration_ops_version"], 1)
+        self.assertEqual(inv["integration_ops_version"], 2)
 
         # Unknown op_id -> 404 integration_op_unknown.
         with self.assertRaises(ServiceError) as unknown_err:
@@ -568,6 +568,337 @@ class FT0016ContractTests(unittest.TestCase):
             ),
             {},
         )
+
+    def test_custom_mcp_create_replay_conflict_invalid_and_route_404_code(self):
+        import asyncio
+        import hashlib
+        import hmac
+        from types import SimpleNamespace
+
+        import httpx
+        from fastapi import FastAPI
+
+        from xnobrain.handlers import APIHandlers
+        from xnobrain.handlers.extension_validation import install_extension_validation_handler
+        from xnobrain.handlers.operations.extensions import operations as extension_operations
+        from xnobrain.routes import setup_routes
+        from xnobrain.trusted_context import (
+            CHANNEL_MANAGE_AGENT_HEADER,
+            CHANNEL_MANAGE_SIGNATURE_HEADER,
+            TRUSTED_ORGANIZATION_HEADER,
+            TRUSTED_SIGNATURE_HEADER,
+            TRUSTED_SUBJECT_HEADER,
+            TRUSTED_TENANT_HEADER,
+            principal_signature,
+        )
+
+        conn_id = "11111111-2222-3333-4444-555555555555"
+        payload = {
+            "op_id": "op-create-1:research",
+            "kind": "custom_mcp",
+            "target_id": "my-custom",
+            "action": "create",
+            "expected_revision": 0,
+            "server": {
+                "url": "https://custom.example.com/mcp",
+                "xnobrain_connection_id": conn_id,
+            },
+        }
+        res = self.ext_service.apply_integration_operation("research", payload, self.trusted)
+        self.assertEqual(res["outcome"], "applied")
+        self.assertEqual(res["revision"], 1)
+
+        cfg = extension_policy.read_config(self.profile)
+        self.assertEqual(list((cfg.get("mcp_servers") or {}).keys()), ["my-custom"])
+        self.assertEqual(cfg["mcp_servers"]["my-custom"]["xnobrain_connection_id"], conn_id)
+        ledger = self.ext_service._load_integration_ops(self.profile)
+        self.assertEqual(len(ledger), 1)
+        self.assertEqual(ledger[0]["state"], "done")
+
+        # Same op_id retried -> stored result, still one entry.
+        replay = self.ext_service.apply_integration_operation("research", payload, self.trusted)
+        self.assertEqual(replay, res)
+        self.assertEqual(len(self.ext_service._load_integration_ops(self.profile)), 1)
+        self.assertEqual(
+            list((extension_policy.read_config(self.profile).get("mcp_servers") or {}).keys()),
+            ["my-custom"],
+        )
+
+        # Different op_id same name -> 409 runtime_revision_conflict.
+        with self.assertRaises(ServiceError) as dup_err:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {**payload, "op_id": "op-create-2:research"},
+                self.trusted,
+            )
+        self.assertEqual(dup_err.exception.status, 409)
+        self.assertEqual(dup_err.exception.code, "runtime_revision_conflict")
+
+        # Invalid URL -> 4xx with a code.
+        with self.assertRaises(ServiceError) as url_err:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-create-bad-url:research",
+                    "kind": "custom_mcp",
+                    "target_id": "bad-url",
+                    "action": "create",
+                    "expected_revision": 0,
+                    "server": {"url": "http://insecure.example.com/mcp"},
+                },
+                self.trusted,
+            )
+        self.assertGreaterEqual(url_err.exception.status, 400)
+        self.assertLess(url_err.exception.status, 500)
+        self.assertTrue(bool(url_err.exception.code))
+
+        # Route test: business 404 body contains "code", and invalid create body returns 422 code.
+        class _Handlers(APIHandlers):
+            def _operation(self, name, request, body):
+                return extension_operations(self, request, body)[name]
+
+        token = "ft0016-route-token"
+        app = FastAPI()
+        install_extension_validation_handler(app)
+        with patch.dict(
+            os.environ,
+            {
+                "RUNTIME_INTERNAL_SERVICE_TOKEN": token,
+                "FT_ENABLE_AGENT_EXTENSIONS": "true",
+            },
+            clear=False,
+        ):
+            setup_routes(app, _Handlers(SimpleNamespace(extensions=self.ext_service)))
+            sig = principal_signature(token, "user-1", "tenant-1", "org-1")
+            op_path = "/xnobrain/api/runtime/v1/agents-integrations/research/operations"
+            material = "\n".join(
+                (
+                    "organization-channel-management-v1",
+                    "POST",
+                    op_path,
+                    "user-1",
+                    "tenant-1",
+                    "org-1",
+                    "research",
+                )
+            )
+            manage_sig = hmac.new(token.encode(), material.encode(), hashlib.sha256).hexdigest()
+            headers = {
+                TRUSTED_SUBJECT_HEADER: "user-1",
+                TRUSTED_TENANT_HEADER: "tenant-1",
+                TRUSTED_ORGANIZATION_HEADER: "org-1",
+                TRUSTED_SIGNATURE_HEADER: sig,
+                CHANNEL_MANAGE_AGENT_HEADER: "research",
+                CHANNEL_MANAGE_SIGNATURE_HEADER: manage_sig,
+            }
+
+            async def _run():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    r404 = await client.post(
+                        "/xnobrain/api/runtime/v1/agents-integrations/research/operations",
+                        headers=headers,
+                        json={
+                            "op_id": "op-missing-srv:research",
+                            "kind": "custom_mcp",
+                            "target_id": "does-not-exist",
+                            "action": "enable",
+                            "expected_revision": 0,
+                        },
+                    )
+                    r422 = await client.post(
+                        "/xnobrain/api/runtime/v1/agents-integrations/research/operations",
+                        headers=headers,
+                        json={
+                            "op_id": "op-bad-create:research",
+                            "kind": "plugin",
+                            "target_id": "some-plugin",
+                            "action": "create",
+                            "expected_revision": 0,
+                            "server": {"url": "https://example.com/mcp"},
+                        },
+                    )
+                    return r404, r422
+
+            r404, r422 = asyncio.run(_run())
+        self.assertEqual(r404.status_code, 404)
+        self.assertEqual(r404.json()["error"]["code"], "mcp_server_not_found")
+        self.assertEqual(r422.status_code, 422)
+        self.assertEqual(r422.json()["error"]["code"], "invalid_integration_operation")
+
+    def test_legacy_custom_mcp_revision_baseline_and_first_disable(self):
+        extension_policy.update_config(
+            self.profile,
+            lambda cfg: cfg.update(
+                {"mcp_servers": {"legacy-srv": {"url": "https://legacy.example.com/mcp"}}}
+            ),
+            preserve_mcp=False,
+            normalize_router=False,
+        )
+        with (
+            patch.object(extension_engine, "plugin_inventory", return_value=[]),
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            inv = self.ext_service.list_plugins("research", self.trusted)
+        self.assertEqual(inv["custom_mcp_revisions"]["legacy-srv"], 1)
+        by_name = {row["name"]: row for row in inv["custom_mcp_servers"]}
+        self.assertEqual(by_name["legacy-srv"]["revision"], 1)
+
+        res = self.ext_service.apply_integration_operation(
+            "research",
+            {
+                "op_id": "op-legacy-disable:research",
+                "kind": "custom_mcp",
+                "target_id": "legacy-srv",
+                "action": "disable",
+                "expected_revision": 1,
+            },
+            self.trusted,
+        )
+        self.assertEqual(res["outcome"], "applied")
+        self.assertEqual(res["revision"], 2)
+
+    def test_receipt_gap_final_ledger_write_failure_recovers_once(self):
+        conn_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        payload = {
+            "op_id": "op-gap-commit:research",
+            "kind": "custom_mcp",
+            "target_id": "gap-srv",
+            "action": "create",
+            "expected_revision": 0,
+            "server": {
+                "url": "https://gap.example.com/mcp",
+                "xnobrain_connection_id": conn_id,
+            },
+        }
+        orig_save = self.ext_service._save_integration_ops
+        orig_update = extension_policy.update_config
+        save_calls = 0
+        config_writes = 0
+
+        def counting_update(*args, **kwargs):
+            nonlocal config_writes
+            config_writes += 1
+            return orig_update(*args, **kwargs)
+
+        def flaky_save(profile, entries):
+            nonlocal save_calls
+            save_calls += 1
+            if save_calls == 2:
+                raise OSError("disk full on final receipt")
+            return orig_save(profile, entries)
+
+        with (
+            patch.object(extension_policy, "update_config", side_effect=counting_update),
+            patch.object(self.ext_service, "_save_integration_ops", side_effect=flaky_save),
+        ):
+            with self.assertRaises(OSError):
+                self.ext_service.apply_integration_operation("research", payload, self.trusted)
+
+        self.assertEqual(config_writes, 1)
+        raw_ledger = self.ext_service._load_integration_ops(self.profile)
+        self.assertEqual(len(raw_ledger), 1)
+        self.assertEqual(raw_ledger[0]["state"], "applying")
+
+        # GET resolves applying entry -> applied with revision 1 and ledger becomes done.
+        got = self.ext_service.get_integration_operation(
+            "research", "op-gap-commit:research", self.trusted
+        )
+        self.assertEqual(got["outcome"], "applied")
+        self.assertEqual(got["revision"], 1)
+        done_ledger = self.ext_service._load_integration_ops(self.profile)
+        self.assertEqual(done_ledger[0]["state"], "done")
+
+        # POST same op_id -> same stored result, config written only once.
+        with patch.object(extension_policy, "update_config", side_effect=counting_update):
+            replayed = self.ext_service.apply_integration_operation(
+                "research", payload, self.trusted
+            )
+        self.assertEqual(replayed, got)
+        self.assertEqual(config_writes, 1)
+
+    def test_receipt_gap_effect_failure_drops_applying_and_retries(self):
+        payload = {
+            "op_id": "op-gap-effect:research",
+            "kind": "custom_mcp",
+            "target_id": "effect-srv",
+            "action": "create",
+            "expected_revision": 0,
+            "server": {"url": "https://effect.example.com/mcp"},
+        }
+        with patch.object(
+            self.ext_service, "_execute_integration_operation", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.ext_service.apply_integration_operation("research", payload, self.trusted)
+
+        raw_ledger = self.ext_service._load_integration_ops(self.profile)
+        self.assertEqual(len(raw_ledger), 1)
+        self.assertEqual(raw_ledger[0]["state"], "applying")
+
+        # GET sees effect never happened -> drops applying entry and returns 404 integration_op_unknown.
+        with self.assertRaises(ServiceError) as err:
+            self.ext_service.get_integration_operation(
+                "research", "op-gap-effect:research", self.trusted
+            )
+        self.assertEqual(err.exception.status, 404)
+        self.assertEqual(err.exception.code, "integration_op_unknown")
+        self.assertEqual(self.ext_service._load_integration_ops(self.profile), [])
+
+        # POST applies once.
+        res = self.ext_service.apply_integration_operation("research", payload, self.trusted)
+        self.assertEqual(res["outcome"], "applied")
+        self.assertEqual(res["revision"], 1)
+
+    def test_ledger_pruning_keeps_applying_and_recent_done_entries(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(days=45)).isoformat()
+        recent_ts = (now - timedelta(days=5)).isoformat()
+
+        entries = [
+            {
+                "op_id": "op-applying-old",
+                "request_digest": "d0",
+                "state": "applying",
+                "kind": "custom_mcp",
+                "target_id": "srv0",
+                "action": "create",
+                "before_revision": 0,
+                "recorded_at": old_ts,
+            }
+        ]
+        # 10 old done entries (>30 days) followed by 520 recent done entries (<30 days).
+        for idx in range(10):
+            entries.append(
+                {
+                    "op_id": f"op-old-{idx}",
+                    "request_digest": f"old-{idx}",
+                    "state": "done",
+                    "result": {"op_id": f"op-old-{idx}", "outcome": "applied", "revision": 1},
+                    "recorded_at": old_ts,
+                }
+            )
+        for idx in range(520):
+            entries.append(
+                {
+                    "op_id": f"op-recent-{idx}",
+                    "request_digest": f"rec-{idx}",
+                    "state": "done",
+                    "result": {"op_id": f"op-recent-{idx}", "outcome": "applied", "revision": 1},
+                    "recorded_at": recent_ts,
+                }
+            )
+
+        pruned = ExtensionsService._prune_integration_ops(entries, now=now)
+        kept_ids = {item["op_id"] for item in pruned}
+        self.assertIn("op-applying-old", kept_ids)
+        for idx in range(520):
+            self.assertIn(f"op-recent-{idx}", kept_ids)
+        for idx in range(10):
+            self.assertNotIn(f"op-old-{idx}", kept_ids)
+        self.assertEqual(len(pruned), 521)
 
 
 if __name__ == "__main__":
