@@ -62,7 +62,11 @@ class ConversationReasoningServiceMixin:
     def _require_reasoning(self, agent_id, conversation_id):
         if not enabled(FEATURE):
             raise ServiceError("not found", status=404, code="not_found")
-        self.agents.get_conversation(agent_id, conversation_id)
+        loader = getattr(self.agents, "get_conversation_summary", None)
+        if callable(loader):
+            loader(agent_id, conversation_id)
+        else:
+            self.agents.get_conversation(agent_id, conversation_id)
 
     async def get_conversation_reasoning(self, agent_id, conversation_id):
         self._require_reasoning(agent_id, conversation_id)
@@ -93,6 +97,10 @@ class ConversationReasoningServiceMixin:
         )
         with lifecycle.locked():
             self.authorize_conversation(agent_id, conversation_id, trusted_context, active=True)
-            self.agents.get_conversation(agent_id, conversation_id)
+            loader = getattr(self.agents, "get_conversation_summary", None)
+            if callable(loader):
+                loader(agent_id, conversation_id)
+            else:
+                self.agents.get_conversation(agent_id, conversation_id)
             repository.update(update.reasoning_effort, update.expected_revision)
         return await self.get_conversation_reasoning(agent_id, conversation_id)

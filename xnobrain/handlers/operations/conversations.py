@@ -4,9 +4,25 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from ...services.base import ServiceError
 from ...trusted_context import from_request
 
 Operation = tuple[Callable[[], Any], str, int]
+
+
+def _include_messages(value: str | None) -> bool:
+    if value is None or value == "":
+        return True
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes"}:
+        return True
+    if normalized in {"false", "0", "no"}:
+        return False
+    raise ServiceError(
+        "include_messages must be a boolean",
+        status=422,
+        code="invalid_query_parameter",
+    )
 
 
 def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Operation]:
@@ -49,12 +65,21 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             201,
         ),
         "conversations_get": (
-            lambda: s.get_conversation(agent(), p["conversation_id"]),
+            lambda: s.get_conversation(
+                agent(),
+                p["conversation_id"],
+                include_messages=_include_messages(q.get("include_messages")),
+            ),
             "conversation retrieved successfully",
             200,
         ),
         "messages_list": (
-            lambda: {"messages": s.get_conversation(agent(), p["conversation_id"])["messages"]},
+            lambda: s.list_conversation_messages(
+                agent(),
+                p["conversation_id"],
+                limit=q.get("limit"),
+                cursor=q.get("cursor"),
+            ),
             "messages retrieved successfully",
             200,
         ),
