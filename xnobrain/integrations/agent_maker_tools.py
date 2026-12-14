@@ -75,12 +75,12 @@ def register_tools():
         for name, description, model in (
             (
                 "agent_maker_inspect",
-                "Inspect Agent Maker schemas, the available model catalog, and blueprints in this chat's work context. Call without blueprint_id to get model_catalog. Use an exact catalog model ID including its provider prefix when preparing an agent.",
+                "Inspect Agent Maker schemas, the user's connected model catalog, and blueprints in this chat's work context. Always call without blueprint_id first to inspect model_catalog.data (connected models). Before creating any new agent when the user has not chosen a model yet, ask the user which connected model they want and recommend which connected model fits each task/agent role best instead of defaulting to 'auto'.",
                 MakerInspect,
             ),
             (
                 "agent_maker_prepare",
-                "Save a complete specialist blueprint for a user-requested agent. To edit, provide blueprint_id; expected_revision is optional, so no revision inspection is needed before an update. Identity and destination are supplied by the platform. Returns the exact revision and digest for agent_maker_build. Does not execute the child.",
+                "Save a complete specialist blueprint for a user-requested agent using the exact connected model ID chosen or confirmed by the user (do not silently default to 'auto' without asking first). To edit, provide blueprint_id; expected_revision is optional, so no revision inspection is needed before an update. Identity and destination are supplied by the platform. Returns the exact revision and digest for agent_maker_build. Does not execute the child.",
                 MakerPrepare,
             ),
             (

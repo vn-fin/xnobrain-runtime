@@ -262,6 +262,10 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             self.composition.service.agents.describe_agent("Brain")["name"],
             BRAIN_AGENT_ID,
         )
+        self.assertEqual(
+            self.composition.service.agents.describe_agent("Brain")["name"],
+            BRAIN_AGENT_ID,
+        )
         profile_config = yaml.safe_load(profile_config_path.read_text(encoding="utf-8"))
         self.assertIn("kanban", profile_config["toolsets"])
         self.assertEqual(

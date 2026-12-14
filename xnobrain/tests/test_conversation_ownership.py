@@ -262,6 +262,114 @@ class ConversationOwnershipTests(unittest.IsolatedAsyncioTestCase):
             self.service.repository.get_conversation_context(self.root, "session-one")
         self.assertEqual(caught.exception.code, "unsafe_conversation_context_store")
 
+    async def test_team_scoped_sessions_filter_cleanly_and_child_sidecar_enforces_owner(self):
+        async with self.client() as client:
+            team = await client.post(
+                "/xnobrain/api/runtime/v1/teams",
+                json={"name": "FX Flow", "orchestrator_id": "big-brother"},
+            )
+            self.assertEqual(team.status_code, 201, team.text)
+            team_id = team.json()["data"]["id"]
+
+            headers = self.trusted_headers()
+            s1 = await client.post(
+                "/xnobrain/api/runtime/v1/sessions?agent=big-brother",
+                json={
+                    "title": "FX Run 1",
+                    "team_id": team_id,
+                    "ownership_context": self.organization_context(),
+                },
+                headers=headers,
+            )
+            s_other = await client.post(
+                "/xnobrain/api/runtime/v1/sessions?agent=big-brother",
+                json={
+                    "title": "Direct Brain Chat",
+                    "ownership_context": self.organization_context(),
+                },
+                headers=headers,
+            )
+            self.assertEqual(s1.status_code, 201, s1.text)
+            self.assertEqual(s_other.status_code, 201, s_other.text)
+            parent_id = s1.json()["data"]["id"]
+            self.assertEqual(s1.json()["data"]["team_id"], team_id)
+
+            filtered = await client.get(
+                f"/xnobrain/api/runtime/v1/sessions?agent=big-brother&team_id={team_id}",
+                headers=headers,
+            )
+            self.assertEqual(filtered.status_code, 200, filtered.text)
+            self.assertEqual(
+                [row["id"] for row in filtered.json()["data"]["conversations"]], [parent_id]
+            )
+
+            self.service.agents._create_session(
+                self.root,
+                "ses_sub_1",
+                model="auto",
+                title="Child worker session",
+            )
+            self.service.repository.put_conversation_run(
+                {
+                    "id": "run_" + "b" * 32,
+                    "agent_id": "big-brother",
+                    "conversation_id": parent_id,
+                    "status": "running",
+                    "created_at": 1.0,
+                    "revision": 1,
+                }
+            )
+            run_record = self.service.repository.get_conversation_run(
+                "big-brother", parent_id, "run_" + "b" * 32
+            )
+            self.service.conversation_runs._append(
+                run_record,
+                {
+                    "event": "message",
+                    "data": {
+                        "event": "delegation.worker.started",
+                        "child_run_id": "child_1",
+                        "subagent_id": "fx-worker",
+                        "child_session_id": "ses_sub_1",
+                        "task_index": 0,
+                        "goal": "Analyze USDVND",
+                    },
+                },
+            )
+
+            all_listed = await client.get(
+                "/xnobrain/api/runtime/v1/sessions?agent=big-brother",
+                headers=headers,
+            )
+            self.assertNotIn(
+                "ses_sub_1",
+                [row["id"] for row in all_listed.json()["data"]["conversations"]],
+            )
+
+            child_messages = await client.get(
+                "/xnobrain/api/runtime/v1/sessions/ses_sub_1/messages?agent=big-brother",
+                headers=headers,
+            )
+            self.assertEqual(child_messages.status_code, 200, child_messages.text)
+
+            intruder_headers = self.trusted_headers(subject="intruder-user")
+            denied = await client.get(
+                "/xnobrain/api/runtime/v1/sessions/ses_sub_1/messages?agent=big-brother",
+                headers=intruder_headers,
+            )
+            self.assertEqual(denied.status_code, 403, denied.text)
+            self.assertEqual(denied.json()["error"]["code"], "conversation_owner_forbidden")
+
+            runs_res = await client.get(
+                f"/xnobrain/api/runtime/v1/sessions/{parent_id}/runs?agent=big-brother",
+                headers=headers,
+            )
+            self.assertEqual(runs_res.status_code, 200, runs_res.text)
+            self.assertEqual(
+                runs_res.json()["data"]["runs"][0]["children"][0]["child_session_id"],
+                "ses_sub_1",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

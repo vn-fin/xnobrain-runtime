@@ -220,6 +220,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
                     "messages_list",
                     "conversations_usage",
                     "conversation_goal_get",
+                    "conversation_runs_list",
                     "conversation_runs_get",
                     "conversation_runs_active",
                 }

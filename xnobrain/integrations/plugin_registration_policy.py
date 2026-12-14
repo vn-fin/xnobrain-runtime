@@ -91,6 +91,9 @@ def install(manager: Any) -> None:
         def discover_and_load(force: bool = False) -> None:
             original_discover(force=force)
             enforce(manager)
+            from .web_extract_fallback import install_ddgs_extract_fallback
+
+            install_ddgs_extract_fallback(scope=getattr(manager, "scope_key", None))
 
         manager._load_directory_module = load_directory
         manager._load_entrypoint_module = load_entrypoint

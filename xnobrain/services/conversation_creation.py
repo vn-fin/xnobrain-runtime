@@ -124,9 +124,13 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
                     status=410,
                     code="conversation_creation_deleted",
                 ) from error
-            payload = service.agents.create_conversation(
-                agent, {"id": conversation, "title": material["title"]}
-            )
+            create_payload: dict[str, object] = {
+                "id": conversation,
+                "title": material["title"],
+            }
+            if requested_team is not None:
+                create_payload["team_id"] = requested_team
+            payload = service.agents.create_conversation(agent, create_payload)
         receipt["state"] = "complete"
         repository.save(receipt)
         return service._conversation_dto(

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from .personal_resource_definitions import ExternalAgentReference
 
@@ -93,3 +93,17 @@ class TeamCreate(BaseModel):
     max_parallel: int = Field(default=1, gt=0)
     max_depth: int = Field(default=1, gt=0)
     enabled: bool = True
+    folder_id: str | None = Field(default=None, max_length=128)
+    department_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("folder_id", "department_id")
+    @classmethod
+    def clean_optional_identifier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in cleaned):
+            raise ValueError("identifier must contain visible text")
+        return cleaned

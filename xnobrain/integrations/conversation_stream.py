@@ -21,12 +21,24 @@ from .hermes_support import (
 )
 
 MAX_SUGGESTIONS = 3
-MAX_SUGGESTION_CHARS = 80
+MAX_SUGGESTION_CHARS = 64
 SUGGESTION_TIMEOUT_SECONDS = 3
+_ASSISTANT_VOICE_RE = re.compile(
+    r"^(?:"
+    r"bạn\s+(?:có\s+)?(?:muốn|cần)\s+(?:tôi|mình)\b"
+    r"|(?:tôi|mình)\s+có\s+thể\s+(?:giúp|làm|gỡ|tạo|chạy|kiểm\s+tra)\b"
+    r"|would\s+you\s+like\s+me\s+to\b"
+    r"|do\s+you\s+want\s+me\s+to\b"
+    r"|(?:shall|should)\s+i\b"
+    r"|let\s+me\s+know\s+if\b"
+    r"|i\s+can\s+(?:help|also|do|run|check|remove|create)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _sanitize_suggestions(text: Any) -> list[str]:
-    """Keep at most three short one-line next-message suggestions."""
+    """Keep at most three short one-line user-voiced next-message suggestions."""
     suggestions: list[str] = []
     seen: set[str] = set()
     for raw in str(text or "").splitlines():
@@ -36,9 +48,11 @@ def _sanitize_suggestions(text: Any) -> list[str]:
         line = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", line).strip()
         line = line.strip("\"'`“”‘’").strip()
         line = re.sub(r"\s+", " ", line)
-        if not line:
+        if not line or _ASSISTANT_VOICE_RE.match(line):
             continue
-        line = line[:MAX_SUGGESTION_CHARS].strip()
+        if len(line) > MAX_SUGGESTION_CHARS:
+            clipped = line[:MAX_SUGGESTION_CHARS].rsplit(" ", 1)[0].strip()
+            line = clipped or line[:MAX_SUGGESTION_CHARS].strip()
         if not line:
             continue
         folded = line.casefold()
@@ -394,15 +408,17 @@ class ConversationStreamMixin:
                 if not isinstance(task_index, int):
                     return
                 subagent_id = safe_text(kwargs.get("subagent_id"), 128)
+                agent_id = safe_text(kwargs.get("agent_id"), 128)
+                child_run_id = safe_text(kwargs.get("child_run_id"), 160) or (
+                    f"{run_id}:child:{subagent_id}"
+                    if subagent_id
+                    else f"{run_id}:child:{task_index}"
+                )
                 event = {
                     "event": event_name,
                     "run_id": run_id,
                     "parent_run_id": run_id,
-                    "child_run_id": (
-                        f"{run_id}:child:{subagent_id}"
-                        if subagent_id
-                        else f"{run_id}:child:{task_index}"
-                    ),
+                    "child_run_id": child_run_id,
                     "subagent_id": subagent_id,
                     "child_session_id": safe_text(kwargs.get("child_session_id"), 128),
                     "depth": int(kwargs.get("depth") or 0) + 1,
@@ -412,6 +428,10 @@ class ConversationStreamMixin:
                     "concurrency": int(kwargs.get("concurrency") or 1),
                     "goal": safe_text(kwargs.get("goal") or preview),
                 }
+                if agent_id:
+                    event["agent_id"] = agent_id
+                if kwargs.get("handoff_label"):
+                    event["handoff_label"] = safe_text(kwargs.get("handoff_label"), 128)
                 assignment = delegation_assignments.get(task_index)
                 if assignment is not None:
                     event.update(assignment)
@@ -529,7 +549,12 @@ class ConversationStreamMixin:
                             "coverage": kwargs.get("image_coverage") or {},
                         }
                     )
-                if normalized_tool == "delegate_task":
+                if normalized_tool in {
+                    "delegate_task",
+                    "team_run_workflow",
+                    "team_call_member",
+                    "brain_task_run",
+                }:
                     event["output"] = safe_delegation_output(result)
                 enqueue_event(event)
                 if tool_name == "todo" and not bool(kwargs.get("is_error", False)):

@@ -55,6 +55,8 @@ class RunAdmissionService:
         private = dict(payload)
         for name in (
             "_agent_maker_principal",
+            "_brain_workspace_principal",
+
             "_channel_connect_principal",
             "_custom_page_principal",
         ):
@@ -230,14 +232,18 @@ class RunAdmissionService:
                 code="capacity_service_unavailable",
             )
         admission = {**admission, "runtime_boot": admission.get("runtime_boot") or BOOT_ID}
+        final_state = "finished"
         try:
             with admitted_root(admission):
                 with suppress(ServiceError):
                     await self.client.receipt(admission, "running")
                 yield admission
+        except BaseException:
+            final_state = "cancelled"
+            raise
         finally:
             with suppress(ServiceError):
-                await self.client.receipt(admission, "finished")
+                await self.client.receipt(admission, final_state)
 
     async def _loop(self):
         while True:
@@ -554,6 +560,14 @@ class RunAdmissionService:
                     await self.client.receipt(admission, "cancelled")
                     return
                 self._validate(record, payload, trusted)
+                if (
+                    trusted is not None
+                    and not record.get("ui_assistance")
+                    and record.get("custom_page_datasets") is None
+                    and not record.get("custom_page_schedule")
+                    and not payload.get("_room_isolated")
+                ):
+                    payload["_brain_workspace_principal"] = trusted
                 payload.update(self._dispatch_principals(record, trusted))
                 capacity = {
                     **(record.get("capacity") or {}),

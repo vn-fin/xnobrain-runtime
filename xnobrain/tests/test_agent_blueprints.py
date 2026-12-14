@@ -572,6 +572,7 @@ class AgentBlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["status"], "draft")
         self.assertTrue(metadata["paused"])
         self.assertTrue(config["xnobrain"]["paused"])
+        self.assertTrue(config["xnobrain"]["model_default_initialized"])
         self.assertEqual(config["approvals"]["mode"], "off")
         self.assertFalse(config["skills"]["write_approval"])
         self.assertFalse(config["memory"]["write_approval"])
@@ -616,6 +617,7 @@ class AgentBlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(config["skills"]["write_approval"])
         self.assertFalse(config["memory"]["write_approval"])
         self.assertFalse(config["xnobrain"]["paused"])
+        self.assertTrue(config["xnobrain"]["model_default_initialized"])
         self.assertFalse(config["cron"]["enabled"])
         self.assertFalse(config["mcp"]["enabled"])
 
@@ -641,6 +643,7 @@ class AgentBlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(restored["rollback"]["certification_digest"])
         config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
         self.assertTrue(config["xnobrain"]["paused"])
+        self.assertTrue(config["xnobrain"]["model_default_initialized"])
 
     async def test_scaffold_revision_digest_and_target_conflicts(self):
         created = (await self.create(blueprint=self.spec())).json()["data"]
@@ -1006,6 +1009,18 @@ class AgentBlueprintTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StoreError) as caught:
             repository.get_agent_blueprint(self.root, "abp_safe")
         self.assertEqual(caught.exception.code, "unsafe_blueprint_store")
+
+    def test_blueprint_generated_config_preserves_model_across_startup_defaults(self):
+        spec = self.spec()
+        spec["model_slot"] = {"alias": "cc/claude-sonnet-5-5", "reasoning_effort": "medium"}
+        files = dict(self.service._generated_file_contents(spec))
+        profile = self.profiles / "agent-blueprint-model-check"
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / "config.yaml").write_bytes(files["config.yaml"])
+        self.service._ensure_existing_write_approval_defaults()
+        config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(config["model"]["default"], "cc/claude-sonnet-5-5")
+        self.assertTrue(config["xnobrain"]["model_default_initialized"])
 
 
 class AgentBlueprintSchemaTests(unittest.TestCase):

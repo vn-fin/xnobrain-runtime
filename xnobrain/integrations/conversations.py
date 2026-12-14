@@ -209,7 +209,15 @@ class ConversationsMixin:
         body = body or {}
         page = max(1, int(body.get("page") or 1))
         limit = max(1, min(int(body.get("limit") or 50), 1000))
-        rows = self._sessions(profile_dir, limit=limit + 1, offset=(page - 1) * limit)
+        team_id = str(body.get("team_id") or "").strip() or None
+        include_children = bool(body.get("include_children", False))
+        rows = self._sessions(
+            profile_dir,
+            limit=limit + 1,
+            offset=(page - 1) * limit,
+            team_id=team_id,
+            include_children=include_children,
+        )
         return {
             "object": "xnobrain.agent_conversations",
             "agent": name,
@@ -232,6 +240,12 @@ class ConversationsMixin:
         )
         title = self._conversation_title(body)
         model = self._conversation_model(profile_dir, body)
+        team_id = str(body.get("team_id") or "").strip() or None
+        model_config = (
+            {"xnobrain_team_id": team_id, "xnobrain_context": {"team_id": team_id}}
+            if team_id
+            else None
+        )
         default_title = title is None or title.casefold() == DEFAULT_CONVERSATION_TITLE.casefold()
         with self._conversation_lock:
             if self._session(profile_dir, session_id) is not None:
@@ -244,7 +258,13 @@ class ConversationsMixin:
                 if default_title:
                     title = self._next_default_conversation_title(profile_dir)
                 try:
-                    self._create_session(profile_dir, session_id, model=model, title=title)
+                    self._create_session(
+                        profile_dir,
+                        session_id,
+                        model=model,
+                        title=title,
+                        model_config=model_config,
+                    )
                     break
                 except AgentAPIError as exc:
                     # Another process can claim the next numbered title between
@@ -679,6 +699,7 @@ class ConversationsMixin:
         *,
         model: str,
         title: str | None,
+        model_config: Mapping[str, Any] | None = None,
     ) -> None:
         # SessionDB creates the row and assigns its title in two separate
         # transactions. A title conflict therefore used to leave an untitled
@@ -693,7 +714,13 @@ class ConversationsMixin:
             # The SQLite fallback also initializes the small compatible schema
             # used by tests and degraded local installations.
             pass
-        self._create_session_sqlite(profile_dir, session_id, model=model, title=title)
+        self._create_session_sqlite(
+            profile_dir,
+            session_id,
+            model=model,
+            title=title,
+            model_config=model_config,
+        )
 
     def _create_session_sqlite(
         self,
@@ -702,6 +729,7 @@ class ConversationsMixin:
         *,
         model: str,
         title: str | None,
+        model_config: Mapping[str, Any] | None = None,
     ) -> None:
         db_path = profile_dir / "state.db"
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -709,9 +737,12 @@ class ConversationsMixin:
         try:
             self._ensure_session_schema(conn)
             now = time.time()
+            model_config_json = (
+                json.dumps(dict(model_config), separators=(",", ":")) if model_config else None
+            )
             conn.execute(
-                "INSERT INTO sessions (id, source, model, title, started_at) VALUES (?, ?, ?, ?, ?)",
-                (session_id, "api", model, title, now),
+                "INSERT INTO sessions (id, source, model, model_config, title, started_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, "api", model, model_config_json, title, now),
             )
             conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -858,7 +889,15 @@ class ConversationsMixin:
             return max(changed, key=lambda session_id: after[session_id])
         return max(after, key=lambda session_id: after[session_id]) if after else None
 
-    def _sessions(self, profile_dir: Path, *, limit: int, offset: int = 0) -> list[dict[str, Any]]:
+    def _sessions(
+        self,
+        profile_dir: Path,
+        *,
+        limit: int,
+        offset: int = 0,
+        team_id: str | None = None,
+        include_children: bool = False,
+    ) -> list[dict[str, Any]]:
         db_path = profile_dir / "state.db"
         if not db_path.is_file():
             return []
@@ -878,7 +917,23 @@ class ConversationsMixin:
                 )
                 if column in columns
             ]
+            where: list[str] = []
+            params: list[Any] = []
+            if not include_children and "parent_session_id" in columns:
+                where.append("COALESCE(parent_session_id, '') = ''")
+            if team_id is not None:
+                if "model_config" not in columns:
+                    return []
+                where.append(
+                    "(json_valid(model_config) AND ("
+                    "json_extract(model_config, '$.xnobrain_team_id') = ? "
+                    "OR json_extract(model_config, '$.xnobrain_context.team_id') = ?"
+                    "))"
+                )
+                params.extend((team_id, team_id))
             sql = "SELECT * FROM sessions"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
             if activity_columns:
                 activity_values = [f"COALESCE({column}, 0)" for column in activity_columns]
                 activity = (
@@ -890,7 +945,8 @@ class ConversationsMixin:
             else:
                 sql += " ORDER BY id DESC"
             sql += " LIMIT ? OFFSET ?"
-            rows = conn.execute(sql, (limit, max(0, offset))).fetchall()
+            params.extend((limit, max(0, offset)))
+            rows = conn.execute(sql, tuple(params)).fetchall()
             return [self._row_dict(row) for row in rows]
         except sqlite3.Error:
             return []
@@ -1113,11 +1169,18 @@ class ConversationsMixin:
                 model_config = {}
             if not isinstance(model_config, dict):
                 model_config = {}
+            existing_ctx = model_config.get("xnobrain_context")
+            existing_team_id = model_config.get("xnobrain_team_id") or (
+                existing_ctx.get("team_id") if isinstance(existing_ctx, dict) else None
+            )
             stored_context: dict[str, Any] = {
                 "used": max(0, int(context.get("used") or 0)),
                 "limit": max(0, int(context.get("limit") or 0)),
                 "model": str(context.get("model") or ""),
             }
+            if existing_team_id:
+                stored_context["team_id"] = str(existing_team_id)
+                model_config["xnobrain_team_id"] = str(existing_team_id)
             if context.get("route"):
                 stored_context["route"] = str(context["route"])
                 stored_context["route_tier"] = str(context.get("route_tier") or "")
@@ -1168,12 +1231,20 @@ class ConversationsMixin:
         return None
 
     def _row_dict(self, row: sqlite3.Row) -> dict[str, Any]:
-        result = {}
+        result: dict[str, Any] = {}
         for key in row.keys():
             value = row[key]
             if key.endswith("_config") and isinstance(value, str) and value:
                 try:
-                    result[key] = json.loads(value)
+                    decoded = json.loads(value)
+                    result[key] = decoded
+                    if key == "model_config" and isinstance(decoded, dict):
+                        ctx = decoded.get("xnobrain_context")
+                        team_id = decoded.get("xnobrain_team_id") or (
+                            ctx.get("team_id") if isinstance(ctx, dict) else None
+                        )
+                        if team_id:
+                            result["team_id"] = str(team_id)
                     continue
                 except Exception:
                     pass

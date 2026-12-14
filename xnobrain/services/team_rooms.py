@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import json
+import os
+
 import mimetypes
 import re
 import uuid
@@ -144,11 +146,18 @@ class TeamRoomService:
         from xnobrain.integrations.run_admission import managed
 
         context = principal.ownership_context or {}
-        if (
-            principal.organization_id
-            or context.get("owner_kind", "personal") != "personal"
-            or (managed() and not principal.subject)
-        ):
+        workspace_owner_kind = os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip()
+        workspace_org_id = os.environ.get("RUNTIME_WORKSPACE_ORGANIZATION_ID", "").strip()
+        if managed() and not principal.subject:
+            raise not_found()
+        if workspace_owner_kind == "organization" and workspace_org_id:
+            owner_kind = context.get("owner_kind")
+            if principal.organization_id != workspace_org_id or (
+                owner_kind and owner_kind != "organization"
+            ):
+                raise not_found()
+            return
+        if principal.organization_id or context.get("owner_kind", "personal") != "personal":
             raise not_found()
 
     @staticmethod
@@ -530,11 +539,17 @@ class TeamRoomService:
             return "status", None, {}, set()
         target = self._target(team, body)
         members = [row for row in team["members"] if row.get("enabled", True)]
-        if mentioned or not needs_workflow(text) or not (members or team.get("workflow")):
+        defined_workflow = list(team.get("workflow") or [])
+        prefer_workflow = len(defined_workflow) >= 2
+        if (
+            mentioned
+            or (not prefer_workflow and not needs_workflow(text))
+            or not (members or defined_workflow)
+        ):
             self._require_member(team, target)
             return "direct", target, {}, {target}
         input_body = {"task": text or "Inspect the attached conversation files."}
-        if not team.get("workflow"):
+        if not defined_workflow:
             steps = []
             for index, member in enumerate(members):
                 steps.append(

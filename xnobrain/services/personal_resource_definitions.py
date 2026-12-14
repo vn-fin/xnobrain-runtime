@@ -20,6 +20,8 @@ def definition_revision(configuration):
 
 def team_definition(source_id, team):
     configuration = TeamCreate.model_validate(team).model_dump(exclude_none=True)
+    # Local Personal task-folder placement never alters immutable published definitions.
+    configuration.pop("folder_id", None)
     references = [{"agent_id": configuration["orchestrator_id"]}]
     synthesis = configuration.get("synthesis_agent_id")
     if synthesis and synthesis != configuration["orchestrator_id"]:

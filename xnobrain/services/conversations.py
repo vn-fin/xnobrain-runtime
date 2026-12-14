@@ -201,6 +201,21 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             record["channel_platform"] = host_authority.platform
         return self._public_context(self.repository.create_conversation_context(profile, record))
 
+    def _is_child_session(self, agent_id: str, item: Mapping[str, Any]) -> bool:
+        if str(item.get("parent_session_id") or "").strip():
+            return True
+        conversation_id = str(item.get("id") or item.get("session_id") or "")
+        if not conversation_id:
+            return False
+        profile = self._conversation_profile(agent_id)
+        try:
+            stored = self.repository.get_conversation_context(profile, conversation_id)
+        except Exception:
+            return False
+        return bool(
+            isinstance(stored, Mapping) and str(stored.get("parent_conversation_id") or "").strip()
+        )
+
     def _stored_team_id(self, agent_id: str, conversation_id: str) -> str | None:
         profile = self._conversation_profile(agent_id)
         stored = self.repository.get_conversation_context(profile, conversation_id)
@@ -269,7 +284,7 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
         conversations = []
         for item in payload["conversations"]:
             identifier = str(item.get("id") or item.get("session_id") or "")
-            if is_isolated_session(identifier):
+            if is_isolated_session(identifier) or self._is_child_session(agent_id, item):
                 continue
             bound_team = self._stored_team_id(agent_id, identifier)
             if requested_team is None:
@@ -330,6 +345,10 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             raise ServiceError(
                 "conversation context is inactive", status=403, code="conversation_context_revoked"
             )
+        raw_team_id = body.get("team_id")
+        team_id = str(raw_team_id).strip() or None if raw_team_id is not None else None
+        if team_id is not None:
+            self.repository.get_team(team_id)
         bound_id = signed_creation(body, trusted_context)
         if bound_id:
             if host_authority is not None:
@@ -351,13 +370,13 @@ class ConversationsServiceMixin(ConversationReasoningServiceMixin):
             team_id=requested_team,
         )
         try:
-            payload = self.agents.create_conversation(
-                agent_id,
-                {
-                    "id": conversation_id,
-                    "title": body.get("title") or "New Session",
-                },
-            )
+            create_payload: dict[str, Any] = {
+                "id": conversation_id,
+                "title": body.get("title") or "New Session",
+            }
+            if team_id is not None:
+                create_payload["team_id"] = team_id
+            payload = self.agents.create_conversation(agent_id, create_payload)
         except Exception:
             self.repository.delete_conversation_context(
                 self._conversation_profile(agent_id), conversation_id

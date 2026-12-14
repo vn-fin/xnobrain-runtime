@@ -20,3 +20,5 @@ opentelemetry-instrumentation-grpc>=0.51b0,<1
 opentelemetry-instrumentation-aiohttp-client>=0.51b0,<1
 
 cryptography>=42,<46
+# Zero-API-key DuckDuckGo search backend used by Hermes's bundled web-ddgs plugin.
+ddgs>=9,<10

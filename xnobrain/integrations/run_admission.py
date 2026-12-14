@@ -15,7 +15,6 @@ import httpx
 from opentelemetry import propagate, trace
 
 from ..feature_flags import enabled
-from ..services.base import ServiceError
 
 _admitted = ContextVar("agent_pool_admitted_root", default=None)
 _immediate = ContextVar("agent_pool_immediate_submission", default=False)
@@ -26,6 +25,9 @@ POLICY_VERSION = "agent_pool_memory_admission_v1"
 def managed() -> bool:
     """A provisioned identity, rather than missing metrics, selects managed mode."""
     return bool(os.getenv("RUNTIME_WORKSPACE_ID", "").strip())
+
+
+from ..services.base import ServiceError  # noqa: E402
 
 
 @contextmanager

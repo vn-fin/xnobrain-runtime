@@ -55,9 +55,20 @@ class ConversationTitlesMixin:
                     {
                         "role": "system",
                         "content": (
-                            "Suggest up to 3 short messages the user might send next. "
-                            "Use one line per message, no numbering, bullets, or quotes, "
-                            "and at most 80 characters each. Return only the messages."
+                            "Suggest up to 3 short quick-reply messages written strictly from the "
+                            "USER's perspective (what the user would click to send next to the "
+                            "assistant). Match the user's language.\n"
+                            "Rules:\n"
+                            "- Keep each reply natural, direct, and concise (3 to 10 words, at "
+                            "most 60 characters).\n"
+                            "- If the assistant offered options or asked a question, turn those "
+                            "into short user answers/commands (e.g. 'Giữ Brain làm điều phối', "
+                            "'Gỡ Brain khỏi điều phối', 'Chạy thử task ngay').\n"
+                            "- NEVER write from the assistant's perspective or offer help (never "
+                            "start with 'Bạn muốn tôi...', 'Bạn có muốn tôi...', 'Tôi có thể...', "
+                            "'Would you like me to...', 'Do you want me to...', 'Should I...').\n"
+                            "- Output one message per line, with no numbering, bullets, quotes, "
+                            "or extra commentary."
                         ),
                     },
                     {
