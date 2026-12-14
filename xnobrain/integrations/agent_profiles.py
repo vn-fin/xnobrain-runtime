@@ -12,7 +12,6 @@ from .hermes_support import (
     GENERATED_AGENT_ID_LENGTH,
     GENERATED_AGENT_NAME_RE,
     LEGACY_MANAGED_AGENT_GUIDANCE,
-    LLM_ROUTER_DEFAULT_MODEL,
     LLM_ROUTER_PROVIDER_KEY,
     MAX_TEXT_CHARS,
     METADATA_FILE,
@@ -23,7 +22,6 @@ from .hermes_support import (
     Any,
     Mapping,
     Path,
-    display_llm_model,
     is_brain_skill,
     json,
     normalize_llm_router_config,
@@ -35,6 +33,7 @@ from .hermes_support import (
     tempfile,
     yaml,
 )
+from .llm_router_support import brain_model
 
 
 class AgentProfilesMixin:
@@ -200,9 +199,7 @@ class AgentProfilesMixin:
         kept = b"".join(
             line
             for line in dst.read_bytes().splitlines(keepends=True)
-            if not AgentProfilesMixin._is_channel_env_line(
-                line.decode("utf-8", errors="replace")
-            )
+            if not AgentProfilesMixin._is_channel_env_line(line.decode("utf-8", errors="replace"))
         )
         dst.write_bytes(kept)
 
@@ -469,12 +466,10 @@ class AgentProfilesMixin:
                 self._get_nested(config, ("model", "selection_provider"), "")
                 or LLM_ROUTER_PROVIDER_KEY
             ),
-            "model": display_llm_model(
-                self._get_nested(
-                    config,
-                    ("model", "default"),
-                    LLM_ROUTER_DEFAULT_MODEL,
-                )
+            "model": brain_model(
+                self.root_profile,
+                self._get_nested(config, ("model", "default"), ""),
+                required=False,
             ),
             "assignment_id": str(self._get_nested(config, ("model", "assignment_id"), "") or ""),
             "reasoning": effort != "none",

@@ -2,7 +2,25 @@
 
 import asyncio
 
+from ...services.base import ServiceError
 from ...trusted_context import from_request
+
+
+def _parse_if_match(request) -> int | None:
+    raw = str(request.headers.get("if-match") or "").strip()
+    if not raw:
+        return None
+    cleaned = raw
+    if cleaned.startswith("W/"):
+        cleaned = cleaned[2:].strip()
+    cleaned = cleaned.strip('"').strip("'")
+    if not cleaned or not cleaned.isdigit() or int(cleaned) < 1:
+        raise ServiceError(
+            "invalid expected_revision / If-Match value",
+            status=422,
+            code="invalid_revision",
+        )
+    return int(cleaned)
 
 
 def operations(handler, request, body):
@@ -17,7 +35,12 @@ def operations(handler, request, body):
             200,
         ),
         "custom_page_recover_removal": (
-            lambda: service.recover_removal(agent, body, trusted),
+            lambda: service.recover_removal(
+                agent,
+                body,
+                trusted,
+                expected_agent_revision=_parse_if_match(request),
+            ),
             "removal recovered; app retained",
             200,
         ),
@@ -36,7 +59,12 @@ def operations(handler, request, body):
             200,
         ),
         "custom_page_remove_agent": (
-            lambda: service.remove_agent(agent, body, trusted),
+            lambda: service.remove_agent(
+                agent,
+                body,
+                trusted,
+                expected_agent_revision=_parse_if_match(request),
+            ),
             "agent removed; app retained",
             200,
         ),
