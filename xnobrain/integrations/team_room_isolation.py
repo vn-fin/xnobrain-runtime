@@ -19,6 +19,14 @@ from ..repositories.team_room_workspace import (
 )
 
 SESSION_PREFIX = "room-session-"
+TEAM_EXEC_SESSION_PREFIX = "team-exec-"
+ISOLATED_SESSION_PREFIXES = (SESSION_PREFIX, TEAM_EXEC_SESSION_PREFIX)
+
+
+def is_isolated_session(conversation_id):
+    return str(conversation_id or "").startswith(ISOLATED_SESSION_PREFIXES)
+
+
 _SCOPE = ContextVar("team_room_agent_options", default=None)
 _DISPATCH = ContextVar("team_room_tool_dispatch", default=None)
 _INSTALL = Lock()
@@ -158,7 +166,18 @@ def scoped_tool_dispatch(session_id, dispatch):
         _DISPATCH.reset(token)
 
 
-def constrain_tools(agent, toolsets, workspace, relative_root, *, remote=None, guard=None):
+def constrain_tools(
+    agent,
+    toolsets,
+    workspace,
+    relative_root,
+    *,
+    remote=None,
+    guard=None,
+    attachments_root=None,
+    attachments_workspace=None,
+    allowed_attachment_paths=None,
+):
     from ..services.base import ServiceError
 
     tree = None
@@ -166,11 +185,23 @@ def constrain_tools(agent, toolsets, workspace, relative_root, *, remote=None, g
         if len(room_path(relative_root).split("/")) != 2:
             raise ServiceError("Room file scope is unavailable", status=403, code="room_file_scope")
         tree = TeamRoomWorkspace(Path(workspace).resolve(), relative_root)
+    attachments_tree = None
+    if attachments_root is not None:
+        if len(room_path(attachments_root).split("/")) not in {2, 3}:
+            raise ServiceError(
+                "Conversation attachment scope is unavailable",
+                status=403,
+                code="room_file_scope",
+            )
+        attachments_base = Path(attachments_workspace or workspace).resolve()
+        attachments_tree = TeamRoomWorkspace(attachments_base, attachments_root)
     names = set()
     for toolset in toolsets:
         names.update(_SAFE_TOOLS.get(toolset, ()))
     if tree is None:
         names.difference_update(_FILE_TOOLS)
+    if attachments_tree is not None:
+        names.update({"read_file", "list_files"})
     tools = [
         tool
         for tool in agent.tools or []
@@ -178,8 +209,11 @@ def constrain_tools(agent, toolsets, workspace, relative_root, *, remote=None, g
     ]
     # Room files use this service's storage. Hermes' file schemas are available
     # only when its own terminal backend passes the file tool requirements.
-    if _FILE_TOOLS <= names:
+    exposed_file_tools = names & _FILE_TOOLS
+    if exposed_file_tools:
         for schema in deepcopy(_ROOM_FILE_SCHEMAS):
+            if schema["name"] not in exposed_file_tools:
+                continue
             tools.append(
                 {
                     "type": "function",
@@ -206,7 +240,15 @@ def constrain_tools(agent, toolsets, workspace, relative_root, *, remote=None, g
                 if guard is not None:
                     guard()
                 return json.dumps(
-                    _room_files(tree, function_name, function_args, remote, guard),
+                    _room_files(
+                        tree,
+                        function_name,
+                        function_args,
+                        remote,
+                        guard,
+                        attachments_tree=attachments_tree,
+                        allowed_attachment_paths=allowed_attachment_paths,
+                    ),
                     ensure_ascii=False,
                 )
             except (OSError, ValueError, TypeError, ServiceError, CancelledError) as error:
@@ -229,20 +271,97 @@ def constrain_tools(agent, toolsets, workspace, relative_root, *, remote=None, g
     return dispatch
 
 
-def _room_files(tree, operation, args, remote, guard):
+def _room_files(
+    tree,
+    operation,
+    args,
+    remote,
+    guard,
+    *,
+    attachments_tree=None,
+    allowed_attachment_paths=None,
+):
     from ..services.storage_budget import require_storage_growth
 
     if not isinstance(args, dict):
         raise ValueError("Room file arguments must be an object")
     path = args.get("path", "")
-    if isinstance(path, str):
+    if isinstance(path, str) and tree is not None:
         path = path.removeprefix(f"{tree.root}/").removeprefix(f"{tree.scope}/")
     listing = operation == "list_files"
     if listing and isinstance(path, str):
         path = path.removesuffix("/") if path != "/" else path
     path = room_path(path, root=listing)
     folder = path.split("/", 1)[0]
-    if remote is not None and folder not in {"inputs", "outputs"}:
+    if attachments_tree is not None and (
+        folder == "attachments" or (tree is None and path == "")
+    ):
+        if operation == "write_file":
+            raise ValueError("Conversation attachments are read-only")
+        allowed = (
+            set(allowed_attachment_paths) if allowed_attachment_paths is not None else None
+        )
+        relative = path.removeprefix("attachments/") if path.startswith("attachments/") else ""
+        if path in {"", "attachments"}:
+            relative = ""
+        if listing:
+            if relative:
+                entries = attachments_tree.list(relative)
+                entries = [
+                    {**row, "path": f"attachments/{row['path']}", "can_write": False}
+                    for row in entries
+                    if allowed is None
+                    or row["type"] == "directory"
+                    or row["path"] in allowed
+                ]
+            else:
+                entries = []
+                for entry in attachments_tree.list(""):
+                    if entry["type"] == "directory":
+                        for child in attachments_tree.list(entry["path"]):
+                            if allowed is not None and child["path"] not in allowed:
+                                continue
+                            entries.append(
+                                {
+                                    **child,
+                                    "path": f"attachments/{child['path']}",
+                                    "can_write": False,
+                                }
+                            )
+                    elif allowed is None or entry["path"] in allowed:
+                        entries.append(
+                            {
+                                **entry,
+                                "path": f"attachments/{entry['path']}",
+                                "can_write": False,
+                            }
+                        )
+            offset = max(0, int(args.get("cursor") or 0))
+            result = {
+                "path": "attachments" + (f"/{relative}" if relative else ""),
+                "entries": entries[offset : offset + 100],
+            }
+            if offset + 100 < len(entries):
+                result["next_cursor"] = str(offset + 100)
+            return result
+        target = room_path(relative)
+        if allowed is not None and target not in allowed:
+            # Allow convenient lookup by unique filename when unambiguous.
+            matches = [item for item in allowed if item.endswith("/" + target) or item == target]
+            if len(matches) != 1:
+                raise ValueError("Attachment is unavailable in this conversation")
+            target = matches[0]
+        reader, size = attachments_tree.open_file(target)
+        with reader:
+            if size > ROOM_TEXT_BYTES:
+                return {
+                    "error": "This file exceeds the room text read limit",
+                    "code": "workspace_file_too_large",
+                }
+            return room_read_result(f"attachments/{target}", reader.read(ROOM_TEXT_BYTES + 1), args)
+    if tree is None:
+        raise ValueError("Room file scope is unavailable")
+    if remote is not None and folder not in {"inputs", "outputs", "attachments"}:
         relative = path.removeprefix("workspace/") if path != "workspace" else ""
         return remote(operation, {**args, "path": room_path(relative, root=listing)})
     if listing:

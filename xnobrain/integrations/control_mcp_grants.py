@@ -79,6 +79,7 @@ class WorkspaceMcpGrantClient:
         platform: str,
         user_id: str,
         tenant_id: str,
+        require_fresh: bool = False,
         now: float | None = None,
     ) -> str:
         """Return a fresh, binding-matching grant or an empty string."""
@@ -99,6 +100,12 @@ class WorkspaceMcpGrantClient:
             *identity.cache_fingerprint,
         )
         current = time.time() if now is None else float(now)
+        if require_fresh:
+            # Control rechecks organization and agent lifecycle on every turn.
+            fetched = await self._fetch(agent_id, platform, identity)
+            if fetched and _matches(fetched, user_id, tenant_id) and fetched.expires_at > current:
+                return fetched.grant
+            return ""
         with _LOCK:
             cached = _CACHE.get(cache_key)
         if cached is not None and cached.expires_at <= current:

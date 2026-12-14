@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -20,17 +21,28 @@ from httpx import ASGITransport, AsyncClient
 
 from xnobrain.app import XNOBrainApplication
 from xnobrain.defaults import (
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_APPROVAL_DEFAULT_MARKER,
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
-    BIG_BROTHER_NATIVE_TOOLSETS,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ID,
+    BRAIN_APPROVAL_DEFAULT_MARKER,
+    BRAIN_MODEL_DEFAULT_MARKER,
+    BRAIN_NATIVE_TOOLSETS,
+    BRAIN_SKILL_CATEGORY,
+    BRAIN_SKILL_ID,
+    LEGACY_BRAIN_SKILL_CATEGORY,
+    LEGACY_BRAIN_SKILL_ID,
 )
 from xnobrain.integrations import AgentManager, GlobalConfigManager, LLMRouterAPIError
 from xnobrain.services import ServiceError
 from xnobrain.services.workspace_preview import WorkspacePreview
 from xnobrain.services.workspace_upload import WORKSPACE_UPLOAD_CHUNK_BYTES
+from xnobrain.trusted_context import (
+    CHANNEL_MANAGE_AGENT_HEADER,
+    CHANNEL_MANAGE_SIGNATURE_HEADER,
+    TRUSTED_ORGANIZATION_HEADER,
+    TRUSTED_SIGNATURE_HEADER,
+    TRUSTED_SUBJECT_HEADER,
+    TRUSTED_TENANT_HEADER,
+    principal_signature,
+)
 
 
 class FakeRouter:
@@ -73,6 +85,9 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                 # Unit profiles must not inherit the source container's packaged
                 # Hermes catalog; tests add only the skills they assert below.
                 "RUNTIME_INCLUDE_PACKAGED_SKILLS": "false",
+                "HERMES_INSTALL_DIR": "",
+                "HERMES_BUNDLED_SKILLS": "",
+                "RUNTIME_ACCOUNTING_MODE": "legacy",
                 "RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": "",
             },
         )
@@ -144,11 +159,11 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}, before
         )
         self.composition.service.agents.update_profile_registry(
-            BIG_BROTHER_AGENT_ID, description="Changed by the user"
+            BRAIN_AGENT_ID, description="Changed by the user"
         )
         self.assertNotEqual((self.root / "profiles.yaml").read_bytes(), before[paths[1]][0])
 
-    async def test_big_brother_bootstrap_aliases_root_profile_and_is_idempotent(self):
+    async def test_brain_bootstrap_aliases_root_profile_and_is_idempotent(self):
         enabled = self.root / "skills" / "enabled-default" / "SKILL.md"
         disabled = self.root / "skills" / "disabled-default" / "SKILL.md"
         enabled.parent.mkdir(parents=True)
@@ -168,8 +183,12 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             encoding="utf-8",
         )
 
+        # Existing workspaces pick up the current product name at startup.
+        (self.root / "agent.json").write_text(
+            '{"display_name":"Big Brother","title":"Big Brother"}', encoding="utf-8"
+        )
         async with self.app.router.lifespan_context(self.app):
-            first = self.composition.service.get_agent(BIG_BROTHER_AGENT_ID)
+            first = self.composition.service.get_agent(BRAIN_AGENT_ID)
         required = self.root / "plugins" / "xnobrain-runtime-updates" / "plugin.yaml"
         self.assertTrue(required.is_file())
 
@@ -178,8 +197,8 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         migrated_config["platform_toolsets"]["api_server"].append("xnobrain-control")
         migrated_config["approvals"]["mode"] = "manual"
         migrated_config["model"]["default"] = "pinned-before-model-default"
-        migrated_config["xnobrain"].pop(BIG_BROTHER_APPROVAL_DEFAULT_MARKER)
-        migrated_config["xnobrain"].pop(BIG_BROTHER_MODEL_DEFAULT_MARKER)
+        migrated_config["xnobrain"].pop(BRAIN_APPROVAL_DEFAULT_MARKER)
+        migrated_config["xnobrain"].pop(BRAIN_MODEL_DEFAULT_MARKER)
         profile_config_path.write_text(
             yaml.safe_dump(migrated_config, sort_keys=False),
             encoding="utf-8",
@@ -199,92 +218,93 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         )
         third = await self.composition.service.ensure_default_agent()
 
-        self.assertEqual(first["id"], BIG_BROTHER_AGENT_ID)
+        self.assertEqual(first["id"], BRAIN_AGENT_ID)
         self.assertEqual(second["display_name"], "Brain")
         self.assertEqual(third["config"]["approval_mode"], "on")
         self.assertEqual(third["config"]["model"], "user-selected-model")
         agents = self.composition.service.list_agents()
-        self.assertEqual(agents[0]["id"], BIG_BROTHER_AGENT_ID)
+        self.assertEqual(agents[0]["id"], BRAIN_AGENT_ID)
         self.assertEqual(
-            sum(item["id"] == BIG_BROTHER_AGENT_ID for item in agents),
+            sum(item["id"] == BRAIN_AGENT_ID for item in agents),
             1,
         )
         skills = {
             item["skill_id"]: item["enabled"]
-            for item in self.composition.service.list_skills(BIG_BROTHER_AGENT_ID)
+            for item in self.composition.service.list_skills(BRAIN_AGENT_ID)
         }
         self.assertEqual(
             skills,
             {
-                "big-brother-control": True,
+                "brain-control": True,
+                "brain-integrations": True,
                 "disabled-default": False,
                 "enabled-default": True,
             },
         )
         self.assertTrue(
-            (self.root / "skills" / "big-brother" / "big-brother-control" / "SKILL.md").is_file()
+            (self.root / "skills" / BRAIN_SKILL_CATEGORY / BRAIN_SKILL_ID / "SKILL.md").is_file()
         )
         self.assertNotIn(
-            "big-brother-control",
+            "brain-control",
             {item["skill_id"] for item in self.composition.service.list_default_skills()},
         )
-        self.assertFalse((self.profiles / BIG_BROTHER_AGENT_ID).exists())
+        self.assertFalse((self.profiles / BRAIN_AGENT_ID).exists())
         self.assertEqual(first["metadata"]["display_name"], "Brain")
         self.assertEqual(
             self.composition.service.agents.describe_agent("default")["name"],
-            BIG_BROTHER_AGENT_ID,
+            BRAIN_AGENT_ID,
         )
         self.assertEqual(
             self.composition.service.agents.describe_agent("Big Brother")["name"],
-            BIG_BROTHER_AGENT_ID,
+            BRAIN_AGENT_ID,
         )
         self.assertEqual(
             self.composition.service.agents.describe_agent("Brain")["name"],
-            BIG_BROTHER_AGENT_ID,
+            BRAIN_AGENT_ID,
+        )
+        self.assertEqual(
+            self.composition.service.agents.describe_agent("Brain")["name"],
+            BRAIN_AGENT_ID,
         )
         profile_config = yaml.safe_load(profile_config_path.read_text(encoding="utf-8"))
         self.assertIn("kanban", profile_config["toolsets"])
         self.assertEqual(
             set(profile_config["platform_toolsets"]["api_server"]),
-            set(BIG_BROTHER_NATIVE_TOOLSETS),
+            set(BRAIN_NATIVE_TOOLSETS),
         )
         self.assertEqual(profile_config["approvals"]["mode"], "manual")
         self.assertFalse(profile_config["platforms"]["api_server"]["enabled"])
-        self.assertTrue(profile_config["xnobrain"][BIG_BROTHER_APPROVAL_DEFAULT_MARKER])
-        self.assertTrue(profile_config["xnobrain"][BIG_BROTHER_MODEL_DEFAULT_MARKER])
+        self.assertTrue(profile_config["xnobrain"][BRAIN_APPROVAL_DEFAULT_MARKER])
+        self.assertTrue(profile_config["xnobrain"][BRAIN_MODEL_DEFAULT_MARKER])
         with self.assertRaises(ServiceError) as protected:
-            self.composition.service.delete_agent(BIG_BROTHER_AGENT_ID)
+            self.composition.service.delete_agent(BRAIN_AGENT_ID)
         self.assertEqual(protected.exception.code, "protected_agent")
 
         from hermes_cli.tools_config import _get_platform_tools
 
         enabled_toolsets = _get_platform_tools(profile_config, "api_server")
-        self.assertTrue(set(BIG_BROTHER_NATIVE_TOOLSETS).issubset(enabled_toolsets))
+        self.assertTrue(set(BRAIN_NATIVE_TOOLSETS).issubset(enabled_toolsets))
         self.assertNotIn("xnobrain-control", enabled_toolsets)
 
         installed = await self.composition.service.install_skill(
-            BIG_BROTHER_AGENT_ID,
+            BRAIN_AGENT_ID,
             {
-                "skill_id": "global-from-big-brother",
-                "content": ("---\nname: global-from-big-brother\ndescription: Root skill\n---\n"),
+                "skill_id": "global-from-brain",
+                "content": ("---\nname: global-from-brain\ndescription: Root skill\n---\n"),
             },
         )
         self.assertTrue(
-            (self.root / "skills" / "custom" / "global-from-big-brother" / "SKILL.md").is_file()
+            (self.root / "skills" / "custom" / "global-from-brain" / "SKILL.md").is_file()
         )
         self.assertIn(
-            "global-from-big-brother",
+            "global-from-brain",
             {item["skill_id"] for item in installed},
         )
         self.assertFalse(
-            next(
-                item["enabled"]
-                for item in installed
-                if item["skill_id"] == "global-from-big-brother"
-            )
+            next(item["enabled"] for item in installed if item["skill_id"] == "global-from-brain")
         )
         self.assertIn(
-            "global-from-big-brother",
+            "global-from-brain",
             {item["skill_id"] for item in self.composition.service.list_default_skills()},
         )
 
@@ -292,14 +312,97 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         custom_skill_ids = {
             item["skill_id"] for item in self.composition.service.list_skills(custom["id"])
         }
-        self.assertNotIn("big-brother-control", custom_skill_ids)
-        self.assertNotIn("global-from-big-brother", custom_skill_ids)
+        self.assertNotIn("brain-control", custom_skill_ids)
+        self.assertNotIn("global-from-brain", custom_skill_ids)
 
-    async def test_big_brother_migrates_legacy_named_profile_data_to_root(self):
-        legacy = self.profiles / BIG_BROTHER_AGENT_ID
+    async def test_brain_bootstrap_retires_legacy_control_skill(self):
+        legacy_paths = (
+            self.root / "skills" / LEGACY_BRAIN_SKILL_CATEGORY / LEGACY_BRAIN_SKILL_ID,
+            self.root / "skills" / "custom" / LEGACY_BRAIN_SKILL_ID,
+        )
+        for legacy in legacy_paths:
+            (legacy / "agents").mkdir(parents=True)
+            (legacy / "SKILL.md").write_text(
+                f"---\nname: {LEGACY_BRAIN_SKILL_ID}\ndescription: Former control\n---\n",
+                encoding="utf-8",
+            )
+            (legacy / "agents" / "openai.yaml").write_text("interface: {}\n", encoding="utf-8")
+
+        await self.composition.service.ensure_default_agent()
+        archives = sorted((self.root / "snapshots" / "migrations").iterdir())
+        await self.composition.service.ensure_default_agent()
+
+        skills_root = self.root / "skills"
+        bundled = (
+            Path(__file__).resolve().parents[1] / "assets" / "skills" / BRAIN_SKILL_ID / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        installed = skills_root / BRAIN_SKILL_CATEGORY / BRAIN_SKILL_ID / "SKILL.md"
+        self.assertEqual(installed.read_text(encoding="utf-8"), bundled)
+        for legacy in legacy_paths:
+            self.assertFalse(legacy.exists())
+        self.assertFalse((skills_root / LEGACY_BRAIN_SKILL_CATEGORY).exists())
+        # The former installs are archived once, outside the skills tree.
+        self.assertEqual(len(archives), 2)
+        self.assertTrue(
+            all(path.name.startswith(f"legacy-{LEGACY_BRAIN_SKILL_ID}-") for path in archives)
+        )
+        self.assertEqual(sorted((self.root / "snapshots" / "migrations").iterdir()), archives)
+        root_skills = {
+            item["skill_id"]: item["enabled"]
+            for item in self.composition.service.list_skills(BRAIN_AGENT_ID)
+        }
+        self.assertTrue(root_skills[BRAIN_SKILL_ID])
+        self.assertNotIn(LEGACY_BRAIN_SKILL_ID, root_skills)
+
+    async def test_legacy_control_skill_stays_protected_from_named_profiles(self):
+        legacy = self.root / "skills" / LEGACY_BRAIN_SKILL_CATEGORY / "stale-control"
+        legacy.mkdir(parents=True)
+        (legacy / "SKILL.md").write_text(
+            f"---\nname: {LEGACY_BRAIN_SKILL_ID}\ndescription: Former control\n---\n",
+            encoding="utf-8",
+        )
+        custom = self.composition.service.create_agent({"display_name": "Worker"})
+        profile_skills = self.profiles / custom["id"] / "skills"
+        self.assertFalse((profile_skills / LEGACY_BRAIN_SKILL_CATEGORY).exists())
+        self.assertNotIn(
+            LEGACY_BRAIN_SKILL_ID,
+            {item["skill_id"] for item in self.composition.service.list_default_skills()},
+        )
+        for skill_id in (BRAIN_SKILL_ID, LEGACY_BRAIN_SKILL_ID):
+            with self.subTest(skill_id=skill_id):
+                with self.assertRaises(ServiceError) as install:
+                    await self.composition.service.install_skill(
+                        custom["id"],
+                        {
+                            "skill_id": skill_id,
+                            "content": f"---\nname: {skill_id}\ndescription: Copy\n---\n",
+                        },
+                    )
+                self.assertEqual(install.exception.code, "protected_skill")
+                with self.assertRaises(ServiceError) as remove:
+                    self.composition.service.remove_skill(custom["id"], skill_id)
+                self.assertEqual(remove.exception.code, "protected_skill")
+        self.assertFalse(
+            any(
+                path.parent.name in {BRAIN_SKILL_ID, LEGACY_BRAIN_SKILL_ID}
+                for path in profile_skills.rglob("SKILL.md")
+            )
+        )
+
+    def test_brain_name_alias_yields_to_an_existing_named_profile(self):
+        service = self.composition.service
+        self.assertTrue(service._is_brain("Brain"))
+        self.assertEqual(service.agents._agent_name("brain"), BRAIN_AGENT_ID)
+        (self.profiles / "brain").mkdir()
+        self.assertFalse(service._is_brain("brain"))
+        self.assertEqual(service.agents._agent_name("brain"), "brain")
+        self.assertTrue(service._is_brain("Big Brother"))
+
+    async def test_brain_migrates_legacy_named_profile_data_to_root(self):
+        legacy = self.profiles / BRAIN_AGENT_ID
         (legacy / "workspace").mkdir(parents=True)
         (legacy / "agent.json").write_text(
-            json.dumps({"name": BIG_BROTHER_AGENT_ID}),
+            json.dumps({"name": BRAIN_AGENT_ID}),
             encoding="utf-8",
         )
         legacy_skill = legacy / "skills" / "custom" / "legacy-installed" / "SKILL.md"
@@ -312,7 +415,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         manager._initialize_state_db(legacy)
         manager._create_session(
             legacy,
-            "legacy-big-brother-conversation",
+            "legacy-brain-conversation",
             model="auto",
             title="Legacy conversation",
         )
@@ -323,7 +426,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                 VALUES (?, ?, ?, ?)
                 """,
                 (
-                    "legacy-big-brother-conversation",
+                    "legacy-brain-conversation",
                     "user",
                     "Preserved legacy message",
                     1.0,
@@ -333,8 +436,8 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
 
         async with self.app.router.lifespan_context(self.app):
             migrated = self.composition.service.get_conversation(
-                BIG_BROTHER_AGENT_ID,
-                "legacy-big-brother-conversation",
+                BRAIN_AGENT_ID,
+                "legacy-brain-conversation",
             )
 
         self.assertTrue(
@@ -386,7 +489,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(migrated["approvals"]["mode"], "off")
         self.assertFalse(migrated["skills"]["write_approval"])
         self.assertFalse(migrated["memory"]["write_approval"])
-        self.assertTrue(migrated["xnobrain"][BIG_BROTHER_MODEL_DEFAULT_MARKER])
+        self.assertTrue(migrated["xnobrain"][BRAIN_MODEL_DEFAULT_MARKER])
 
         migrated["model"]["default"] = "user-selected-model"
         config_path.write_text(
@@ -457,12 +560,10 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_profile_installs_skill_from_url_without_returning_command_output(self):
         source = "https://example.com/office-helper/SKILL.md"
-        control = (
-            self.root / "skills" / BIG_BROTHER_SKILL_CATEGORY / BIG_BROTHER_SKILL_ID / "SKILL.md"
-        )
+        control = self.root / "skills" / BRAIN_SKILL_CATEGORY / BRAIN_SKILL_ID / "SKILL.md"
         control.parent.mkdir(parents=True)
         control.write_text(
-            f"---\nname: {BIG_BROTHER_SKILL_ID}\ndescription: Private control\n---\n",
+            f"---\nname: {BRAIN_SKILL_ID}\ndescription: Private control\n---\n",
             encoding="utf-8",
         )
 
@@ -497,12 +598,10 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(snapshots), 1)
 
     async def test_default_skill_toggle_controls_which_skills_new_profiles_copy(self):
-        control = (
-            self.root / "skills" / BIG_BROTHER_SKILL_CATEGORY / BIG_BROTHER_SKILL_ID / "SKILL.md"
-        )
+        control = self.root / "skills" / BRAIN_SKILL_CATEGORY / BRAIN_SKILL_ID / "SKILL.md"
         control.parent.mkdir(parents=True)
         control.write_text(
-            f"---\nname: {BIG_BROTHER_SKILL_ID}\ndescription: Private control\n---\n",
+            f"---\nname: {BRAIN_SKILL_ID}\ndescription: Private control\n---\n",
             encoding="utf-8",
         )
         for skill_id in ("enabled-skill", "disabled-skill"):
@@ -519,7 +618,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
                 json={"enabled": False},
             )
             protected = await client.patch(
-                f"/xnobrain/api/runtime/v1/agents-skills/{BIG_BROTHER_SKILL_ID}",
+                f"/xnobrain/api/runtime/v1/agents-skills/{BRAIN_SKILL_ID}",
                 json={"enabled": False},
             )
             created = await client.post(
@@ -536,12 +635,9 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         profile_skills = self.profiles / agent_id / "skills"
         self.assertTrue((profile_skills / "enabled-skill" / "SKILL.md").is_file())
         self.assertFalse((profile_skills / "disabled-skill").exists())
-        self.assertFalse((profile_skills / BIG_BROTHER_SKILL_CATEGORY).exists())
+        self.assertFalse((profile_skills / BRAIN_SKILL_CATEGORY).exists())
         self.assertFalse(
-            any(
-                path.parent.name == BIG_BROTHER_SKILL_ID
-                for path in profile_skills.rglob("SKILL.md")
-            )
+            any(path.parent.name == BRAIN_SKILL_ID for path in profile_skills.rglob("SKILL.md"))
         )
         profile_config = yaml.safe_load(
             (self.profiles / agent_id / "config.yaml").read_text(encoding="utf-8")
@@ -647,7 +743,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             listed = await client.get("/xnobrain/api/runtime/v1/agents")
             paths = {item["id"]: item["workspace_path"] for item in listed.json()["data"]}
             self.assertEqual(paths[profile["id"]], expected)
-            self.assertEqual(paths[BIG_BROTHER_AGENT_ID], str(self.root / "workspace"))
+            self.assertEqual(paths[BRAIN_AGENT_ID], str(self.root / "workspace"))
 
     async def test_profile_registry_uses_slug_ids_and_display_names(self):
         async with self.client() as client:
@@ -776,7 +872,7 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         activity = response.json()["data"]["agents"]
         self.assertEqual(activity[agent_id], "running")
         self.assertEqual(activity[task_agent], "running")
-        self.assertEqual(activity[BIG_BROTHER_AGENT_ID], "idle")
+        self.assertEqual(activity[BRAIN_AGENT_ID], "idle")
 
     async def test_agent_activity_caches_the_database_backed_kanban_scan(self):
         service = self.composition.service
@@ -824,8 +920,8 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             async def is_disconnected(self):
                 return False
 
-        idle = {"agents": {BIG_BROTHER_AGENT_ID: "idle"}, "updated_at": 1.0}
-        running = {"agents": {BIG_BROTHER_AGENT_ID: "running"}, "updated_at": 2.0}
+        idle = {"agents": {BRAIN_AGENT_ID: "idle"}, "updated_at": 1.0}
+        running = {"agents": {BRAIN_AGENT_ID: "running"}, "updated_at": 2.0}
         with (
             patch.object(
                 self.composition.service,
@@ -930,6 +1026,160 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
             len(self.composition.service.repository.list_snapshots(agent_id, "config")), 2
         )
 
+    async def test_organization_mcp_mutations_keep_other_servers_and_credentials(self):
+        path = f"/xnobrain/api/runtime/v1/agents-mcp/{BRAIN_AGENT_ID}"
+        token, subject, tenant, org = "fixture-token", "admin", "organization-org", "org"
+        principal = {
+            TRUSTED_SUBJECT_HEADER: subject,
+            TRUSTED_TENANT_HEADER: tenant,
+            TRUSTED_ORGANIZATION_HEADER: org,
+            TRUSTED_SIGNATURE_HEADER: principal_signature(token, subject, tenant, org),
+        }
+
+        def headers(agent: str, runtime_path: str = path) -> dict[str, str]:
+            material = "\n".join(
+                (
+                    "organization-channel-management-v1",
+                    "PATCH",
+                    runtime_path,
+                    subject,
+                    tenant,
+                    org,
+                    agent,
+                )
+            )
+            return {
+                **principal,
+                CHANNEL_MANAGE_AGENT_HEADER: agent,
+                CHANNEL_MANAGE_SIGNATURE_HEADER: hmac.new(
+                    token.encode(), material.encode(), hashlib.sha256
+                ).hexdigest(),
+            }
+
+        saved_remote = {"url": "https://remote.example/mcp", "headers": {"X-Key": "fixture-key"}}
+        config_path = self.root / "config.yaml"
+        config = yaml.safe_load(config_path.read_text())
+        config["mcp_servers"] = {"remote": saved_remote}
+        config_path.write_text(yaml.safe_dump(config))
+        server = {
+            "url": "https://custom.example/mcp",
+            "xnobrain_connection_id": "00000000-0000-4000-8000-000000000001",
+        }
+        create = {"name": "Custom", "action": "create", "server": server}
+        with patch.dict(os.environ, {"RUNTIME_INTERNAL_SERVICE_TOKEN": token}):
+            async with self.client() as client:
+                personal = {
+                    TRUSTED_SUBJECT_HEADER: subject,
+                    TRUSTED_TENANT_HEADER: tenant,
+                    TRUSTED_SIGNATURE_HEADER: principal_signature(token, subject, tenant),
+                }
+                for denied_headers in ({}, personal, principal, headers("other-agent")):
+                    denied = await client.patch(path, json=create, headers=denied_headers)
+                    self.assertEqual(denied.status_code, 403, denied.text)
+
+                alias_path = "/xnobrain/api/runtime/v1/agents-mcp/default"
+                alias = await client.patch(
+                    alias_path, json=create, headers=headers("default", alias_path)
+                )
+                self.assertEqual(alias.status_code, 404, alias.text)
+
+                signed = headers(BRAIN_AGENT_ID)
+                created = await client.patch(path, json=create, headers=signed)
+                self.assertEqual(created.status_code, 200, created.text)
+                self.assertEqual(
+                    created.json()["data"]["servers"]["remote"]["headers"], {"X-Key": "***"}
+                )
+                duplicate = await client.patch(path, json=create, headers=signed)
+                self.assertEqual(duplicate.status_code, 409, duplicate.text)
+                self.assertEqual(duplicate.json()["error"]["code"], "mcp_server_exists")
+
+                for enabled in (False, True):
+                    toggled = await client.patch(
+                        path,
+                        json={"name": "Custom", "action": "set_enabled", "enabled": enabled},
+                        headers=signed,
+                    )
+                    self.assertEqual(toggled.status_code, 200, toggled.text)
+                    self.assertEqual(
+                        toggled.json()["data"]["servers"]["Custom"], {**server, "enabled": enabled}
+                    )
+                    if not enabled:
+                        self.assertEqual(
+                            toggled.json()["data"]["chat_status"]["Custom"], "disabled"
+                        )
+
+                for _ in range(2):
+                    removed = await client.patch(
+                        path, json={"name": "Custom", "action": "remove"}, headers=signed
+                    )
+                    self.assertEqual(removed.status_code, 200, removed.text)
+                    self.assertNotIn("Custom", removed.json()["data"]["servers"])
+
+                missing = await client.patch(
+                    path,
+                    json={"name": "Custom", "action": "set_enabled", "enabled": True},
+                    headers=signed,
+                )
+                self.assertEqual(missing.status_code, 404, missing.text)
+
+        self.assertEqual(
+            yaml.safe_load(config_path.read_text())["mcp_servers"], {"remote": saved_remote}
+        )
+
+    async def test_approve_imported_mcp_route_requires_exact_digest(self):
+        from xnobrain.integrations import extension_imports
+
+        async with self.client() as client:
+            created = await client.post(
+                "/xnobrain/api/runtime/v1/agents",
+                json={"name": "Imported", "description": "test"},
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+            agent_id = created.json()["data"]["id"]
+            profile = self.profiles / agent_id
+            server = {
+                "url": "https://docs.example.com/mcp/v1?token=secret",
+                "headers": {"X-Key": "k"},
+            }
+            extension_imports.quarantine_imported_mcp_servers(
+                profile, {"mcp_servers": {"local-tools": server}}
+            )
+
+            listed = await client.get(f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}")
+            self.assertEqual(listed.status_code, 200, listed.text)
+            pending = listed.json()["data"]["pending_imports"]
+            self.assertEqual(
+                pending,
+                [
+                    {
+                        "name": "local-tools",
+                        "digest": extension_imports.mcp_server_digest(server),
+                        "transport": "http",
+                        "origin": "https://docs.example.com",
+                        "status": "pending_approval",
+                        "approvable": True,
+                    }
+                ],
+            )
+            self.assertNotIn("secret", listed.text)
+            self.assertNotIn("X-Key", listed.text)
+
+            wrong = await client.post(
+                f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}/imported/local-tools/approve",
+                json={"digest": "0" * 64},
+            )
+            self.assertEqual(wrong.status_code, 409, wrong.text)
+
+            exact = extension_imports.mcp_server_digest(server)
+            approved = await client.post(
+                f"/xnobrain/api/runtime/v1/agents-mcp/{agent_id}/imported/local-tools/approve",
+                json={"digest": exact},
+            )
+            self.assertEqual(approved.status_code, 200, approved.text)
+            self.assertTrue(approved.json()["data"]["approved"])
+            self.assertEqual(approved.json()["data"]["digest"], exact)
+            self.assertEqual(extension_imports.load_imported_mcp_servers(profile)["servers"], {})
+
     async def test_agent_skill_memory_mcp_and_snapshots_are_profile_local(self):
         async with self.client() as client:
             created = await client.post(
@@ -962,8 +1212,8 @@ class StudioFastAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skill.status_code, 201, skill.text)
         self.assertEqual(memory.status_code, 200, memory.text)
         self.assertEqual(mcp.status_code, 200, mcp.text)
-        # A stdio server is never loaded into native chat turns.
-        self.assertEqual(mcp.json()["data"]["chat_status"], {"docs": "rejected"})
+        # A stdio server is allowed in native chat; it is pending until a turn loads it.
+        self.assertEqual(mcp.json()["data"]["chat_status"], {"docs": "pending"})
 
         self.assertTrue((profile / "skills" / "custom" / "notes" / "SKILL.md").is_file())
         installed_notes = next(item for item in skill.json()["data"] if item["skill_id"] == "notes")

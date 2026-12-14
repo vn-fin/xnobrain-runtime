@@ -70,8 +70,8 @@ class RuntimeUpdateLifecycleTests(unittest.IsolatedAsyncioTestCase):
         root = Path(self.temporary.name)
         self.data = root / "data"
         self.profiles = root / "profiles"
-        self.big_brother = root / "big-brother"
-        self.big_brother.mkdir()
+        self.brain = root / "big-brother"
+        self.brain.mkdir()
         self.profiles.mkdir()
         (self.data / "durable").mkdir(parents=True)
         (self.data / "durable" / "memory.txt").write_text("preserve me", encoding="utf-8")
@@ -86,7 +86,7 @@ class RuntimeUpdateLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.connector = FakeConnector()
         self.platform = SimpleNamespace(
             repository=repository,
-            config=SimpleNamespace(root_profile=self.big_brother),
+            config=SimpleNamespace(root_profile=self.brain),
             organization_connector=self.connector,
             cron=SimpleNamespace(active_execution_count=0),
             conversation_runs=SimpleNamespace(_active={}, shutdown=AsyncMock()),
@@ -119,7 +119,7 @@ class RuntimeUpdateLifecycleTests(unittest.IsolatedAsyncioTestCase):
         return await getattr(self.service, method)(body, update_token="update-service-token")
 
     async def prepare_transfer_loss(self):
-        PortabilityService(self.platform.repository, self.big_brother)
+        PortabilityService(self.platform.repository, self.brain)
         folder = self.data / "transfers" / "uploads" / ("a" * 32)
         folder.mkdir(parents=True)
         paths = []
@@ -295,7 +295,7 @@ class RuntimeUpdateLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "--profiles-root",
             str(self.profiles),
             "--root-profile",
-            str(self.big_brother),
+            str(self.brain),
             "--paths-file",
             str(self.data / "missing.json"),
             "--operation-id",
@@ -340,7 +340,7 @@ class RuntimeUpdateLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     @patch.dict(os.environ, FT_ENABLE_AGENT_EXTENSIONS="true")
     async def test_restart_preserves_expired_transfers_until_verified_resume(self):
-        portability = PortabilityService(self.platform.repository, self.big_brother)
+        portability = PortabilityService(self.platform.repository, self.brain)
         expired = []
         for root in (portability.upload_root, portability.export_root):
             directory = root / "expired"
@@ -356,7 +356,7 @@ class RuntimeUpdateLifecycleTests(unittest.IsolatedAsyncioTestCase):
         checkpoint = await self.call("checkpoint", request())
 
         # Reconstruct the same service as Runtime does after process replacement.
-        self.platform.portability = PortabilityService(self.platform.repository, self.big_brother)
+        self.platform.portability = PortabilityService(self.platform.repository, self.brain)
         self.platform.runtime_updates = RuntimeUpdateService(self.platform)
         self.platform.config.ensure_write_approval_defaults = Mock()
         self.platform._ensure_existing_write_approval_defaults = Mock()
@@ -550,7 +550,7 @@ os._exit(0)
         self.assertEqual(cannot_resume.exception.code, "runtime_update_not_verified")
 
     async def test_failed_verify_retries_original_checkpoint_then_resumes(self):
-        log = self.big_brother / "logs" / "agent.log"
+        log = self.brain / "logs" / "agent.log"
         log.parent.mkdir()
         log.write_bytes(b"before restart\n")
         await self.call("drain", request(deadline_seconds=0))

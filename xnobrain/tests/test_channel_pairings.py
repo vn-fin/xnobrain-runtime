@@ -85,12 +85,16 @@ def _worker_api_approve(agent_id, root_name, platform, request_id, barrier):
 
 
 class _Platform:
+    root_agent_id: str | None = None
+
     def __init__(self, repository: FileRepository, profile: Path, root: Path):
         self.repository = repository
         self.profile = profile
         self.config = SimpleNamespace(root_profile=root)
 
     def _conversation_profile(self, agent_id: str) -> Path:
+        if self.root_agent_id is not None and agent_id == self.root_agent_id:
+            return Path(self.config.root_profile)
         if agent_id != "agent-1":
             raise ServiceError("agent profile not found", status=404, code="not_found")
         return self.profile
@@ -100,12 +104,14 @@ class _Platform:
 
 
 class _ChannelPairingFixtureMixin:
+    root_profile_name = "big-brother"
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         root = Path(self.temporary.name)
         self.profiles = root / "agent"
-        self.root_profile = self.profiles / "big-brother"
+        self.root_profile = self.profiles / self.root_profile_name
         self.profile = self.profiles / "agent-1"
         self.root_profile.mkdir(parents=True)
         self.profile.mkdir(parents=True)
@@ -354,6 +360,44 @@ class ChannelPairingCase(_ChannelPairingFixtureMixin, unittest.IsolatedAsyncioTe
         result = await self.service.list_pairings("agent-1", "zalo", self._trusted())
         self.assertEqual([item["user_id"] for item in result["approved"]], ["789"])
         self.assertTrue(self._store().is_approved("zalo", "789"))
+
+
+class ChannelPairingRootDirectoryTests(
+    _ChannelPairingFixtureMixin, unittest.IsolatedAsyncioTestCase
+):
+    """Root profile dir may differ from the root agent id used by the gateway."""
+
+    root_profile_name = "root"
+
+    def setUp(self):
+        super().setUp()
+        self.platform.root_agent_id = "big-brother"
+        self.root_profile.joinpath("config.yaml").write_text(
+            yaml.safe_dump(
+                {"platforms": {"zalo": {"enabled": True, "extra": {"dm_policy": "pairing"}}}}
+            ),
+            encoding="utf-8",
+        )
+        self.service.repository.write_owner(
+            self.root_profile,
+            {
+                "user_id": "user-1",
+                "tenant_id": "personal-user-1",
+                "organization_id": "",
+                "agent_id": "big-brother",
+                "bound_at": 1,
+            },
+        )
+
+    async def test_root_agent_lists_gateway_default_store(self):
+        self.assertIsNotNone(PairingStore(profile="default").generate_code("zalo", "789", "Nam"))
+        self.assertIsNotNone(self._store("agent-1").generate_code("zalo", "790", "Lan"))
+
+        root = await self.service.list_pairings("big-brother", "zalo", self._trusted())
+        named = await self.service.list_pairings("agent-1", "zalo", self._trusted())
+
+        self.assertEqual([item["user_id"] for item in root["pending"]], ["789"])
+        self.assertEqual([item["user_id"] for item in named["pending"]], ["790"])
 
 
 class ChannelPairingMultiprocessTests(

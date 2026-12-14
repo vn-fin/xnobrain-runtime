@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import tempfile
@@ -24,6 +26,8 @@ from xnobrain.routes import setup_routes
 from xnobrain.services.base import ServiceError
 from xnobrain.services.extensions import ExtensionsService
 from xnobrain.trusted_context import (
+    CHANNEL_MANAGE_AGENT_HEADER,
+    CHANNEL_MANAGE_SIGNATURE_HEADER,
     TRUSTED_CATALOG_RECIPE_HEADER,
     TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
     TRUSTED_CONVERSATION_CONTEXT_HEADER,
@@ -115,6 +119,36 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             result[TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER] = catalog_recipe_signature(
                 TOKEN, subject, tenant, organization, encoded
             )
+        return result
+
+    def organization_headers(
+        self,
+        method,
+        path,
+        *,
+        agent="research",
+        subject="admin-1",
+        tenant="organization-org-1",
+        organization="org-1",
+        forged=False,
+    ):
+        material = "\n".join(
+            (
+                "organization-channel-management-v1",
+                method,
+                path,
+                subject,
+                tenant,
+                organization,
+                agent,
+            )
+        )
+        signature = hmac.new(TOKEN.encode(), material.encode(), hashlib.sha256).hexdigest()
+        if forged:
+            signature = "0" * 64
+        result = self.headers(subject=subject, tenant=tenant, organization=organization)
+        result[CHANNEL_MANAGE_AGENT_HEADER] = agent
+        result[CHANNEL_MANAGE_SIGNATURE_HEADER] = signature
         return result
 
     async def test_managed_provider_mapping_contract(self):
@@ -276,6 +310,146 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(inactive.status_code, 403)
 
+    async def test_organization_extension_calls_require_the_signed_agent_grant(self):
+        path = f"{API_PREFIX}/agents-extension-operations/research"
+        organization = self.headers(
+            subject="admin-1", tenant="organization-org-1", organization="org-1"
+        )
+        missing = await self.client.get(path, headers=organization)
+        self.assertEqual(missing.status_code, 403, missing.text)
+        self.assertEqual(missing.json()["error"]["code"], "permission_denied")
+
+        forged = await self.client.get(
+            path, headers=self.organization_headers("GET", path, forged=True)
+        )
+        self.assertEqual(forged.status_code, 403, forged.text)
+
+        other_agent = await self.client.get(
+            path, headers=self.organization_headers("GET", path, agent="writer")
+        )
+        self.assertEqual(other_agent.status_code, 403, other_agent.text)
+
+        accepted = await self.client.get(path, headers=self.organization_headers("GET", path))
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        marker = json.loads(
+            (self.profile / ".community-profile-owner.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(marker["tenant_id"], "organization-org-1")
+        self.assertEqual(marker["organization_id"], "org-1")
+
+    async def test_organization_install_operation_processes_for_the_org_owner(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        path = f"{API_PREFIX}/agents-extension-operations/research"
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            created = await self.client.post(
+                path,
+                headers=self.organization_headers("POST", path),
+                json={
+                    "kind": "install",
+                    "plugin_id": "sample",
+                    "source": "https://example.org/sample.git",
+                    "idempotency_key": "org-install",
+                },
+            )
+            self.assertEqual(created.status_code, 202, created.text)
+            operation = self.extensions.store.claim_next()
+            self.assertIsNotNone(operation)
+            await asyncio.to_thread(self.extensions.worker._process, operation)
+        detail_path = f"{path}/{operation['operation_id']}"
+        detail = await self.client.get(
+            detail_path, headers=self.organization_headers("GET", detail_path)
+        )
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json()["data"]["status"], "COMPLETED", detail.text)
+        self.assertTrue((self.profile / "plugins" / "sample").is_dir())
+
+    async def test_organization_provider_connection_is_bound_to_the_signed_agent(self):
+        definition = {
+            "schema_version": 1,
+            "id": "kiotviet",
+            "revision": 1,
+            "version": "1.0.0",
+            "name": {"en": "KiotViet"},
+            "description": {"en": "Test provider"},
+            "tools": [
+                {
+                    "name": "get_product",
+                    "mode": "read",
+                    "description": "Get a product by ID",
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                }
+            ],
+            "connection_fields": [
+                {
+                    "name": "token",
+                    "kind": "text",
+                    "secret": True,
+                    "required": True,
+                    "max_length": 128,
+                    "label": {"en": "Access token"},
+                }
+            ],
+            "skill": {
+                "name": "kiotviet",
+                "path": "skills/kiotviet/SKILL.md",
+                "description": "Look up products",
+            },
+        }
+        plugin_dir = self.profile / "plugins" / "kiotviet"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "provider.json").write_text(json.dumps(definition), encoding="utf-8")
+        extension_policy.save_state(
+            self.profile,
+            {
+                "plugins": {
+                    "kiotviet": {
+                        "native_package": {
+                            "schema_version": 1,
+                            "definition_revision": 1,
+                            "package_sha256": "a" * 64,
+                        }
+                    }
+                },
+                "hooks": {},
+                "mcp": {},
+                "revision": 1,
+            },
+        )
+        path = f"{API_PREFIX}/agents-plugins/research/plugins/kiotviet/provider-connection"
+        payload = {"connection_id": "00000000-0000-4000-8000-000000000001"}
+        organization = self.headers(
+            subject="admin-1", tenant="organization-org-1", organization="org-1"
+        )
+        denied = await self.client.put(path, json=payload, headers=organization)
+        self.assertEqual(denied.status_code, 403, denied.text)
+
+        forged = await self.client.put(
+            path, json=payload, headers=self.organization_headers("PUT", path, forged=True)
+        )
+        self.assertEqual(forged.status_code, 403, forged.text)
+
+        other_agent = await self.client.put(
+            path, json=payload, headers=self.organization_headers("PUT", path, agent="writer")
+        )
+        self.assertEqual(other_agent.status_code, 403, other_agent.text)
+
+        saved = await self.client.put(
+            path, json=payload, headers=self.organization_headers("PUT", path)
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        state = extension_policy.load_state(self.profile)
+        self.assertEqual(state["provider_connections"]["kiotviet"], payload)
+        marker = json.loads(
+            (self.profile / ".community-profile-owner.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(marker["organization_id"], "org-1")
+        self.assertEqual(marker["tenant_id"], "organization-org-1")
+
     async def test_plugin_mcp_mapping_rejects_stale_revision(self):
         state = extension_engine.load_state(self.profile)
         state["plugins"]["sample"] = {"commit": "a" * 40, "format": "portable"}
@@ -297,23 +471,18 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_plugin_mcp_reconnect_stores_fresh_grant(self):
         from xnobrain.integrations import control_grants, managed_mcp
 
-        scope = managed_mcp._profile_scope(self.profile)
-        key = (scope, "a" * 32, "xnobrain-docs")
-        managed_mcp._CUSTOM_STATUS[key] = {
-            "status": "needs_sign_in",
-            "retry_after": 10**12,
-            "failures": 3,
-        }
-        self.addCleanup(managed_mcp._CUSTOM_STATUS.pop, key, None)
         loop_thread = threading.get_ident()
-        refresh_threads = []
+        reconnect_threads = []
         with (
             patch.object(control_grants, "set") as set_grant,
             patch.object(
-                extension_engine,
-                "refresh_profile_mcp",
-                side_effect=lambda _profile: refresh_threads.append(threading.get_ident()),
-            ) as refresh,
+                managed_mcp,
+                "reconnect_profile_mcp",
+                side_effect=lambda _profile, _catalog: (
+                    reconnect_threads.append(threading.get_ident()) or "reconnected"
+                ),
+            ) as reconnect,
+            patch.object(extension_engine, "mcp_status", return_value=[]),
         ):
             response = await self.client.post(
                 f"{API_PREFIX}/agents-plugins/research/mcp/reconnect",
@@ -322,10 +491,61 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         set_grant.assert_called_once()
         self.assertEqual(set_grant.call_args.args[1], "fresh-grant")
-        refresh.assert_called_once()
-        self.assertNotEqual(refresh_threads, [loop_thread])
-        self.assertNotIn("retry_after", managed_mcp._CUSTOM_STATUS[key])
-        self.assertNotIn("failures", managed_mcp._CUSTOM_STATUS[key])
+        reconnect.assert_called_once()
+        self.assertNotEqual(reconnect_threads, [loop_thread])
+        payload = response.json()["data"]
+        self.assertTrue(payload["reconnected"])
+        self.assertEqual(payload["status"], "reconnected")
+
+    async def test_plugin_mcp_reconnect_pending_while_a_turn_is_running(self):
+        from xnobrain.integrations import managed_mcp
+
+        with (
+            patch.object(managed_mcp, "reconnect_profile_mcp", return_value="pending"),
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            response = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/mcp/reconnect",
+                headers=self.headers(),
+                params={"catalog_id": "notion"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()["data"]
+        self.assertFalse(payload["reconnected"])
+        self.assertEqual(payload["status"], "pending")
+
+    async def test_plugin_mcp_reconnect_returns_fresh_generation(self):
+        from xnobrain.integrations import extension_engine, managed_mcp
+
+        servers = [
+            {
+                "catalog_id": "notion",
+                "server_name": "xnobrain-notion",
+                "connected": True,
+                "status": "connected",
+                "auth_configured": True,
+                "revision": 2,
+                "recipe_revision": 1,
+                "connection_generation": 2,
+            }
+        ]
+        with (
+            patch.object(
+                managed_mcp, "reconnect_profile_mcp", return_value="reconnected"
+            ) as reconnect,
+            patch.object(extension_engine, "mcp_status", return_value=servers),
+        ):
+            response = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/mcp/reconnect",
+                headers={**self.headers(), "X-XNOBrain-MCP-Grant": "fresh-grant"},
+                params={"catalog_id": "notion"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(reconnect.call_args.args[1], "notion")
+        payload = response.json()["data"]
+        self.assertTrue(payload["reconnected"])
+        self.assertEqual(payload["status"], "reconnected")
+        self.assertEqual(payload["catalog_servers"][0]["connection_generation"], 2)
 
     async def test_plugin_mcp_mapping_stores_connection_for_current_revision(self):
         from hermes_cli.plugins import _portable_skill_namespace
@@ -827,6 +1047,113 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(bad.status_code, 422, bad.text)
+
+    async def test_http_changed_plugin_needs_a_fresh_scan_before_approval(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        base = f"{API_PREFIX}/agents-plugins/research"
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            await self._complete_operation("install", source="https://example.org/sample.git")
+        artifact = self.profile / "plugins" / "sample"
+        (artifact / "__init__.py").write_text("def register(ctx):\n    return 1\n")
+
+        inventory = await self.client.get(base, headers=self.headers())
+        self.assertEqual(inventory.status_code, 200, inventory.text)
+        plugin = next(
+            item for item in inventory.json()["data"]["plugins"] if item["id"] == "sample"
+        )
+        self.assertNotEqual(plugin["scan"]["status"], "COMPLETED")
+        rejected = await self.client.post(
+            f"{base}/sample/approval",
+            headers=self.headers(),
+            json={
+                "artifact_digest": plugin["artifact_digest"],
+                "expected_revision": plugin["revision"],
+                "approved": True,
+            },
+        )
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertEqual(rejected.json()["error"]["code"], "plugin_scan_stale")
+
+        await self._complete_operation("scan")
+        rescanned = await self.client.get(base, headers=self.headers())
+        plugin = next(
+            item for item in rescanned.json()["data"]["plugins"] if item["id"] == "sample"
+        )
+        self.assertEqual(plugin["scan"]["status"], "COMPLETED")
+        approved = await self.client.post(
+            f"{base}/sample/approval",
+            headers=self.headers(),
+            json={
+                "artifact_digest": plugin["artifact_digest"],
+                "expected_revision": plugin["revision"],
+                "approved": True,
+            },
+        )
+        self.assertEqual(approved.status_code, 200, approved.text)
+
+    async def test_http_disconnect_removes_a_native_plugin_entry(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            await self._complete_operation("install", source="https://example.org/sample.git")
+        self.assertTrue((self.profile / "plugins" / "sample").is_dir())
+
+        base = f"{API_PREFIX}/agents-plugins/research/sample"
+        disconnected = await self.client.post(
+            f"{base}/disconnect", headers=self.headers(), params={"remove": "true"}
+        )
+        self.assertEqual(disconnected.status_code, 200, disconnected.text)
+        payload = disconnected.json()["data"]
+        self.assertEqual(payload["kind"], "native")
+        self.assertTrue(payload["removed"])
+        self.assertFalse((self.profile / "plugins" / "sample").exists())
+
+        missing = await self.client.post(
+            f"{base}/disconnect", headers=self.headers(), params={"remove": "true"}
+        )
+        self.assertEqual(missing.status_code, 404, missing.text)
+
+    async def test_http_disconnect_with_kind_mcp_leaves_native_plugin_untouched(self):
+        def clone_fixture(_source, _ref, stage, cancelled=lambda: False):
+            stage.mkdir(parents=True)
+            (stage / "plugin.yaml").write_text("name: sample\nversion: 1.0.0\n")
+            (stage / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            return "a" * 40
+
+        with patch.object(extension_engine, "clone_plugin", clone_fixture):
+            await self._complete_operation("install", source="https://example.org/sample.git")
+        plugin_dir = self.profile / "plugins" / "sample"
+        self.assertTrue(plugin_dir.is_dir())
+        config_path = self.profile / "config.yaml"
+        config_before = config_path.read_text(encoding="utf-8") if config_path.is_file() else None
+        state_before = extension_policy.load_state(self.profile)
+        self.assertIn("sample", state_before["plugins"])
+        self.assertNotIn("sample", state_before["mcp"])
+
+        base = f"{API_PREFIX}/agents-plugins/research/sample"
+        for _ in range(2):
+            disconnected = await self.client.post(
+                f"{base}/disconnect",
+                headers=self.headers(),
+                params={"kind": "mcp", "remove": "true"},
+            )
+            self.assertEqual(disconnected.status_code, 200, disconnected.text)
+            self.assertEqual(disconnected.json()["data"]["kind"], "mcp")
+            self.assertTrue(plugin_dir.is_dir())
+            self.assertEqual(extension_policy.load_state(self.profile), state_before)
+            config_after = (
+                config_path.read_text(encoding="utf-8") if config_path.is_file() else None
+            )
+            self.assertEqual(config_after, config_before)
 
     async def test_http_native_plugin_toolset_and_hook_lifecycle(self):
         """Only the remote Git transport is replaced; native scan/config run."""

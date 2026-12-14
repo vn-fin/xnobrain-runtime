@@ -18,14 +18,62 @@ class ImportExecutionTests(unittest.IsolatedAsyncioTestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.dict("os.environ", {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": ""}),
         ):
+            import json
+
+            import yaml
+
+            from xnobrain.integrations.extension_policy import MANAGED_MCP_KEY
+
             root = Path(directory)
             repository = FileRepository(root / "data", root / "profiles")
             profile = repository.profiles_root / "source"
             profile.mkdir()
-            (profile / "config.yaml").write_text("model:\n  default: test\n")
+            (profile / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "model": {"default": "test"},
+                        MANAGED_MCP_KEY: {
+                            "xnobrain-context7": {"url": "https://mcp.context7.com/mcp"}
+                        },
+                    }
+                )
+            )
             (profile / "agent.json").write_text('{"name":"source","display_name":"Source"}')
             (profile / "workspace").mkdir()
             (profile / "workspace" / "note.txt").write_text("portable content")
+            extensions = profile / ".xnobrain" / "extensions"
+            extensions.mkdir(parents=True)
+            (extensions / "state.json").write_text(
+                json.dumps(
+                    {
+                        "mcp": {
+                            "context7": {
+                                "auth_configured": False,
+                                "enabled": True,
+                                "endpoint_mode": "static",
+                                "recipe_revision": 1,
+                                "revision": 1,
+                                "server_name": "xnobrain-context7",
+                            }
+                        },
+                        "profile_generation": "c" * 32,
+                        "revision": 2,
+                    }
+                )
+            )
+            channels = profile / ".xnobrain" / "channels"
+            channels.mkdir(parents=True)
+            (channels / "owner.json").write_text(
+                json.dumps(
+                    {
+                        "agent_id": "source",
+                        "tenant_id": "publisher-tenant",
+                        "user_id": "publisher-user",
+                        "organization_id": "",
+                        "bound_at": 1.0,
+                    }
+                )
+            )
             portability = PortabilityService(repository, root / "hermes")
             payload, _ = portability.export({"agent_ids": ["source"]})
             upload = portability.start_upload({"filename": "snapshot.zip", "size": len(payload)})
@@ -58,6 +106,19 @@ class ImportExecutionTests(unittest.IsolatedAsyncioTestCase):
                     (repository.profile_path(target) / "workspace" / "note.txt").read_text(),
                     "portable content",
                 )
+                imported = repository.profile_path(target)
+                imported_config = yaml.safe_load((imported / "config.yaml").read_text())
+                self.assertNotIn(MANAGED_MCP_KEY, imported_config)
+                self.assertNotIn("mcp.context7.com", (imported / "config.yaml").read_text())
+                imported_state = json.loads(
+                    (imported / ".xnobrain" / "extensions" / "state.json").read_text()
+                )
+                self.assertEqual(
+                    imported_state["mcp"]["context7"]["server_name"], "xnobrain-context7"
+                )
+                self.assertFalse(imported_state["mcp"]["context7"]["enabled"])
+                self.assertFalse(imported_state["mcp"]["context7"]["auth_configured"])
+                self.assertFalse((imported / ".xnobrain" / "channels" / "owner.json").exists())
                 replay, created = tasks.create_import(
                     body, scope="workspace", actor="actor", key="once"
                 )

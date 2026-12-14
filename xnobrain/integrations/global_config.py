@@ -82,87 +82,83 @@ class GlobalConfigMixin:
                 code="unsupported_config_fields",
             )
 
-        config = self._read_config()
-        touched = False
-
-        if "config" in body:
-            patch = body["config"]
-            if not isinstance(patch, Mapping):
-                raise ConfigAPIError("config must be an object")
-            self._deep_merge(config, self._sanitize_config_value(patch, "config"))
-            touched = True
+        from .extension_policy import update_config as locked_update_config
 
         selection_provider = None
         if "provider" in body:
             selection_provider = self._nonempty_string(body["provider"], "provider").lower()
             if not _SAFE_ID_RE.fullmatch(selection_provider):
                 raise ConfigAPIError("provider is invalid", code="unsupported_provider")
-            touched = True
-        if "model" in body:
-            self._set_nested(
-                config, ("model", "default"), self._nonempty_string(body["model"], "model")
-            )
-            touched = True
-        if "assignment_id" in body:
-            assignment_id = str(body.get("assignment_id") or "").strip()
-            if assignment_id and not _SAFE_ID_RE.fullmatch(assignment_id):
-                raise ConfigAPIError("assignment_id is invalid", code="invalid_agent_config")
-            if assignment_id:
-                self._set_nested(config, ("model", "assignment_id"), assignment_id)
-            else:
-                model_config = config.get("model")
-                if isinstance(model_config, dict):
-                    model_config.pop("assignment_id", None)
-            touched = True
-        if "reasoning" in body or "effort" in body or "reasoning_effort" in body:
-            effort = body.get("effort", body.get("reasoning_effort", _MISSING))
-            if effort is _MISSING:
-                effort = self._get_nested(config, ("agent", "reasoning_effort"), "medium")
-            effort = str(effort or "medium").strip().lower()
-            if "reasoning" in body and not self._coerce_bool(body["reasoning"]):
-                effort = "none"
-            elif "reasoning" in body and effort == "none":
-                effort = "medium"
-            self._set_reasoning_effort(config, effort)
-            touched = True
-        if "approval_mode" in body:
-            mode = self._approval_mode(body["approval_mode"])
-            self._set_nested(config, ("approvals", "mode"), "manual" if mode == "on" else "off")
-            touched = True
-        if "skills_write_approval" in body:
-            self._set_nested(
-                config,
-                ("skills", "write_approval"),
-                self._coerce_bool(body["skills_write_approval"], field="skills_write_approval"),
-            )
-            touched = True
-        if "memory_write_approval" in body:
-            self._set_nested(
-                config,
-                ("memory", "write_approval"),
-                self._coerce_bool(body["memory_write_approval"], field="memory_write_approval"),
-            )
-            touched = True
-        if "goal_max_turns" in body:
-            try:
-                goal_max_turns = int(body["goal_max_turns"])
-            except (TypeError, ValueError) as error:
-                raise ConfigAPIError("goal_max_turns must be an integer") from error
-            if goal_max_turns not in {10, 15, 20, 25, 30}:
-                raise ConfigAPIError("goal_max_turns must be one of: 10, 15, 20, 25, 30")
-            self._set_nested(config, ("goals", "max_turns"), goal_max_turns)
-            touched = True
+
+        if "config" in body and not isinstance(body["config"], Mapping):
+            raise ConfigAPIError("config must be an object")
+
         soul = body.get("soul", body.get("system_prompt", _MISSING))
         if soul is not _MISSING:
             self._write_text(self.root_profile / "SOUL.md", soul, field="soul")
 
-        selected_model = body.get("model") if "model" in body else None
-        normalize_llm_router_config(config, selected_model, selection_provider=selection_provider)
-        if touched or soul is not _MISSING:
-            if (self.root_profile / "config.yaml").is_file():
-                self._snapshot_config()
-            self._write_config(config)
-        return self._describe(config)
+        def _mutate(config: dict[str, Any]) -> None:
+            if "config" in body:
+                self._deep_merge(config, self._sanitize_config_value(body["config"], "config"))
+            if "model" in body:
+                self._set_nested(
+                    config, ("model", "default"), self._nonempty_string(body["model"], "model")
+                )
+            if "assignment_id" in body:
+                assignment_id = str(body.get("assignment_id") or "").strip()
+                if assignment_id and not _SAFE_ID_RE.fullmatch(assignment_id):
+                    raise ConfigAPIError("assignment_id is invalid", code="invalid_agent_config")
+                if assignment_id:
+                    self._set_nested(config, ("model", "assignment_id"), assignment_id)
+                else:
+                    model_config = config.get("model")
+                    if isinstance(model_config, dict):
+                        model_config.pop("assignment_id", None)
+            if "reasoning" in body or "effort" in body or "reasoning_effort" in body:
+                effort = body.get("effort", body.get("reasoning_effort", _MISSING))
+                if effort is _MISSING:
+                    effort = self._get_nested(config, ("agent", "reasoning_effort"), "medium")
+                effort = str(effort or "medium").strip().lower()
+                if "reasoning" in body and not self._coerce_bool(body["reasoning"]):
+                    effort = "none"
+                elif "reasoning" in body and effort == "none":
+                    effort = "medium"
+                self._set_reasoning_effort(config, effort)
+            if "approval_mode" in body:
+                mode = self._approval_mode(body["approval_mode"])
+                self._set_nested(config, ("approvals", "mode"), "manual" if mode == "on" else "off")
+            if "skills_write_approval" in body:
+                self._set_nested(
+                    config,
+                    ("skills", "write_approval"),
+                    self._coerce_bool(body["skills_write_approval"], field="skills_write_approval"),
+                )
+            if "memory_write_approval" in body:
+                self._set_nested(
+                    config,
+                    ("memory", "write_approval"),
+                    self._coerce_bool(body["memory_write_approval"], field="memory_write_approval"),
+                )
+            if "goal_max_turns" in body:
+                try:
+                    goal_max_turns = int(body["goal_max_turns"])
+                except (TypeError, ValueError) as error:
+                    raise ConfigAPIError("goal_max_turns must be an integer") from error
+                if goal_max_turns not in {10, 15, 20, 25, 30}:
+                    raise ConfigAPIError("goal_max_turns must be one of: 10, 15, 20, 25, 30")
+                self._set_nested(config, ("goals", "max_turns"), goal_max_turns)
+
+            selected_model = body.get("model") if "model" in body else None
+            normalize_llm_router_config(
+                config, selected_model, selection_provider=selection_provider
+            )
+
+        if (self.root_profile / "config.yaml").is_file():
+            self._snapshot_config()
+        updated = locked_update_config(
+            self.root_profile, _mutate, preserve_mcp=True, normalize_router=False, mode=0o640
+        )
+        return self._describe(updated)
 
     def ensure_default_soul(self, *, overwrite: bool = False) -> None:
         path = self.root_profile / "SOUL.md"
@@ -237,10 +233,15 @@ class GlobalConfigMixin:
         return data if isinstance(data, dict) else {}
 
     def _write_config(self, config: Mapping[str, Any]) -> None:
-        self.root_profile.mkdir(parents=True, exist_ok=True)
-        path = self.root_profile / "config.yaml"
-        payload = yaml.safe_dump(dict(config), sort_keys=False, allow_unicode=False).encode("utf-8")
-        self._atomic_write(path, payload)
+        from .extension_policy import update_config
+
+        update_config(
+            self.root_profile,
+            lambda _current: config,
+            preserve_mcp=True,
+            normalize_router=False,
+            mode=0o640,
+        )
 
     def _atomic_write(self, path: Path, payload: bytes, *, mode: int = 0o640) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

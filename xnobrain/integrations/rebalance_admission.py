@@ -41,12 +41,18 @@ _STORAGE_CLEANUP = re.compile(
 )
 
 
+_MANAGEMENT_PREFIXES = (
+    "/xnobrain/api/runtime/v1/system/update/",
+    "/xnobrain/api/runtime/v1/rollout/",
+)
+
+
 def storage_growth_request(method: str, path: str) -> bool:
     return (
         method not in {"GET", "HEAD", "OPTIONS", "DELETE"}
         and not _explicit_stop(method, path)
         and not (method == "POST" and _STORAGE_CLEANUP.fullmatch(path))
-        and not path.startswith("/xnobrain/api/runtime/v1/system/update/")
+        and not path.startswith(_MANAGEMENT_PREFIXES)
     )
 
 
@@ -80,7 +86,7 @@ class WorkspaceAdmissionMiddleware:
         passive = scope.get("method") in {"GET", "HEAD", "OPTIONS"} and not (
             scope.get("method") == "GET" and _TRANSFER.fullmatch(path)
         )
-        management = path.startswith("/xnobrain/api/runtime/v1/system/update/")
+        management = path.startswith(_MANAGEMENT_PREFIXES)
         if passive or management:
             return await self.app(scope, receive, send)
         try:

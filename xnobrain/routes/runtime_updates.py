@@ -89,3 +89,19 @@ ROUTES += tuple(
         ("abort-unchanged", "runtime_update_abort_unchanged", RuntimeRolloutRequest),
     )
 )
+
+# Lightweight v2 rollout contract for immutable container rebuilds.
+ROUTES += (
+    route(
+        "POST",
+        "/rollout/drain",
+        "runtime_rollout_drain",
+        tags=("Runtime updates",),
+    ),
+    route(
+        "POST",
+        "/rollout/resume",
+        "runtime_rollout_resume",
+        tags=("Runtime updates",),
+    ),
+)

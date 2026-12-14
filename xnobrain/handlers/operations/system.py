@@ -1,9 +1,8 @@
 """Feature-owned operation handlers."""
 
-import time
 from typing import Any, Callable
 
-from ...services.system import build_sha
+from ...services.system import build_sha, health_status
 from ..query import bucket, csv, time_range
 
 Operation = tuple[Callable[[], Any], str, int]
@@ -17,12 +16,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     return {
         "build_sha": (lambda: build_sha().model_dump(), "build SHA retrieved", 200),
         "health": (
-            lambda: {
-                "status": "ok",
-                "edition": "opensource",
-                "api": "fastapi",
-                "uptime_seconds": int(time.time() - handler.started_at),
-            },
+            lambda: health_status(handler.started_at, s),
             "healthy",
             200,
         ),

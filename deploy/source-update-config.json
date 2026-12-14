@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "revision": "managed-runtime-v1",
+  "revision": "managed-runtime-v2",
   "environment": [
     {
       "name": "RUNTIME_WORKSPACE_ID",
@@ -16,6 +16,11 @@
       "name": "RUNTIME_WORKSPACE_ORGANIZATION_ID",
       "operation": "set",
       "from": "workspace.organization_id"
+    },
+    {
+      "name": "FT_ENABLE_AGENT_CHANNELS",
+      "operation": "set",
+      "from": "workspace.feature_agent_channels"
     }
   ]
 }

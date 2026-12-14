@@ -15,9 +15,9 @@ from urllib.parse import urlparse
 
 import yaml
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
+from .base import ServiceError
 
-LOCAL_DEV_PROOF_SECRET = "xnobrain-local-dev-test-proof"
 MAX_REF_CHARS = 320
 MAX_SOURCE_NAME_CHARS = 96
 MAX_CITATIONS = 64
@@ -86,12 +86,14 @@ _STATIC_ASSET_SUFFIXES = (
 
 
 def resolve_proof_secret(explicit: str | None = None) -> bytes:
-    """Resolve the HMAC key shared with Control (falling back in local dev only)."""
+    """Require the configured HMAC key shared with Control."""
     candidate = (
         explicit if explicit is not None else os.getenv("RUNTIME_INTERNAL_SERVICE_TOKEN", "")
     ).strip()
     if not candidate:
-        candidate = LOCAL_DEV_PROOF_SECRET
+        raise ServiceError(
+            "Test proof signing is unavailable", status=503, code="test_proof_unavailable"
+        )
     return candidate.encode("utf-8")
 
 
@@ -621,7 +623,7 @@ def team_bundled_agent_ids(team: Mapping[str, Any]) -> list[str]:
     ]
     for raw in candidates:
         agent_id = str(raw or "").strip()
-        if not agent_id or agent_id == BIG_BROTHER_AGENT_ID or agent_id in seen:
+        if not agent_id or agent_id == BRAIN_AGENT_ID or agent_id in seen:
             continue
         seen.add(agent_id)
         ordered.append(agent_id)

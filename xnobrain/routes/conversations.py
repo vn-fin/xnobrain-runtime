@@ -57,6 +57,22 @@ def session_routes(root: str, tags: tuple[str, ...], *, include_in_schema: bool 
             include_in_schema=include_in_schema,
         ),
         route(
+            "POST",
+            f"{root}/{{conversation_id}}/attachments",
+            "conversation_attachments_upload",
+            special="conversation_attachment_transfer",
+            tags=tags,
+            include_in_schema=include_in_schema,
+        ),
+        route(
+            "GET",
+            f"{root}/{{conversation_id}}/attachments/{{attachment_id}}",
+            "conversation_attachments_download",
+            special="conversation_attachment_transfer",
+            tags=tags,
+            include_in_schema=include_in_schema,
+        ),
+        route(
             "GET",
             f"{root}/{{conversation_id}}/usage",
             "conversations_usage",

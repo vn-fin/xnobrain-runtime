@@ -10,7 +10,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..integrations.hermes_support import AGENT_NAME_RE, DEFAULT_LEGACY_AGENTS_ROOT
 from ..integrations.workload_identity import (
     WorkloadIdentityError,
@@ -111,7 +111,7 @@ class SourceOwnerService:
         directories: list[tuple[Path, str]] = []
         seen: set[str] = set()
         if root.is_dir():
-            directories.append((root, BIG_BROTHER_AGENT_ID))
+            directories.append((root, BRAIN_AGENT_ID))
             seen.add(root.absolute().as_posix())
 
         if profiles_root.is_dir():

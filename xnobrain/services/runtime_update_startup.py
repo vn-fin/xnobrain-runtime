@@ -91,6 +91,24 @@ def sync_social_channels_skill(platform) -> None:
         logging.getLogger(__name__).warning("Social channels skill sync failed")
 
 
+async def _sync_channel_credentials() -> None:
+    """Migrate profile ``.env`` channel tokens once and refresh memory."""
+    from ..feature_flags import FEATURE_AGENT_CHANNELS
+    from ..feature_flags import enabled as feature_enabled
+
+    if not feature_enabled(FEATURE_AGENT_CHANNELS):
+        return
+    try:
+        from ..integrations.control_channel_credentials import sync_channel_credentials
+
+        await asyncio.to_thread(sync_channel_credentials, migrate=True)
+    except Exception as error:  # noqa: BLE001 - startup must never depend on it
+        logging.getLogger(__name__).warning(
+            "Channel credential startup sync failed",
+            extra={"error_type": type(error).__name__},
+        )
+
+
 async def finish_startup(platform, *, deferred: bool = False) -> None:
     # Maintenance is durable across process replacement. Read it on every
     # iteration; both verified resume and verified abort release this barrier.
@@ -121,6 +139,7 @@ async def finish_startup(platform, *, deferred: bool = False) -> None:
                 platform._ensure_existing_write_approval_defaults()
             await platform.ensure_default_agent()
             sync_social_channels_skill(platform)
+            await _sync_channel_credentials()
             # Worker startup reconciles the queue and prunes the package cache.
             # Both can write to the data covered by the rollout checkpoint.
             if feature_enabled(FEATURE_AGENT_EXTENSIONS):

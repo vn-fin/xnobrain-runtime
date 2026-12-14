@@ -6,7 +6,7 @@ import base64
 from dataclasses import replace
 from typing import Any
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..integrations import AgentAPIError, LLMRouterAPIError
 from ..models.brain_workspace import (
     BrainAgentInspect,
@@ -33,7 +33,7 @@ class BrainWorkspaceService:
         self.repository = platform.repository
 
     def authority(self, agent: str, session: str, run_id: str, trusted: Any) -> Any:
-        if agent != BIG_BROTHER_AGENT_ID:
+        if agent != BRAIN_AGENT_ID:
             raise ServiceError(
                 "Brain workspace tools are available to Brain only",
                 status=403,
@@ -102,14 +102,14 @@ class BrainWorkspaceService:
 
     @staticmethod
     def _reject_brain_in_team_inputs(body: BrainTaskSave, provided: set[str]) -> None:
-        if any(member.agent_id.strip() == BIG_BROTHER_AGENT_ID for member in (body.members or [])):
+        if any(member.agent_id.strip() == BRAIN_AGENT_ID for member in (body.members or [])):
             raise ServiceError(
                 "Brain (big-brother) cannot be a member of a Task/Team. Only specialist agents belong inside a Team; Brain works with teams using brain_task_run.",
                 status=422,
                 code="brain_not_allowed_in_team",
             )
         if any(
-            (step.agent_id or "").strip() == BIG_BROTHER_AGENT_ID for step in (body.workflow or [])
+            (step.agent_id or "").strip() == BRAIN_AGENT_ID for step in (body.workflow or [])
         ):
             raise ServiceError(
                 "Workflow steps inside a Task/Team cannot use Brain (big-brother). Assign specialist agents only.",
@@ -118,10 +118,10 @@ class BrainWorkspaceService:
             )
         if (
             "orchestrator_id" in provided
-            and (body.orchestrator_id or "").strip() == BIG_BROTHER_AGENT_ID
+            and (body.orchestrator_id or "").strip() == BRAIN_AGENT_ID
         ) or (
             "synthesis_agent_id" in provided
-            and (body.synthesis_agent_id or "").strip() == BIG_BROTHER_AGENT_ID
+            and (body.synthesis_agent_id or "").strip() == BRAIN_AGENT_ID
         ):
             raise ServiceError(
                 "Teams cannot use Brain (big-brother) as orchestrator_id or synthesis_agent_id. Select a specialist agent or omit orchestrator_id to pick one automatically.",
@@ -312,7 +312,7 @@ class BrainWorkspaceService:
                         "workflow": workflow_dicts,
                     }
                 )
-                if not lead_id or lead_id == BIG_BROTHER_AGENT_ID:
+                if not lead_id or lead_id == BRAIN_AGENT_ID:
                     raise ServiceError(
                         "Create at least one specialist agent first. Teams cannot include or consist only of Brain (big-brother).",
                         status=422,
@@ -387,15 +387,15 @@ class BrainWorkspaceService:
             non_brain_members = [
                 member
                 for member in (merged.get("members") or [])
-                if str((member or {}).get("agent_id") or "").strip() != BIG_BROTHER_AGENT_ID
+                if str((member or {}).get("agent_id") or "").strip() != BRAIN_AGENT_ID
             ]
             if non_brain_members:
                 merged["members"] = non_brain_members
             resolved_lead = resolve_team_lead(merged)
-            if resolved_lead and resolved_lead != BIG_BROTHER_AGENT_ID:
-                if merged.get("orchestrator_id") == BIG_BROTHER_AGENT_ID:
+            if resolved_lead and resolved_lead != BRAIN_AGENT_ID:
+                if merged.get("orchestrator_id") == BRAIN_AGENT_ID:
                     merged["orchestrator_id"] = resolved_lead
-                if merged.get("synthesis_agent_id") == BIG_BROTHER_AGENT_ID:
+                if merged.get("synthesis_agent_id") == BRAIN_AGENT_ID:
                     merged["synthesis_agent_id"] = resolved_lead
             updated = self.platform.update_team(body.task_id, merged)
             return {"task": updated, "created": False}

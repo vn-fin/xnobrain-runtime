@@ -254,6 +254,84 @@ class OrganizationExecutionTests(_SignedTeamExecutionBase):
                 response = await client.post(path, **self.signed("POST", path, self.payload()))
                 self.assertEqual(response.json()["data"]["status"], "cancelled")
 
+    async def test_signed_org_run_session_detail_is_scoped_and_readonly(self):
+        service = self.composition.service
+        base = "/xnobrain/api/runtime/v1/organization-team-executions/org_test/atm_sess/atr_sess"
+        payload = self.payload()
+        payload["team"].update(coordinator_model="cc/org-model", synthesis_model="cc/org-model")
+        payload["coordinator_tokens"] = {"cc/org-model": "xno-org-run.test"}
+        payload["input"]["workflow"] = [
+            {"id": "work", "role": "coordinator", "task": "Synthetic task"}
+        ]
+        isolated_session = "team-exec-orgstep123456"
+
+        async def coordinated(agent_id, request):
+            return {"response": "step done", "conversation_id": isolated_session}
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "RUNTIME_INTERNAL_SERVICE_TOKEN": "private-test",
+                    "RUNTIME_CONTROL_URL": "http://control",
+                    "RUNTIME_ACCOUNTING_MODE": "router",
+                },
+            ),
+            patch.object(service.analytics, "require_execution_budget", new=AsyncMock()),
+            patch.object(service.agents, "chat", new=AsyncMock(side_effect=coordinated)),
+            patch.object(
+                service.agents,
+                "get_conversation",
+                return_value={
+                    "conversation": {"id": isolated_session},
+                    "messages": [
+                        {"id": "m1", "role": "user", "content": "Run org task"},
+                        {"id": "m2", "role": "assistant", "content": "step done"},
+                    ],
+                },
+            ),
+            patch.object(
+                OrganizationTeamExecutionClient,
+                "chat",
+                new=AsyncMock(return_value={"response": "member output"}),
+            ),
+            patch.object(OrganizationTeamExecutionClient, "record", new=AsyncMock()),
+        ):
+            async with self.client() as client:
+                started = await client.post(base, **self.signed("POST", base, payload))
+                self.assertEqual(started.status_code, 200, started.text)
+                for _ in range(100):
+                    state = (await client.request("GET", base, **self.signed("GET", base))).json()[
+                        "data"
+                    ]
+                    if state["status"] in {"completed", "failed"}:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(state["status"], "completed", state)
+
+                session_path = f"{base}/sessions/{isolated_session}"
+                unsigned = await client.get(session_path)
+                self.assertEqual(unsigned.status_code, 403)
+
+                wrong_path = f"{base}/sessions/team-exec-other999"
+                wrong = await client.request("GET", wrong_path, **self.signed("GET", wrong_path))
+                self.assertEqual(wrong.status_code, 404)
+
+                ok = await client.request("GET", session_path, **self.signed("GET", session_path))
+                self.assertEqual(ok.status_code, 200, ok.text)
+                data = ok.json()["data"]
+                self.assertEqual(data["team_id"], "atm_sess")
+                self.assertEqual(data["run_id"], "atr_sess")
+                self.assertEqual(data["session_id"], isolated_session)
+                self.assertTrue(data["readonly"])
+                self.assertEqual([m["content"] for m in data["messages"]], ["Run org task", "step done"])
+
+                # Isolated execution session must never be readable via private agent session endpoint.
+                private_read = await client.get(
+                    f"/xnobrain/api/runtime/v1/sessions/{isolated_session}/messages?agent=big-brother"
+                )
+                self.assertEqual(private_read.status_code, 404)
+
 
 class ExecutionClientFailureTests(unittest.IsolatedAsyncioTestCase):
     async def failed_worker(self, step):

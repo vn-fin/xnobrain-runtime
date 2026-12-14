@@ -37,7 +37,7 @@ Verified in `xnobrain-ui` (branch `feat/zalo-channels`) and Runtime:
   `configured`) are being added.
 - All channels of a workspace share one gateway; the snapshot carries its
   `running` and `pending_restart` state.
-- The Big Brother connect card (plan 016) already shows credential and OAuth
+- The Brain connect card (plan 016) already shows credential and OAuth
   entry inside chat without the secret touching the conversation.
 
 ## Design
@@ -77,7 +77,7 @@ deferred until a third provider exists (YAGNI).
 2. **Workspace Channels overview** (new route, e.g. `/channels`): a table of
    agents × providers with status, gateway health, and a link into each card.
    Read-only plus quick enable/disable.
-3. **Chat entry point:** Big Brother can request a channel connection with the
+3. **Chat entry point:** Brain can request a channel connection with the
    same connect card used for MCP (new `kind: channel`); the card opens the
    provider form. The token is never typed in chat.
 
@@ -113,7 +113,7 @@ Phase 4 notes: `xnobrain_integration_connect` accepts `kind="channel"` with
 targets are read-only and never enable the channel or read/write credentials.
 The first web connect does not require an owner binding or enabled channel; it
 checks a verified Personal signed principal against the profile marker and any
-existing owner without writing state. Zalo-hosted Big Brother uses the explicit
+existing owner without writing state. Zalo-hosted Brain uses the explicit
 typed run `HostAuthority` only for the same owner/agent/source-platform channel
 target, not for MCP/extension management. Caller-supplied host-authority
 payloads, mappings, and duck objects are rejected; internal authority is
@@ -137,7 +137,7 @@ state. Every status has copy in `en`, `vi` and `zh`.
 | 1 | Zalo Bot card: token form, status, policy and allowed users, logout | M | Runtime `zalo_bot` routes |
 | 2 | Pairing approvals list (Runtime list/approve/deny/revoke endpoints and UI) | M | Runtime and UI source implemented; live verification pending |
 | 3 | Workspace Channels overview page and navigation entry | M | Phase 0 |
-| 4 | Big Brother channel connect card (`kind: channel`) | S–M | Runtime consumer contract done; web card remains |
+| 4 | Brain channel connect card (`kind: channel`) | S–M | Runtime consumer contract done; web card remains |
 | 5 | Next provider (token-based, e.g. Telegram) as a descriptor plus fields | S–M each | provider plugin in the image |
 | 6 | Move the bot token to the Control proxy; UI unchanged | S (UI) | plan 017 Phase 1 |
 

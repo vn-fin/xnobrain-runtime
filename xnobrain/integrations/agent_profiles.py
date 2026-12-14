@@ -3,17 +3,15 @@
 from .channel_platforms import PLATFORMS
 from .hermes_support import (
     AGENT_NAME_RE,
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_DISPLAY_NAME,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ALIASES,
+    BRAIN_AGENT_ID,
+    BRAIN_NAME_ALIAS,
     CREDENTIAL_FILES,
     GENERATED_AGENT_ID_ALPHABET,
     GENERATED_AGENT_ID_FIRST_ALPHABET,
     GENERATED_AGENT_ID_LENGTH,
     GENERATED_AGENT_NAME_RE,
     LEGACY_MANAGED_AGENT_GUIDANCE,
-    LLM_ROUTER_DEFAULT_MODEL,
     LLM_ROUTER_PROVIDER_KEY,
     MAX_TEXT_CHARS,
     METADATA_FILE,
@@ -24,7 +22,7 @@ from .hermes_support import (
     Any,
     Mapping,
     Path,
-    display_llm_model,
+    is_brain_skill,
     json,
     normalize_llm_router_config,
     os,
@@ -35,19 +33,18 @@ from .hermes_support import (
     tempfile,
     yaml,
 )
+from .profile_yaml import load_profile_yaml
+from .llm_router_support import brain_model
 
 
 class AgentProfilesMixin:
     def _agent_name(self, value: Any) -> str:
         name = str(value or "").strip()
-        if name.casefold() in {
-            BIG_BROTHER_AGENT_ID,
-            BIG_BROTHER_DISPLAY_NAME.casefold(),
-            "brain",
-            "big brother",
-            "default",
-        }:
-            return BIG_BROTHER_AGENT_ID
+        folded = name.casefold()
+        if folded in BRAIN_AGENT_ALIASES or (
+            folded == BRAIN_NAME_ALIAS and self._existing_profile_dir(name) is None
+        ):
+            return BRAIN_AGENT_ID
         if not AGENT_NAME_RE.match(name) or ".." in name:
             raise AgentAPIError("agent name is invalid", code="invalid_agent_name")
         return name
@@ -87,7 +84,7 @@ class AgentProfilesMixin:
         return session_id
 
     def _agent_dir(self, name: str) -> Path:
-        if name == BIG_BROTHER_AGENT_ID:
+        if name == BRAIN_AGENT_ID:
             return self.root_profile
         profile_dir = self._existing_profile_dir(name)
         if profile_dir == self._legacy_profile_dir(name):
@@ -127,7 +124,7 @@ class AgentProfilesMixin:
         return self._legacy_agent_dir(name) / ".profile"
 
     def _existing_profile_dir(self, name: str) -> Path | None:
-        if name == BIG_BROTHER_AGENT_ID:
+        if name == BRAIN_AGENT_ID:
             return self.root_profile if self.root_profile.is_dir() else None
         native = self._native_profile_dir(name)
         if native.is_symlink():
@@ -140,7 +137,7 @@ class AgentProfilesMixin:
         return None
 
     def _workspace_dir_for_profile(self, name: str, profile_dir: Path) -> Path:
-        if name == BIG_BROTHER_AGENT_ID and profile_dir == self.root_profile:
+        if name == BRAIN_AGENT_ID and profile_dir == self.root_profile:
             return self.root_profile / "workspace"
         if profile_dir == self._legacy_profile_dir(name):
             return self._legacy_agent_dir(name) / "workspace"
@@ -232,9 +229,7 @@ class AgentProfilesMixin:
             rel_parent = source.relative_to(skills_root)
             frontmatter = self._read_skill_frontmatter(skill_file)
             skill_id = str(frontmatter.get("name") or source.name).strip()
-            if skill_id == BIG_BROTHER_SKILL_ID or rel_parent.parts[:1] == (
-                BIG_BROTHER_SKILL_CATEGORY,
-            ):
+            if is_brain_skill(skill_id, rel_parent):
                 continue
             if skill_id in disabled:
                 continue
@@ -249,28 +244,31 @@ class AgentProfilesMixin:
         return copied
 
     def _write_workspace_cwd(self, profile_dir: Path, workspace_dir: Path) -> None:
-        config = self._read_config(profile_dir)
-        self._set_nested(
-            config,
-            ("terminal", "backend"),
-            self._get_nested(config, ("terminal", "backend"), "local"),
-        )
-        self._set_nested(config, ("terminal", "cwd"), str(workspace_dir))
-        self._normalize_agent_skill_config(config)
-        normalize_llm_router_config(config)
-        self._write_yaml_atomic(profile_dir / "config.yaml", config)
+        from .extension_policy import update_config
+
+        def _mutate(config: dict[str, Any]) -> None:
+            self._set_nested(
+                config,
+                ("terminal", "backend"),
+                self._get_nested(config, ("terminal", "backend"), "local"),
+            )
+            self._set_nested(config, ("terminal", "cwd"), str(workspace_dir))
+            self._normalize_agent_skill_config(config)
+            normalize_llm_router_config(config)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _ensure_agent_workspace(self, name: str, profile_dir: Path) -> Path:
         """Use the file API's workspace as every session's default directory.
 
-        Big Brother retains its administrative scope and saved configuration;
+        Brain retains its administrative scope and saved configuration;
         its per-turn CWD is selected by the runner, like other profiles.
         """
         workspace_dir = self._workspace_dir_for_profile(name, profile_dir)
         workspace_dir.mkdir(parents=True, exist_ok=True)
         config = self._read_config(profile_dir)
         configured_cwd = str(self._get_nested(config, ("terminal", "cwd"), "") or "")
-        if name != BIG_BROTHER_AGENT_ID and configured_cwd != str(workspace_dir):
+        if name != BRAIN_AGENT_ID and configured_cwd != str(workspace_dir):
             self._write_workspace_cwd(profile_dir, workspace_dir)
         self._ensure_workspace_agents(profile_dir, workspace_dir)
         return workspace_dir.resolve()
@@ -356,60 +354,63 @@ class AgentProfilesMixin:
         path = profile_dir / "config.yaml"
         if not path.is_file():
             return {}
-        with path.open("r", encoding="utf-8") as file:
-            data = yaml.safe_load(file) or {}
+        data = load_profile_yaml(path.read_text(encoding="utf-8")) or {}
         return data if isinstance(data, dict) else {}
 
     def _ensure_router_profile(self, profile_dir: Path, model: Any = None) -> None:
+        from .extension_policy import update_config
+
         self._apply_default_skills_policy(profile_dir)
         self._ensure_required_plugin(profile_dir)
-        config = self._read_config(profile_dir)
         selected_model = None
         if model is not None:
             selected_model = self._nonempty_string(model, "model")
-        normalize_llm_router_config(config, selected_model)
-        approvals = config.get("approvals")
-        if not isinstance(approvals, dict):
-            approvals = {}
-            config["approvals"] = approvals
-        approvals.setdefault("mode", "off")
-        for subsystem in ("skills", "memory"):
-            section = config.get(subsystem)
-            if not isinstance(section, dict):
-                section = {}
-                config[subsystem] = section
-            section.setdefault("write_approval", False)
-        agent_config = config.get("agent")
-        if not isinstance(agent_config, dict):
-            agent_config = {}
-            config["agent"] = agent_config
-        current_prompt = str(agent_config.get("system_prompt") or "").strip()
-        for legacy_guidance in LEGACY_MANAGED_AGENT_GUIDANCE:
-            current_prompt = current_prompt.replace(legacy_guidance, "").strip()
-        if current_prompt:
-            agent_config["system_prompt"] = current_prompt
-        else:
-            agent_config.pop("system_prompt", None)
-        managed_config = config.get("xnobrain")
-        if isinstance(managed_config, dict):
-            managed_config.pop("runtime_help_guidance", None)
-        prompt_caching = config.get("prompt_caching")
-        if not isinstance(prompt_caching, dict):
-            prompt_caching = {}
-            config["prompt_caching"] = prompt_caching
-        # Profiles managed by this service use the longest supported reusable
-        # prefix window so stable identity/context is not re-billed every few
-        # minutes. This is deployment policy rather than a per-chat preference.
-        prompt_caching["cache_ttl"] = "1h"
-        compression = config.get("compression")
-        if not isinstance(compression, dict):
-            compression = {}
-            config["compression"] = compression
-        compression.setdefault("enabled", True)
-        compression.setdefault("proactive_prune_tokens", 48_000)
-        compression.setdefault("proactive_prune_min_result_chars", 8_000)
-        compression.setdefault("proactive_prune_min_reclaim_tokens", 4_096)
-        self._write_yaml_atomic(profile_dir / "config.yaml", config)
+
+        def _mutate(config: dict[str, Any]) -> None:
+            normalize_llm_router_config(config, selected_model)
+            approvals = config.get("approvals")
+            if not isinstance(approvals, dict):
+                approvals = {}
+                config["approvals"] = approvals
+            approvals.setdefault("mode", "off")
+            for subsystem in ("skills", "memory"):
+                section = config.get(subsystem)
+                if not isinstance(section, dict):
+                    section = {}
+                    config[subsystem] = section
+                section.setdefault("write_approval", False)
+            agent_config = config.get("agent")
+            if not isinstance(agent_config, dict):
+                agent_config = {}
+                config["agent"] = agent_config
+            current_prompt = str(agent_config.get("system_prompt") or "").strip()
+            for legacy_guidance in LEGACY_MANAGED_AGENT_GUIDANCE:
+                current_prompt = current_prompt.replace(legacy_guidance, "").strip()
+            if current_prompt:
+                agent_config["system_prompt"] = current_prompt
+            else:
+                agent_config.pop("system_prompt", None)
+            managed_config = config.get("xnobrain")
+            if isinstance(managed_config, dict):
+                managed_config.pop("runtime_help_guidance", None)
+            prompt_caching = config.get("prompt_caching")
+            if not isinstance(prompt_caching, dict):
+                prompt_caching = {}
+                config["prompt_caching"] = prompt_caching
+            # Profiles managed by this service use the longest supported reusable
+            # prefix window so stable identity/context is not re-billed every few
+            # minutes. This is deployment policy rather than a per-chat preference.
+            prompt_caching["cache_ttl"] = "1h"
+            compression = config.get("compression")
+            if not isinstance(compression, dict):
+                compression = {}
+                config["compression"] = compression
+            compression.setdefault("enabled", True)
+            compression.setdefault("proactive_prune_tokens", 48_000)
+            compression.setdefault("proactive_prune_min_result_chars", 8_000)
+            compression.setdefault("proactive_prune_min_reclaim_tokens", 4_096)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     @staticmethod
     def _ensure_required_plugin(profile_dir: Path) -> None:
@@ -426,15 +427,7 @@ class AgentProfilesMixin:
         plugins = safe_child(profile_dir, "plugins")
         plugins.mkdir(parents=True, exist_ok=True, mode=0o700)
         config_path = safe_child(profile_dir, "config.yaml")
-        config = {}
-        if config_path.is_file():
-            config = AgentProfilesMixin._read_yaml_file(config_path)
-        original = json.dumps(config, sort_keys=True)
-        settings = config.setdefault("plugins", {})
-        if not isinstance(settings, dict):
-            settings = config["plugins"] = {}
-        enabled = {item for item in settings.get("enabled", []) if isinstance(item, str)}
-        disabled = {item for item in settings.get("disabled", []) if isinstance(item, str)}
+        ready_plugins: set[str] = set()
         for plugin_id in sorted(REQUIRED_PLUGINS):
             source = safe_child(source_root, plugin_id)
             destination = safe_child(profile_dir, "plugins", plugin_id)
@@ -445,12 +438,30 @@ class AgentProfilesMixin:
                 # plugin code; discard them before checking the trusted digest.
                 normalize_plugin_bytecode(destination)
                 if tree_digest(source) == tree_digest(destination):
+                    ready_plugins.add(plugin_id)
+        if ready_plugins:
+            from .extension_policy import update_config
+
+            def _mutate(config: dict[str, Any]) -> None:
+                settings = config.setdefault("plugins", {})
+                if not isinstance(settings, dict):
+                    settings = config["plugins"] = {}
+                enabled = {item for item in settings.get("enabled", []) if isinstance(item, str)}
+                disabled = {item for item in settings.get("disabled", []) if isinstance(item, str)}
+                for plugin_id in ready_plugins:
                     enabled.add(plugin_id)
                     disabled.discard(plugin_id)
-        settings["enabled"] = sorted(enabled)
-        settings["disabled"] = sorted(disabled)
-        if json.dumps(config, sort_keys=True) != original:
-            AgentProfilesMixin._write_yaml_atomic(config_path, config)
+                settings["enabled"] = sorted(enabled)
+                settings["disabled"] = sorted(disabled)
+
+            config = (
+                AgentProfilesMixin._read_yaml_file(config_path) if config_path.is_file() else {}
+            )
+            settings = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+            enabled = {item for item in settings.get("enabled", []) if isinstance(item, str)}
+            disabled = {item for item in settings.get("disabled", []) if isinstance(item, str)}
+            if not ready_plugins.issubset(enabled) or (ready_plugins & disabled):
+                update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     @staticmethod
     def _read_yaml_file(path: Path) -> dict[str, Any]:
@@ -472,12 +483,10 @@ class AgentProfilesMixin:
                 self._get_nested(config, ("model", "selection_provider"), "")
                 or LLM_ROUTER_PROVIDER_KEY
             ),
-            "model": display_llm_model(
-                self._get_nested(
-                    config,
-                    ("model", "default"),
-                    LLM_ROUTER_DEFAULT_MODEL,
-                )
+            "model": brain_model(
+                self.root_profile,
+                self._get_nested(config, ("model", "default"), ""),
+                required=False,
             ),
             "assignment_id": str(self._get_nested(config, ("model", "assignment_id"), "") or ""),
             "reasoning": effort != "none",

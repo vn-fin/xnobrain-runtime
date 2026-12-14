@@ -4,6 +4,7 @@ import unittest
 
 from xnobrain.integrations.llm_router import LLMRouterClient
 from xnobrain.routes.providers import ROUTES
+from xnobrain.services import providers as providers_module
 from xnobrain.services.helpers import MemoryCache
 from xnobrain.services.providers import ProvidersServiceMixin
 
@@ -68,6 +69,43 @@ class ProviderCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             next(item for item in providers if item["id"] == "openai-like")["requires_base_url"]
         )
+
+    async def test_provider_list_includes_model_catalog_in_one_router_call(self):
+        service = _Service()
+
+        providers = await service.providers()
+        openai = next(item for item in providers if item["id"] == "openai")
+
+        self.assertEqual(
+            openai["models"],
+            (await service.provider_models("openai"))["models"],
+        )
+        self.assertEqual(
+            [(m["id"], m["reasoning"], m["default_reasoning"]) for m in openai["models"]],
+            [("openai/auto", [], "auto"), ("openai/gpt-5", ["low", "high"], "high")],
+        )
+        self.assertEqual(
+            next(item for item in providers if item["id"] == "anthropic")["models"], []
+        )
+        # providers() made one catalog call; provider_models() above made the second.
+        self.assertEqual(len(service.router.requests), 2)
+
+    async def test_provider_list_cache_expires_so_assignments_refresh(self):
+        service = _Service()
+
+        await service.providers()
+        await service.providers()
+        self.assertEqual(len(service.router.requests), 1)
+
+        hit, (stored_at, value) = service._cache.get("providers")
+        self.assertTrue(hit)
+        service._cache.store(
+            "providers",
+            (stored_at - providers_module.PROVIDERS_CACHE_SECONDS - 1, value),
+            service._cache.version("providers"),
+        )
+        await service.providers()
+        self.assertEqual(len(service.router.requests), 2)
 
     async def test_catalog_maps_xnorouter_owned_models_by_public_prefix(self):
         class Router(LLMRouterClient):

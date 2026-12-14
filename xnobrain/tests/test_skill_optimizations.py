@@ -278,9 +278,9 @@ class SkillOptimizationAPITests(unittest.IsolatedAsyncioTestCase):
                     "range_to": 2,
                     "patches": [
                         {
-                            "skill_id": "big-brother-control",
+                            "skill_id": "brain-control",
                             "expected_baseline_digest": None,
-                            "candidate_content": "---\nname: big-brother-control\n"
+                            "candidate_content": "---\nname: brain-control\n"
                             "description: protected\n---\n",
                         }
                     ],

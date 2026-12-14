@@ -310,3 +310,14 @@ On success the operation records the earlier failure under
 `post_verify_before_lock_recovery` and the measured proof under `post_verify`
 with the corresponding method. The Gateway runs the normal resume and soak
 phases. A failed proof leaves maintenance in place.
+
+## Recovering a legacy heartbeat verification
+
+For the reviewed Dev checkpoint on revision `31202e8`, the Gateway selects
+`verify-hermes-heartbeats`. Under the same operation and checkpoint gates, the
+helper requires a failed three-change scan and compares the durable roots
+with the original v3 manifest. All three existing heartbeat files must pass
+the source verifier and every other entry must match. The helper retains
+the failed receipt in `post_verify_before_heartbeat_recovery` and writes the
+new proof as `hermes_heartbeats_v1`. Each retry repeats the scan because a
+heartbeat can tick again before resume.

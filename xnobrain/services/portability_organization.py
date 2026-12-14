@@ -13,7 +13,7 @@ from zipfile import ZipFile
 
 import yaml
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..repositories.base import StoreError
 from .citations import (
     canonical_team_bundle_payload,
@@ -454,7 +454,7 @@ def _validated_task_bundle_archive(
             if not isinstance(entry, dict):
                 raise StoreError("agent entry is invalid", status=422, code="bundle_rejected")
             aid = str(entry.get("id") or "").strip()
-            if not _SAFE_SEGMENT.fullmatch(aid) or aid == BIG_BROTHER_AGENT_ID or aid in seen_agents:
+            if not _SAFE_SEGMENT.fullmatch(aid) or aid == BRAIN_AGENT_ID or aid in seen_agents:
                 raise StoreError("bundled agent id is invalid", status=422, code="bundle_rejected")
             seen_agents.add(aid)
             agent_ids.append(aid)
@@ -581,7 +581,7 @@ def _rewrite_team_bundle_references(
 
     def remap(raw: object) -> str:
         text = str(raw or "").strip()
-        if not text or text == BIG_BROTHER_AGENT_ID:
+        if not text or text == BRAIN_AGENT_ID:
             return text
         return agent_mappings.get(text, text)
 

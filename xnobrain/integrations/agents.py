@@ -1,11 +1,13 @@
 """Agent operations methods for the Hermes runtime adapter."""
 
+import logging
+
 from ..repositories.custom_page_locks import acquire, release
 from .hermes_support import (
     _SAFE_ID_RE,
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
+    BRAIN_AGENT_ID,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
     CUSTOM_SKILL_CATEGORY,
     LLM_ROUTER_PROVIDER,
     PROFILE_STATE_DIRS,
@@ -31,10 +33,10 @@ class AgentOperationsMixin:
     def list_agents(self) -> dict[str, Any]:
         self.profiles_root.mkdir(parents=True, exist_ok=True)
         self.sync_profiles_registry()
-        agents = [self.describe_agent(BIG_BROTHER_AGENT_ID, include_memory=False)]
-        seen: set[str] = {BIG_BROTHER_AGENT_ID}
+        agents = [self.describe_agent(BRAIN_AGENT_ID, include_memory=False)]
+        seen: set[str] = {BRAIN_AGENT_ID}
         for path in sorted(self.profiles_root.iterdir(), key=lambda item: item.name):
-            if path.name == BIG_BROTHER_AGENT_ID or not self._is_native_agent_profile(path):
+            if path.name == BRAIN_AGENT_ID or not self._is_native_agent_profile(path):
                 continue
             seen.add(path.name)
             agents.append(self.describe_agent(path.name, include_memory=False))
@@ -45,7 +47,7 @@ class AgentOperationsMixin:
                 agents.append(self.describe_agent(path.name, include_memory=False))
         agents.sort(
             key=lambda item: (
-                str(item.get("name") or "") != BIG_BROTHER_AGENT_ID,
+                str(item.get("name") or "") != BRAIN_AGENT_ID,
                 str(item.get("name") or "").lower(),
             )
         )
@@ -57,8 +59,8 @@ class AgentOperationsMixin:
 
     def list_agent_names(self) -> list[str]:
         """Return valid profile names without loading configs, skills, or memory."""
-        names = [BIG_BROTHER_AGENT_ID]
-        seen = {BIG_BROTHER_AGENT_ID}
+        names = [BRAIN_AGENT_ID]
+        seen = {BRAIN_AGENT_ID}
         for path in sorted(self.profiles_root.iterdir(), key=lambda item: item.name):
             if path.name in seen or not self._is_native_agent_profile(path):
                 continue
@@ -104,8 +106,8 @@ class AgentOperationsMixin:
             metadata = self._read_metadata(profile)
             registry = self._registry_profile(existing_name) or {}
             existing_display = (
-                BIG_BROTHER_DISPLAY_NAME
-                if existing_name == BIG_BROTHER_AGENT_ID
+                BRAIN_DISPLAY_NAME
+                if existing_name == BRAIN_AGENT_ID
                 else registry.get("display_name")
                 or metadata.get("display_name")
                 or metadata.get("title")
@@ -135,7 +137,7 @@ class AgentOperationsMixin:
             if not existed:
                 self._seed_bundled_skills(profile_dir)
                 # Restore points are always an explicit per-profile choice and
-                # must never be inherited from the root/Big Brother profile.
+                # must never be inherited from the root/Brain profile.
                 seeded_config = self._read_config(profile_dir)
                 checkpoints = seeded_config.get("checkpoints")
                 if isinstance(checkpoints, Mapping):
@@ -190,10 +192,10 @@ class AgentOperationsMixin:
         if registry:
             metadata["display_name"] = registry["display_name"]
             metadata["description"] = registry["description"]
-        if name == BIG_BROTHER_AGENT_ID:
-            metadata["display_name"] = BIG_BROTHER_DISPLAY_NAME
-            metadata["title"] = BIG_BROTHER_DISPLAY_NAME
-            metadata["description"] = BIG_BROTHER_DESCRIPTION
+        if name == BRAIN_AGENT_ID:
+            metadata["display_name"] = BRAIN_DISPLAY_NAME
+            metadata["title"] = BRAIN_DISPLAY_NAME
+            metadata["description"] = BRAIN_DESCRIPTION
         config = self._read_config(profile_dir)
         payload = {
             "object": "xnobrain.agent",
@@ -211,9 +213,9 @@ class AgentOperationsMixin:
             payload["memory"] = self.read_memory(name)
         return payload
 
-    def migrate_legacy_big_brother_profile(self) -> dict[str, int]:
+    def migrate_legacy_brain_profile(self) -> dict[str, int]:
         """Merge data created by the former named profile into the root profile."""
-        legacy_profile = self.profiles_root / BIG_BROTHER_AGENT_ID
+        legacy_profile = self.profiles_root / BRAIN_AGENT_ID
         if not legacy_profile.is_dir() or legacy_profile == self.root_profile:
             return {"skills": 0, "conversations": 0}
 
@@ -265,10 +267,7 @@ class AgentOperationsMixin:
                 return {"skills": migrated_skills, "conversations": 0}
 
             backup = (
-                self.root_profile
-                / "snapshots"
-                / "migrations"
-                / f"before-big-brother-{time.time_ns()}.db"
+                self.root_profile / "snapshots" / "migrations" / f"before-brain-{time.time_ns()}.db"
             )
             self._write_bytes_atomic(backup, root_db.read_bytes(), mode=0o440)
             placeholders = ",".join("?" for _ in legacy_session_ids)
@@ -357,7 +356,7 @@ class AgentOperationsMixin:
                 self._profile_registry_entry("default", self.root_profile, current.get("default"))
             ]
             for profile_dir in sorted(self.profiles_root.iterdir(), key=lambda item: item.name):
-                if profile_dir.name != BIG_BROTHER_AGENT_ID and self._is_native_agent_profile(
+                if profile_dir.name != BRAIN_AGENT_ID and self._is_native_agent_profile(
                     profile_dir
                 ):
                     entries.append(
@@ -392,7 +391,7 @@ class AgentOperationsMixin:
     ) -> dict[str, Any]:
         """Update human-facing metadata in the authoritative root registry."""
         self._agent_name(name)
-        registry_name = "default" if name == BIG_BROTHER_AGENT_ID else name
+        registry_name = "default" if name == BRAIN_AGENT_ID else name
         with self._registry_lock:
             payload = self.sync_profiles_registry()
             entry = next(
@@ -457,7 +456,7 @@ class AgentOperationsMixin:
         }
 
     def _registry_profile(self, name: str) -> dict[str, Any] | None:
-        registry_name = "default" if name == BIG_BROTHER_AGENT_ID else name
+        registry_name = "default" if name == BRAIN_AGENT_ID else name
         for item in self._read_profiles_registry().get("profiles", []):
             if isinstance(item, dict) and str(item.get("name") or "") == registry_name:
                 return item
@@ -509,13 +508,19 @@ class AgentOperationsMixin:
 
     def delete_agent(self, raw_name: Any) -> dict[str, Any]:
         name = self._agent_name(raw_name)
-        if name == BIG_BROTHER_AGENT_ID:
+        if name == BRAIN_AGENT_ID:
             raise AgentAPIError(
-                "Big Brother is the protected default XNOBrain profile",
+                "Brain is the protected default XNOBrain profile",
                 code="protected_agent",
                 status=409,
             )
         profile_dir = self._require_profile(name)
+        try:
+            from .extension_engine import mcp_disconnect
+
+            mcp_disconnect(profile_dir)
+        except Exception:
+            logging.getLogger(__name__).warning("MCP sessions were not stopped for a deleted agent")
         if profile_dir == self._legacy_profile_dir(name):
             shutil.rmtree(self._legacy_agent_dir(name))
         else:
@@ -523,10 +528,10 @@ class AgentOperationsMixin:
         return {"object": "xnobrain.agent_delete", "agent": name, "deleted": True}
 
     def update_config(self, raw_name: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+        from .extension_policy import update_config as locked_update_config
+
         name = self._agent_name(raw_name)
         profile_dir = self._require_profile(name)
-        config_path = profile_dir / "config.yaml"
-        config = self._read_config(profile_dir)
 
         allowed = {
             "provider",
@@ -557,109 +562,114 @@ class AgentOperationsMixin:
             selection_provider = self._nonempty_string(body["provider"], "provider").lower()
             if not _SAFE_ID_RE.fullmatch(selection_provider):
                 raise AgentAPIError("provider is invalid", code="unsupported_provider")
-        if "model" in body:
-            model = self._nonempty_string(body["model"], "model")
-            self._set_nested(config, ("model", "default"), model)
-        if "assignment_id" in body:
-            assignment_id = str(body.get("assignment_id") or "").strip()
-            if assignment_id and not _SAFE_ID_RE.fullmatch(assignment_id):
-                raise AgentAPIError(
-                    "assignment_id is invalid",
-                    code="invalid_agent_config",
+
+        def _mutate(config: dict[str, Any]) -> None:
+            if "model" in body:
+                model = self._nonempty_string(body["model"], "model")
+                self._set_nested(config, ("model", "default"), model)
+            if "assignment_id" in body:
+                assignment_id = str(body.get("assignment_id") or "").strip()
+                if assignment_id and not _SAFE_ID_RE.fullmatch(assignment_id):
+                    raise AgentAPIError(
+                        "assignment_id is invalid",
+                        code="invalid_agent_config",
+                    )
+                if assignment_id:
+                    self._set_nested(config, ("model", "assignment_id"), assignment_id)
+                else:
+                    model_config = config.get("model")
+                    if isinstance(model_config, dict):
+                        model_config.pop("assignment_id", None)
+            if isinstance(body.get("config"), Mapping):
+                self._deep_merge(config, dict(body["config"]))
+            if "reasoning" in body or "effort" in body:
+                effort = (
+                    str(
+                        body.get("effort")
+                        or self._get_nested(config, ("agent", "reasoning_effort"), "medium")
+                    )
+                    .strip()
+                    .lower()
                 )
-            if assignment_id:
-                self._set_nested(config, ("model", "assignment_id"), assignment_id)
-            else:
-                model_config = config.get("model")
-                if isinstance(model_config, dict):
-                    model_config.pop("assignment_id", None)
-        if isinstance(body.get("config"), Mapping):
-            self._deep_merge(config, dict(body["config"]))
-        if "reasoning" in body or "effort" in body:
-            effort = (
-                str(
-                    body.get("effort")
-                    or self._get_nested(config, ("agent", "reasoning_effort"), "medium")
+                if "reasoning" in body and not self._coerce_bool(body["reasoning"]):
+                    effort = "none"
+                elif "reasoning" in body and effort == "none":
+                    effort = "medium"
+                if effort not in {
+                    "auto",
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra",
+                }:
+                    raise AgentAPIError(
+                        "effort must be one of: auto, none, minimal, low, medium, high, xhigh, max, ultra",
+                        code="invalid_agent_config",
+                    )
+                self._set_nested(config, ("agent", "reasoning_effort"), effort)
+            if "approval_mode" in body:
+                mode = self._approval_mode(body["approval_mode"])
+                self._set_nested(config, ("approvals", "mode"), "manual" if mode == "on" else "off")
+            if "skills_write_approval" in body:
+                self._set_nested(
+                    config,
+                    ("skills", "write_approval"),
+                    self._coerce_bool(body["skills_write_approval"]),
                 )
-                .strip()
-                .lower()
-            )
-            if "reasoning" in body and not self._coerce_bool(body["reasoning"]):
-                effort = "none"
-            elif "reasoning" in body and effort == "none":
-                effort = "medium"
-            if effort not in {
-                "auto",
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-            }:
-                raise AgentAPIError(
-                    "effort must be one of: auto, none, minimal, low, medium, high, xhigh, max, ultra",
-                    code="invalid_agent_config",
+            if "memory_write_approval" in body:
+                self._set_nested(
+                    config,
+                    ("memory", "write_approval"),
+                    self._coerce_bool(body["memory_write_approval"]),
                 )
-            self._set_nested(config, ("agent", "reasoning_effort"), effort)
-        if "approval_mode" in body:
-            mode = self._approval_mode(body["approval_mode"])
-            self._set_nested(config, ("approvals", "mode"), "manual" if mode == "on" else "off")
-        if "skills_write_approval" in body:
-            self._set_nested(
-                config,
-                ("skills", "write_approval"),
-                self._coerce_bool(body["skills_write_approval"]),
-            )
-        if "memory_write_approval" in body:
-            self._set_nested(
-                config,
-                ("memory", "write_approval"),
-                self._coerce_bool(body["memory_write_approval"]),
-            )
-        if "checkpoints_enabled" in body:
-            self._set_nested(
-                config,
-                ("checkpoints", "enabled"),
-                self._coerce_bool(body["checkpoints_enabled"]),
-            )
-        if "goal_max_turns" in body:
-            goal_max_turns = int(body["goal_max_turns"])
-            if goal_max_turns not in {10, 15, 20, 25, 30}:
-                raise AgentAPIError(
-                    "goal_max_turns must be one of: 10, 15, 20, 25, 30",
-                    code="invalid_agent_config",
+            if "checkpoints_enabled" in body:
+                self._set_nested(
+                    config,
+                    ("checkpoints", "enabled"),
+                    self._coerce_bool(body["checkpoints_enabled"]),
                 )
-            self._set_nested(config, ("goals", "max_turns"), goal_max_turns)
-        if "system_prompt" in body:
-            prompt = self._text_value(
-                body["system_prompt"], field="system_prompt", max_chars=20_000
-            )
-            self._set_nested(config, ("agent", "system_prompt"), prompt)
-        if "language" in body:
-            language = self._text_value(body["language"], field="language", max_chars=128).strip()
-            self._set_nested(config, ("agent", "language"), language)
-        if "stream_output" in body:
-            self._set_nested(
-                config, ("agent", "stream_output"), self._coerce_bool(body["stream_output"])
-            )
-        if name != BIG_BROTHER_AGENT_ID:
-            self._set_nested(
+            if "goal_max_turns" in body:
+                goal_max_turns = int(body["goal_max_turns"])
+                if goal_max_turns not in {10, 15, 20, 25, 30}:
+                    raise AgentAPIError(
+                        "goal_max_turns must be one of: 10, 15, 20, 25, 30",
+                        code="invalid_agent_config",
+                    )
+                self._set_nested(config, ("goals", "max_turns"), goal_max_turns)
+            if "system_prompt" in body:
+                prompt = self._text_value(
+                    body["system_prompt"], field="system_prompt", max_chars=20_000
+                )
+                self._set_nested(config, ("agent", "system_prompt"), prompt)
+            if "language" in body:
+                language = self._text_value(
+                    body["language"], field="language", max_chars=128
+                ).strip()
+                self._set_nested(config, ("agent", "language"), language)
+            if "stream_output" in body:
+                self._set_nested(
+                    config, ("agent", "stream_output"), self._coerce_bool(body["stream_output"])
+                )
+            if name != BRAIN_AGENT_ID:
+                self._set_nested(
+                    config,
+                    ("terminal", "backend"),
+                    self._get_nested(config, ("terminal", "backend"), "local"),
+                )
+                self._set_nested(config, ("terminal", "cwd"), str(self._workspace_dir(name)))
+            self._normalize_agent_skill_config(config)
+            normalize_llm_router_config(
                 config,
-                ("terminal", "backend"),
-                self._get_nested(config, ("terminal", "backend"), "local"),
+                str(body["model"]).strip() if "model" in body else None,
+                selection_provider=selection_provider,
             )
-            self._set_nested(config, ("terminal", "cwd"), str(self._workspace_dir(name)))
-        self._normalize_agent_skill_config(config)
-        normalize_llm_router_config(
-            config,
-            str(body["model"]).strip() if "model" in body else None,
-            selection_provider=selection_provider,
-        )
+
         if "soul" in body:
             self._write_text(profile_dir / "SOUL.md", body["soul"])
 
-        self._write_yaml_atomic(config_path, config)
+        locked_update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
         return self.describe_agent(name)

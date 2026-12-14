@@ -68,4 +68,14 @@ def operations(handler: Any, _request: Any, body: dict[str, Any]):
             "Runtime dispatch resumed",
             200,
         ),
+        "runtime_rollout_drain": (
+            lambda: service.soft_drain(update_token=token),
+            "Runtime rollout drain checked",
+            200,
+        ),
+        "runtime_rollout_resume": (
+            lambda: service.soft_resume(update_token=token),
+            "Runtime rollout resumed",
+            200,
+        ),
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import json
@@ -12,12 +13,14 @@ import shutil
 import stat
 import sys
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .hermes_support import AgentAPIError
+from .profile_yaml import load_profile_yaml
 
 PLUGIN_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
 REQUIRED_PLUGINS = frozenset({"xnobrain-runtime-updates"})
@@ -109,18 +112,35 @@ def save_state(profile: Path, state: dict[str, Any]) -> None:
     atomic_json(state_root(profile) / "state.json", state)
 
 
-def profile_lifecycle_gate(profile: Path):
-    """Return the lifecycle gate that guards this profile's extension state.
+def _lock_root(profile: Path) -> Path:
+    """Return the directory that holds this profile's coordination locks.
 
     Repository writers lock ``DATA_DIR``; Runtime exports it in every packaged
     environment. A bare profile path keeps source tests self-contained.
     """
+    configured = os.environ.get("DATA_DIR", "").strip()
+    configured_path = Path(configured) if configured else None
+    return (
+        configured_path
+        if configured_path is not None and configured_path.is_dir()
+        else profile.parent
+    )
+
+
+def profile_lifecycle_gate(profile: Path):
+    """Return the exclusive gate that guards this profile's extension state."""
     from ..repositories.custom_page_locks import lifecycle_gate
 
     profile = Path(profile)
-    configured = os.environ.get("DATA_DIR", "").strip()
-    root = Path(configured) if configured else profile.parent
-    return lifecycle_gate(root, profile.name)
+    return lifecycle_gate(_lock_root(profile), profile.name)
+
+
+def profile_config_gate(profile: Path):
+    """Return the gate for config writes that leave MCP entries unchanged."""
+    from ..repositories.custom_page_locks import config_gate
+
+    profile = Path(profile)
+    return config_gate(_lock_root(profile), profile.name)
 
 
 def hook_digest(event: str, command: str, matcher: str | None, timeout: int) -> str:
@@ -317,6 +337,140 @@ _CPYTHON_CACHE_FILE = re.compile(
 )
 _BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 _MAX_TREE_NODES = 2000
+_MAX_TREE_FILES = 500
+_MAX_TREE_BYTES = 8 * 1024 * 1024
+_MAX_FILE_BYTES = 1024 * 1024
+
+
+def _resolve_in_root_link(root: Path, link_path: Path, seen: set[Path] | None = None) -> Path:
+    """Resolve a relative symlink target that stays strictly inside ``root``."""
+    seen = set() if seen is None else set(seen)
+    current = link_path
+    while True:
+        try:
+            info = current.lstat()
+        except OSError:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        if not stat.S_ISLNK(info.st_mode):
+            return current
+        if current in seen or len(seen) >= 16:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        seen.add(current)
+        try:
+            raw_target = os.readlink(current)
+        except OSError:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        if not raw_target or os.path.isabs(raw_target) or "\\" in raw_target:
+            fail("Plugin symlinks are not supported", "plugin_unsafe")
+        candidate = current.parent
+        for part in raw_target.split("/"):
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                if candidate == root:
+                    fail("Plugin symlinks are not supported", "plugin_unsafe")
+                candidate = candidate.parent
+                continue
+            candidate = candidate / part
+            if part.casefold() == ".git":
+                fail("Plugin symlinks are not supported", "plugin_unsafe")
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                fail("Plugin symlinks are not supported", "plugin_unsafe")
+            if candidate.is_symlink():
+                candidate = _resolve_in_root_link(root, candidate, seen)
+        current = candidate
+
+
+def _materialize_symlink_target(
+    root: Path,
+    source: Path,
+    destination: Path,
+    active_dirs: set[Path],
+    counts: list[int],
+) -> None:
+    """Copy a validated in-root target into ``destination`` without symlinks."""
+    resolved = _resolve_in_root_link(root, source) if source.is_symlink() else source
+    try:
+        info = resolved.lstat()
+    except OSError:
+        fail("Plugin symlinks are not supported", "plugin_unsafe")
+    counts[0] += 1
+    if counts[0] > _MAX_TREE_NODES:
+        fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
+    if stat.S_ISREG(info.st_mode):
+        counts[1] += 1
+        counts[2] += info.st_size
+        if (
+            counts[1] > _MAX_TREE_FILES
+            or counts[2] > _MAX_TREE_BYTES
+            or info.st_size > _MAX_FILE_BYTES
+        ):
+            fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copy2(resolved, destination, follow_symlinks=False)
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        fail("Plugin special files are not supported", "plugin_unsafe")
+    try:
+        destination.relative_to(resolved)
+    except ValueError:
+        pass
+    else:
+        fail("Plugin symlinks are not supported", "plugin_unsafe")
+    if resolved in active_dirs:
+        fail("Plugin symlinks are not supported", "plugin_unsafe")
+    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+    next_active = {*active_dirs, resolved}
+    for child in sorted(resolved.iterdir(), key=lambda entry: entry.name):
+        if child.name.casefold() == ".git":
+            continue
+        _materialize_symlink_target(root, child, destination / child.name, next_active, counts)
+
+
+def normalize_plugin_symlinks(path: Path) -> None:
+    """Replace safe in-package relative symlinks with regular files or directories.
+
+    Rejects root symlinks, absolute or escaping targets, missing targets,
+    cycles, special files, and any expansion that exceeds tree node, file-count,
+    or byte limits. The final staged tree contains no symlinks.
+    """
+    if not path.is_dir() or path.is_symlink():
+        fail("Plugin artifact is unavailable", "plugin_not_found", 404)
+    counts = [0, 0, 0]
+    pending: list[tuple[Path, set[Path]]] = [(path, {path})]
+    while pending:
+        directory, active_dirs = pending.pop()
+        for item in sorted(directory.iterdir(), key=lambda entry: entry.name):
+            relative = item.relative_to(path)
+            if ".git" in relative.parts:
+                continue
+            try:
+                info = item.lstat()
+            except OSError:
+                fail("Plugin artifact is unavailable", "plugin_not_found", 404)
+            if stat.S_ISLNK(info.st_mode):
+                target = _resolve_in_root_link(path, item)
+                item.unlink()
+                _materialize_symlink_target(path, target, item, active_dirs, counts)
+                continue
+            counts[0] += 1
+            if counts[0] > _MAX_TREE_NODES:
+                fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append((item, {*active_dirs, item}))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                fail("Plugin special files are not supported", "plugin_unsafe")
+            counts[1] += 1
+            counts[2] += info.st_size
+            if (
+                counts[1] > _MAX_TREE_FILES
+                or counts[2] > _MAX_TREE_BYTES
+                or info.st_size > _MAX_FILE_BYTES
+            ):
+                fail("Plugin exceeds scan limits", "plugin_scan_incomplete")
 
 
 def _source_for_cache_entry(cache: Path, name: str) -> Path | None:
@@ -469,7 +623,7 @@ def trusted_required(profile: Path, name: str) -> bool:
 def read_config(profile: Path) -> dict[str, Any]:
     path = safe_child(profile, "config.yaml")
     try:
-        config = yaml.safe_load(path.read_text()) if path.is_file() else {}
+        config = load_profile_yaml(path.read_text()) if path.is_file() else {}
     except (OSError, ValueError, yaml.YAMLError):
         fail("Agent configuration is unavailable", "invalid_agent_config", 503)
     if config is None:
@@ -477,6 +631,77 @@ def read_config(profile: Path) -> dict[str, Any]:
     if not isinstance(config, dict):
         fail("Agent configuration is invalid", "invalid_agent_config")
     return config
+
+
+def _write_config_atomic(
+    profile: Path,
+    config: Mapping[str, Any],
+    *,
+    mode: int = 0o600,
+    normalize_router: bool = True,
+) -> dict[str, Any]:
+    payload = copy.deepcopy(dict(config))
+    if normalize_router:
+        from .llm_router_support import normalize_llm_router_config
+
+        normalize_llm_router_config(payload)
+    path = safe_child(profile, "config.yaml")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".config-", dir=profile)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), mode)
+            yaml.safe_dump(payload, stream, sort_keys=False, allow_unicode=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(profile, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return payload
+
+
+def update_config(
+    profile: Path,
+    mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
+    *,
+    preserve_mcp: bool = True,
+    normalize_router: bool = True,
+    mode: int = 0o600,
+) -> dict[str, Any]:
+    """Read-modify-write ``config.yaml`` under the lock its change needs.
+
+    A write that may change MCP entries needs the exclusive lifecycle gate. Any
+    other write keeps the stored MCP entries, so it also has to work inside a
+    chat turn, which already holds the shared execution lease.
+    """
+    profile = Path(profile)
+    profile.mkdir(parents=True, exist_ok=True)
+    gate = profile_config_gate if preserve_mcp else profile_lifecycle_gate
+    with gate(profile):
+        current = read_config(profile)
+        draft = copy.deepcopy(current)
+        result = mutator(draft)
+        next_config = copy.deepcopy(dict(result)) if result is not None else draft
+        if preserve_mcp:
+            if "mcp_servers" in current:
+                next_config["mcp_servers"] = copy.deepcopy(current["mcp_servers"])
+            else:
+                next_config.pop("mcp_servers", None)
+            if MANAGED_MCP_KEY in current:
+                next_config[MANAGED_MCP_KEY] = copy.deepcopy(current[MANAGED_MCP_KEY])
+            else:
+                next_config.pop(MANAGED_MCP_KEY, None)
+        return _write_config_atomic(
+            profile,
+            next_config,
+            mode=mode,
+            normalize_router=normalize_router,
+        )
 
 
 def plugin_recovery_pending(profile: Path) -> str | None:

@@ -17,6 +17,7 @@
     "deploy/incus-vm-builder/",
     "deploy/incus/",
     "pyproject.toml",
+    "requirements-platforms.txt",
     "requirements.txt",
     "runtime/10-incus-eth0.network",
     "runtime/link-native-profiles.sh",

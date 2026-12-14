@@ -38,6 +38,7 @@ from .extension_policy import (
     fail,
     load_state,
     normalize_plugin_bytecode,
+    normalize_plugin_symlinks,
     prune_plugin_artifact,
     read_config,
     safe_child,
@@ -146,25 +147,9 @@ def _profile_secret_context(profile: Path):
 
 
 def _write_config(profile: Path, config: dict[str, Any]) -> None:
-    from .llm_router_support import normalize_llm_router_config
+    from .extension_policy import update_config
 
-    normalize_llm_router_config(config)
-    path = safe_child(profile, "config.yaml")
-    fd, temporary = tempfile.mkstemp(prefix=".extension-config-", dir=profile)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            yaml.safe_dump(config, stream, sort_keys=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        directory = os.open(profile, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    update_config(profile, lambda _current: config, preserve_mcp=True)
 
 
 def plugin_inventory(profile: Path) -> list[dict[str, Any]]:
@@ -292,6 +277,8 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
     findings = []
     complete = True
     files = 0
+    files_scanned = 0
+    unsupported_files: list[str] = []
     for file in sorted(path.rglob("*")):
         relative = file.relative_to(path)
         if ".git" in relative.parts or not file.is_file():
@@ -301,62 +288,54 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
             continue  # Listing images are never loaded or executed.
         # Never honor a plugin-provided .skillignore: it could hide its code.
         suffix = file.suffix.lower()
+        readable = True
         try:
             file.read_text(encoding="utf-8")
         except (UnicodeError, OSError):
             complete = False
+            readable = False
         scannable = suffix in skills_guard.SCANNABLE_EXTENSIONS
         # Control-owned provider.json is reviewed data and must never escape
         # normal text scanning just because a scanner build omits JSON.
         normalize_text = suffix == ".json" and not scannable
-        if not scannable and not normalize_text:
-            # Documentation/license dotfiles have no executable semantics.
-            if file.name not in {
-                "LICENSE",
-                "LICENSE.md",
-                "NOTICE",
-                ".gitignore",
-                ".skillignore",
-                ".clawhubignore",
-            }:
-                complete = False
-        if (
-            scannable
-            or normalize_text
-            or file.name
-            in {
-                "LICENSE",
-                "LICENSE.md",
-                "NOTICE",
-                ".gitignore",
-                ".skillignore",
-                ".clawhubignore",
-            }
-        ):
-            if scannable:
-                native_findings = skills_guard.scan_file(file, relative.as_posix())
-            else:
-                # The native scanner dispatches by extension. Normalize only
-                # whitelisted plain-text metadata to scan its full bytes too.
-                with tempfile.TemporaryDirectory() as scratch:
-                    text_file = Path(scratch) / "metadata.txt"
-                    text_file.write_bytes(file.read_bytes())
-                    native_findings = skills_guard.scan_file(text_file, relative.as_posix())
-            for finding in native_findings:
-                findings.append(
-                    {
-                        "severity": finding.severity,
-                        "code": finding.pattern_id,
-                        "category": finding.category,
-                        "file": relative.as_posix(),
-                        "line": finding.line,
-                        "message": finding.description,
-                    }
-                )
+        whitelisted_meta = file.name in {
+            "LICENSE",
+            "LICENSE.md",
+            "NOTICE",
+            ".gitignore",
+            ".skillignore",
+            ".clawhubignore",
+        }
+        if not scannable and not normalize_text and not whitelisted_meta:
+            complete = False
+        if not readable or (not scannable and not normalize_text and not whitelisted_meta):
+            unsupported_files.append(relative.as_posix())
+            continue
+        files_scanned += 1
+        if scannable:
+            native_findings = skills_guard.scan_file(file, relative.as_posix())
+        else:
+            # The native scanner dispatches by extension. Normalize only
+            # whitelisted plain-text metadata to scan its full bytes too.
+            with tempfile.TemporaryDirectory() as scratch:
+                text_file = Path(scratch) / "metadata.txt"
+                text_file.write_bytes(file.read_bytes())
+                native_findings = skills_guard.scan_file(text_file, relative.as_posix())
+        for finding in native_findings:
+            findings.append(
+                {
+                    "severity": finding.severity,
+                    "code": finding.pattern_id,
+                    "category": finding.category,
+                    "file": relative.as_posix(),
+                    "line": finding.line,
+                    "message": finding.description,
+                }
+            )
     if package_format == PORTABLE:
         complete = _check_portable_package(path, findings) and complete
     else:
-        complete = _check_native_package(path) and complete
+        complete = _check_native_package(path, findings) and complete
     if package_format != PORTABLE and plugin_registration_policy.static_forbidden_calls(path):
         fail(
             plugin_registration_policy.FORBIDDEN_MESSAGE,
@@ -370,6 +349,8 @@ def _scan_plugin(path: Path) -> dict[str, Any]:
             "status": "COMPLETED" if complete and not dangerous else "BLOCKED",
             "verdict": verdict,
             "coverage": "complete_text" if complete else "incomplete",
+            "files_scanned": files_scanned,
+            "unsupported_files": unsupported_files,
             "files": files,
             "findings": findings[:200],
             "scanner_version": skills_guard.SCANNER_VERSION,
@@ -405,6 +386,11 @@ def _check_portable_package(path: Path, findings: list[dict[str, Any]]) -> bool:
             }
         )
         complete = False
+    if not package.skills and not package.mcp_servers and complete:
+        fail(
+            "Plugin package has no supported skills or remote HTTPS MCP servers",
+            "plugin_components_unsupported",
+        )
     return complete
 
 
@@ -417,7 +403,7 @@ _UNSUPPORTED_NATIVE_KINDS = {
 _NATIVE_PLUGIN_KINDS = frozenset({"standalone", *_UNSUPPORTED_NATIVE_KINDS})
 
 
-def _check_native_package(path: Path) -> bool:
+def _check_native_package(path: Path, findings: list[dict[str, Any]] | None = None) -> bool:
     """Validate a Hermes Python plugin; return whether coverage is complete."""
     complete = True
     try:
@@ -464,6 +450,17 @@ def _check_native_package(path: Path) -> bool:
             or parsed.requires_plugins
         ):
             complete = False  # Dependencies require a separate reviewed installation.
+            if findings is not None:
+                findings.append(
+                    {
+                        "severity": "medium",
+                        "code": "plugin_dependencies_unreviewed",
+                        "category": "policy",
+                        "file": "plugin.yaml",
+                        "line": 0,
+                        "message": "Plugin declares external package or plugin dependencies that are not scanned",
+                    }
+                )
         if manifest.get("allow_tool_override") or "tools.override" in (
             manifest.get("capabilities") or []
         ):
@@ -630,6 +627,7 @@ def clone_plugin(
         os.replace(keep, stage)
     if artifact:
         prune_plugin_artifact(stage)
+        normalize_plugin_symlinks(stage)
         tree_digest(stage)
     return result
 
@@ -791,6 +789,15 @@ _CHILD_ERRORS = {
         409,
     ),
     "plugin_egress_invalid": ("Plugin egress declaration is invalid", 409),
+    "plugin_components_unsupported": (
+        "Plugin package has no supported skills or remote HTTPS MCP servers",
+        409,
+    ),
+    "plugin_code_blocked": ("Portable plugin code outside skills/ is not allowed", 409),
+    "plugin_unexpected_entry": ("Entry is not part of a portable package", 409),
+    "plugin_stdio_mcp_blocked": ("MCP server runs a local command, which is blocked", 409),
+    "plugin_mcp_unsupported": ("MCP server configuration is unsupported", 409),
+    "plugin_mcp_invalid": ("Portable plugin mcp.json is invalid", 409),
     "invalid_path": ("Unsafe extension storage", 409),
     "plugin_unsafe": ("Plugin artifact is unsafe", 409),
     "plugin_scan_incomplete": ("Plugin exceeds scan limits", 409),
@@ -808,6 +815,13 @@ def _raise_child_error(output: str) -> None:
     if code in _CHILD_ERRORS:
         message, status = _CHILD_ERRORS[code]
         fail(message, code, status)
+
+
+# Import the entry point instead of `python -m` so compiled packages also work.
+EXTENSION_ENGINE_ARGV = (
+    "-c",
+    "from xnobrain.integrations.extension_engine import _main; _main()",
+)
 
 
 def _query(
@@ -833,7 +847,7 @@ def _query(
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     process = subprocess.Popen(
-        [sys.executable, "-m", "xnobrain.integrations.extension_engine", action, str(profile)],
+        [sys.executable, *EXTENSION_ENGINE_ARGV, action, str(profile)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1009,35 +1023,103 @@ def hook_revoke(
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 
 
+def catalog_server_name(
+    catalog_id: str, record: dict[str, Any] | None, servers: dict[str, Any]
+) -> str:
+    """Return the managed config key for one catalog record.
+
+    The stored ``server_name`` is authoritative, but a profile migrated from
+    the old logical naming can hold ``notion`` while its declaration and the
+    live managed task use ``xnobrain-notion``. Resolve against the actual
+    declarations so install, probe, disable, remove, and status always read the
+    same managed server.
+    """
+    stored = record.get("server_name") if isinstance(record, dict) else None
+    for name in (stored, f"xnobrain-{catalog_id}"):
+        if isinstance(name, str) and name in servers:
+            return name
+    for name, server in servers.items():
+        if isinstance(server, dict) and server.get("xnobrain_catalog_id") == catalog_id:
+            return name
+    return stored if isinstance(stored, str) and stored else f"xnobrain-{catalog_id}"
+
+
+_catalog_server_name = catalog_server_name
+
+
+def active_catalog_servers(config: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """A restored YAML declaration alone never grants permission to run an MCP."""
+    from .extension_imports import mcp_server_digest
+
+    servers = config.get(MANAGED_MCP_KEY) or {}
+    if not isinstance(servers, dict):
+        fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
+    active = {}
+    for catalog_id, record in (state.get("mcp") or {}).items():
+        if (
+            not isinstance(record, dict)
+            or record.get("state") in {"disabled", "removed"}
+            or record.get("enabled", True) is not True
+        ):
+            continue
+        name = catalog_server_name(catalog_id, record, servers)
+        entry = servers.get(name)
+        if (
+            not isinstance(entry, dict)
+            or entry.get("xnobrain_catalog_id", catalog_id) != catalog_id
+        ):
+            continue
+        if "config_digest" in record and record["config_digest"] != mcp_server_digest(entry):
+            continue
+        active[name] = entry
+    return active
+
+
 def mcp_status(profile: Path) -> list[dict[str, Any]]:
     from .managed_mcp import profile_mcp_status
 
-    servers = read_config(profile).get(MANAGED_MCP_KEY) or {}
-    generation = str(load_state(profile).get("profile_generation") or "")
+    state = load_state(profile)
+    servers = active_catalog_servers(read_config(profile), state)
+    generation = str(state.get("profile_generation") or "")
     # A profile that never installed a catalog server has no generation yet.
     live = profile_mcp_status(profile, generation) if _GENERATION.fullmatch(generation) else {}
     rows = []
-    for catalog_id, record in load_state(profile)["mcp"].items():
-        name = record.get("server_name")
+    for catalog_id, record in state["mcp"].items():
+        if not isinstance(record, dict) or record.get("state") == "removed":
+            continue
+        name = catalog_server_name(catalog_id, record, servers)
         server = servers.get(name)
-        status = live.get(name, {})
+        configured = isinstance(server, dict)
+        status = live.get(name, {}) if configured else {}
         rows.append(
             {
                 "catalog_id": catalog_id,
                 "server_name": name,
-                "enabled": isinstance(server, dict),
-                "configured": isinstance(server, dict),
+                "enabled": configured,
+                "configured": configured,
                 "auth_configured": bool(record.get("auth_configured")),
                 "revision": record.get("revision", 1),
+                "recipe_revision": int(record.get("recipe_revision", 0)),
+                "connection_generation": int(status.get("generation", 0)),
                 "connected": status.get("connected", False),
-                "status": status.get("status", "configured"),
+                # A record with no declaration was stopped or arrived from an
+                # import; it is installed but needs a fresh Control recipe
+                # before it can connect again.
+                "status": status.get("status", "configured" if configured else "disabled"),
             }
         )
     return rows
 
 
-def _custom_mcp_servers(config: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
-    """Return the profile's own ``mcp_servers``, minus legacy catalog entries."""
+def _custom_mcp_servers(
+    profile: Path, config: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the profile's own ``mcp_servers``, minus legacy catalog entries.
+
+    Imported servers stay quarantined outside the config, and a server whose
+    saved config no longer matches its destination approval is withheld until
+    someone approves the exact server digest again.
+    """
     servers = config.get("mcp_servers")
     if not isinstance(servers, dict):
         return {}
@@ -1046,12 +1128,15 @@ def _custom_mcp_servers(config: dict[str, Any], state: dict[str, Any]) -> dict[s
         for record in (state.get("mcp") or {}).values()
         if isinstance(record, dict)
     }
-    return {
+    custom = {
         name: server
         for name, server in servers.items()
         if name not in catalog_names
         and not (isinstance(server, dict) and server.get("xnobrain_plugin_shadow"))
     }
+    from .extension_imports import filter_imported_mcp_servers
+
+    return filter_imported_mcp_servers(profile, custom)
 
 
 def portable_plugin_mcp_names(profile: Path, plugin_id: str) -> list[str]:
@@ -1134,21 +1219,30 @@ def _valid_control_proxy(server: Any) -> bool:
         return False
 
 
-def refresh_profile_mcp(profile: Path) -> None:
-    """Reconcile this profile's MCP connections before constructing an agent.
+def _is_mcp_enabled(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    enabled = entry.get("enabled", True)
+    if isinstance(enabled, bool):
+        return enabled
+    if isinstance(enabled, str):
+        return enabled.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(enabled)
 
-    Catalog servers, the profile's own ``mcp_servers`` and MCP servers of
-    enabled portable plugins all run through the profile-scoped adapter, so
-    native turns never share MCP registrations across profiles.
-    """
+
+def _effective_mcp_parts(
+    profile: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    """Compute the single authoritative runnable MCP server sets for ``profile``."""
     config = read_config(profile)
-    servers = config.get(MANAGED_MCP_KEY) or {}
     state = load_state(profile)
-    custom = _custom_mcp_servers(config, state)
+    servers = active_catalog_servers(config, state)
+    custom = _custom_mcp_servers(profile, config, state)
     custom = {
         name: server
         for name, server in custom.items()
-        if not (is_control_proxy(server) and not _valid_control_proxy(server))
+        if _is_mcp_enabled(server)
+        and not (is_control_proxy(server) and not _valid_control_proxy(server))
     }
     plugin_servers = _portable_plugin_mcp_servers(profile)
     plugin_state = state.get("plugins") or {}
@@ -1192,17 +1286,74 @@ def refresh_profile_mcp(profile: Path) -> None:
     # Organization workspaces run XNO-hosted servers without a catalog install.
     platform = organization_platform_servers()
     generation = str(state.get("profile_generation") or "")
+    return servers, custom, plugin_servers, platform, generation
+
+
+def effective_mcp_servers(profile: Path) -> dict[str, dict[str, Any]]:
+    """Return the single runnable MCP server map for chat, Team Test, and workers."""
+    import copy
+
+    servers, custom, plugin_servers, platform, _generation = _effective_mcp_parts(Path(profile))
+    merged: dict[str, dict[str, Any]] = {}
+    for source in (platform, servers, plugin_servers, custom):
+        for name, entry in source.items():
+            if isinstance(name, str) and isinstance(entry, dict):
+                merged[name] = copy.deepcopy(entry)
+    return merged
+
+
+def install_worker_mcp_policy() -> None:
+    """Enforce ``XNOBRAIN_EFFECTIVE_MCP_SERVERS`` in worker subprocesses.
+
+    A worker without a valid effective MCP list runs no custom MCP servers
+    (never falling back to raw ``config.yaml`` ``mcp_servers``).
+    """
+    from tools import mcp_tool
+
+    def _load_effective_mcp_config() -> dict[str, dict[str, Any]]:
+        if os.environ.get("HERMES_SAFE_MODE", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return {}
+        raw = os.environ.get("XNOBRAIN_EFFECTIVE_MCP_SERVERS", "")
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        try:
+            from hermes_cli.env_loader import load_hermes_dotenv
+
+            load_hermes_dotenv()
+        except Exception:
+            pass
+        safe_servers: dict[str, dict[str, Any]] = {}
+        for name, cfg in mcp_tool._filter_suspicious_mcp_servers(parsed).items():
+            interpolated = mcp_tool._interpolate_env_vars(cfg)
+            if isinstance(interpolated, dict):
+                safe_servers[name] = interpolated
+        return safe_servers
+
+    mcp_tool._load_mcp_config = _load_effective_mcp_config
+
+
+def refresh_profile_mcp(profile: Path) -> None:
+    """Reconcile this profile's MCP connections before constructing an agent.
+
+    Catalog servers, the profile's own ``mcp_servers`` and MCP servers of
+    enabled portable plugins all run through the profile-scoped adapter, so
+    native turns never share MCP registrations across profiles.
+    """
+    servers, custom, plugin_servers, platform, generation = _effective_mcp_parts(profile)
     if not servers and not custom and not plugin_servers and not platform and not generation:
         return
-    if not isinstance(servers, dict):
-        fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
     from .managed_mcp import ensure_profile_generation, sync_profile_mcp
 
     if not _GENERATION.fullmatch(generation):
         if servers:
             fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
         generation = ensure_profile_generation(profile)
-    # An installed server of the same name keeps its own declaration.
     servers = {**platform, **servers}
 
     with profile_context(profile), _profile_secret_context(profile):
@@ -1230,11 +1381,26 @@ def mcp_profile_isolation_supported() -> bool:
     )
 
 
-def mcp_probe(profile: Path, server_name: str) -> dict[str, Any]:
+def mcp_probe(profile: Path, catalog_id: str) -> dict[str, Any]:
+    """Return the live managed status for one catalog integration.
+
+    Callers pass the catalog id. The managed config key is resolved from the
+    stored record and the profile declarations, so a stale stored name can
+    never miss the live task that ``sync_profile_mcp`` registered.
+    """
+    unavailable = {"connected": False, "status": "unavailable", "tools_count": 0}
     try:
-        server = (read_config(profile).get(MANAGED_MCP_KEY) or {}).get(server_name)
+        state = load_state(profile)
+        record = (state.get("mcp") or {}).get(catalog_id)
+        servers = active_catalog_servers(read_config(profile), state)
     except Exception:
-        return {"connected": False, "status": "unavailable", "tools_count": 0}
+        return unavailable
+    if not isinstance(record, dict) or not isinstance(servers, dict):
+        return unavailable
+    server_name = catalog_server_name(catalog_id, record, servers)
+    server = servers.get(server_name)
+    if server is None:
+        return unavailable
     if is_control_proxy(server):
         # Control-proxied servers use a private http:// URL that is rebuilt
         # from the in-memory grant; public HTTPS validation is meaningless here.
@@ -1249,20 +1415,20 @@ def mcp_probe(profile: Path, server_name: str) -> dict[str, Any]:
                 status = None
             if isinstance(status, dict):
                 return status
-        return {"connected": False, "status": "unavailable", "tools_count": 0}
+        return unavailable
     try:
         return _query(profile, "mcp", {"server_name": server_name})
     except Exception:
-        return {"connected": False, "status": "unavailable", "tools_count": 0}
+        return unavailable
 
 
-def mcp_disconnect(profile: Path, server_name: str) -> None:
+def mcp_disconnect(profile: Path, server_name: str | None = None) -> None:
     from .managed_mcp import disconnect_profile_mcp
 
     generation = str(load_state(profile).get("profile_generation") or "")
     if not _GENERATION.fullmatch(generation):
         return
-    disconnect_profile_mcp(profile, generation, [server_name])
+    disconnect_profile_mcp(profile, generation, None if server_name is None else [server_name])
 
 
 async def _probe_mcp(profile: Path, server_name: str) -> dict[str, Any]:

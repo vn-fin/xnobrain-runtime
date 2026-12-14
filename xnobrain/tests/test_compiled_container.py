@@ -232,6 +232,41 @@ class CompiledContainerTests(unittest.TestCase):
             self.assertNotIn(standalone_cli, dockerfile.lower())
             self.assertNotIn(standalone_cli, installer.lower())
 
+    def test_runtime_installs_shared_platform_requirements(self):
+        dockerfile = (ROOT / "Dockerfile.backend").read_text(encoding="utf-8")
+        installer = (ROOT / "scripts" / "install-linux.sh").read_text(encoding="utf-8")
+        requirements = ROOT / "requirements-platforms.txt"
+
+        self.assertTrue(requirements.is_file())
+        self.assertIn(
+            "COPY requirements-platforms.txt /tmp/requirements-platforms.txt", dockerfile
+        )
+        self.assertIn(
+            "uv pip install --python /usr/local/lib/hermes-agent/venv/bin/python",
+            dockerfile,
+        )
+        self.assertIn("-r /tmp/requirements-platforms.txt", dockerfile)
+        self.assertIn(
+            '"$project_python" -m pip install -r "$project_dir/requirements-platforms.txt"',
+            installer,
+        )
+        self.assertIn("umask 022", installer)
+
+        pinned = [
+            line.strip()
+            for line in requirements.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        for package in (
+            "edge-tts==7.2.7",
+            "python-telegram-bot[webhooks]==22.8",
+            "discord.py[voice]==2.7.1",
+            "slack-bolt==1.30.0",
+            "slack-sdk==3.43.0",
+        ):
+            with self.subTest(package=package):
+                self.assertIn(package, pinned)
+
     def test_incus_container_enables_dhcp_dns_resolution(self):
         dockerfile = (ROOT / "Dockerfile.backend").read_text(encoding="utf-8")
 

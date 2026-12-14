@@ -11,6 +11,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+from urllib.parse import parse_qsl
 
 TRUSTED_SUBJECT_HEADER = "x-xnobrain-verified-subject"
 TRUSTED_TENANT_HEADER = "x-xnobrain-verified-tenant"
@@ -28,6 +29,8 @@ TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER = "x-xnobrain-catalog-recipe-signature"
 TRUSTED_MCP_GRANT_HEADER = "x-xnobrain-mcp-grant"
 TRUSTED_NATIVE_PROVIDER_INTENT_HEADER = "x-xnobrain-native-provider-intent"
 TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER = "x-xnobrain-native-provider-signature"
+CHANNEL_MANAGE_AGENT_HEADER = "x-xnobrain-channel-manage-agent"
+CHANNEL_MANAGE_SIGNATURE_HEADER = "x-xnobrain-channel-manage-signature"
 NATIVE_PROVIDER_INTENT_DOMAIN = "native-provider-package-v1"
 NATIVE_PROVIDER_INTENT_PREFIX = "/xnobrain/api/runtime/v1/agents-extension-operations/"
 
@@ -43,6 +46,8 @@ TRUSTED_IDENTITY_HEADERS = frozenset(
         TRUSTED_CATALOG_RECIPE_SIGNATURE_HEADER,
         TRUSTED_NATIVE_PROVIDER_INTENT_HEADER,
         TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER,
+        CHANNEL_MANAGE_AGENT_HEADER,
+        CHANNEL_MANAGE_SIGNATURE_HEADER,
     }
 )
 _MAX_CONTEXT_HEADER_BYTES = 8 * 1024
@@ -57,6 +62,18 @@ _NATIVE_PACKAGE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _NATIVE_AGENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _NATIVE_PROVIDER_INTENT_MAX_LIFETIME = 300
 _NATIVE_PROVIDER_CLOCK_SKEW = 30
+_RUNTIME_V1_PREFIX = "/xnobrain/api/runtime/v1/"
+_AGENT_MANAGEMENT_FAMILIES = frozenset(
+    {
+        "agents-plugins",
+        "agents-integrations",
+        "agents-tools",
+        "agents-hooks",
+        "agents-extension-operations",
+        "agents-mcp",
+    }
+)
+_RUN_START_PATH = re.compile(r"^/xnobrain/api/runtime/v1/(?:sessions|conversations)/[^/]+/runs$")
 
 
 @dataclass(frozen=True)
@@ -71,6 +88,7 @@ class TrustedRequestContext:
     mcp_grant: str = field(default="", repr=False, compare=False)
     catalog_recipe: Mapping[str, Any] | None = None
     native_provider_intent: Mapping[str, Any] | None = None
+    channel_manage_agent_id: str = ""
 
 
 def _principal_material(
@@ -319,6 +337,52 @@ def native_provider_intent_agent_id(path: str) -> str:
     return match.group(1) if match else ""
 
 
+def agent_management_path_agent(path: str) -> str:
+    """Return the agent bound by an agent-scoped management path, or ``""``.
+
+    Channel management and organization plugin/MCP management share one signed
+    header. Only paths that name exactly one agent may carry it so Runtime never
+    accepts a grant for a different profile than the request targets.
+    """
+    text = str(path or "")
+    if not text.startswith(_RUNTIME_V1_PREFIX):
+        return ""
+    parts = text[len(_RUNTIME_V1_PREFIX) :].split("/")
+    if len(parts) < 2:
+        return ""
+    family, agent = parts[0], parts[1]
+    if not family or not _NATIVE_AGENT_ID.fullmatch(agent):
+        return ""
+    if family == "agents":
+        return agent if len(parts) >= 3 and parts[2] == "channels" else ""
+    return agent if family in _AGENT_MANAGEMENT_FAMILIES else ""
+
+
+def run_start_agent(path: str, method: str, raw_query: str) -> str:
+    """Return the agent bound by the exact run-start request, or ``""``.
+
+    Control signs the run-start request with the profile named by its ``agent``
+    query parameter. Only that single POST route may carry the grant; every
+    other session path keeps dropping it.
+    """
+    if str(method or "").upper() != "POST" or not _RUN_START_PATH.fullmatch(str(path or "")):
+        return ""
+    try:
+        values = [
+            value
+            for name, value in parse_qsl(
+                str(raw_query or "").lstrip("?"), keep_blank_values=True, max_num_fields=32
+            )
+            if name == "agent"
+        ]
+    except ValueError:
+        return ""
+    if len(values) != 1:
+        return ""
+    agent = values[0].strip()
+    return agent if _NATIVE_AGENT_ID.fullmatch(agent) else ""
+
+
 def native_provider_intent_signature(
     token: str,
     method: str,
@@ -388,8 +452,8 @@ def _valid_native_provider_intent(
         or not tenant_id_value
         or len(tenant_id_value) > 256
         or tenant_id_value != tenant_id
-        or organization_value != ""
-        or organization_id != ""
+        or organization_value != organization_id
+        or (organization_value and tenant_id_value != f"organization-{organization_value}")
     ):
         return False
     issued_at = value.get("issued_at")
@@ -471,6 +535,41 @@ def _single_header(headers: Any, name: str) -> str:
     return str(values[0]).strip()
 
 
+def verify_channel_manager(
+    token: str,
+    method: str,
+    path: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+    agent_id: str,
+    signature: str,
+) -> str:
+    """Return the profile authorized by Control for this exact request."""
+    if (
+        not token
+        or not subject
+        or not tenant_id
+        or not organization_id
+        or not _NATIVE_AGENT_ID.fullmatch(agent_id)
+        or not _NATIVE_PACKAGE_SHA256.fullmatch(signature)
+    ):
+        return ""
+    fields = (
+        "organization-channel-management-v1",
+        method,
+        path,
+        subject,
+        tenant_id,
+        organization_id,
+        agent_id,
+    )
+    if any("\n" in value or "\r" in value for value in fields):
+        return ""
+    expected = hmac.new(token.encode(), "\n".join(fields).encode(), hashlib.sha256).hexdigest()
+    return agent_id if hmac.compare_digest(signature, expected) else ""
+
+
 def from_request(request: Any) -> TrustedRequestContext:
     """Verify facade identity without logging or retaining request headers."""
     headers = request.headers
@@ -516,6 +615,21 @@ def from_request(request: Any) -> TrustedRequestContext:
             _single_header(headers, TRUSTED_NATIVE_PROVIDER_INTENT_HEADER),
             _single_header(headers, TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER),
         )
+    managed_agent = verify_channel_manager(
+        token,
+        request.method,
+        request.url.path,
+        subject,
+        tenant_id,
+        organization_id,
+        _single_header(headers, CHANNEL_MANAGE_AGENT_HEADER),
+        _single_header(headers, CHANNEL_MANAGE_SIGNATURE_HEADER),
+    )
+    bound_agent = agent_management_path_agent(request.url.path) or run_start_agent(
+        request.url.path, request.method, request.url.query
+    )
+    if managed_agent != bound_agent:
+        managed_agent = ""
     return TrustedRequestContext(
         subject,
         tenant_id,
@@ -525,4 +639,5 @@ def from_request(request: Any) -> TrustedRequestContext:
         str(headers.get(TRUSTED_MCP_GRANT_HEADER) or ""),
         recipe,
         intent,
+        managed_agent,
     )

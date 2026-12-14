@@ -68,7 +68,10 @@ class APIHandlers(
             result = operation()
             if inspect.isawaitable(result):
                 result = await result
-            response = self.success(result, message, status)
+            if status == 204:
+                response = Response(status_code=204)
+            else:
+                response = self.success(result, message, status)
         except EXPECTED_ERRORS as error:
             response = self.failure(error, room=room)
         except (ValueError, KeyError, TypeError) as error:
@@ -94,9 +97,10 @@ class APIHandlers(
     async def team_room_event_stream(self, request: Request) -> Response:
         service = self.service.team_rooms
         team_id = request.path_params["team_id"]
+        conversation_id = str(request.query_params.get("conversation_id") or "").strip() or None
         principal = from_request(request)
         try:
-            current = service.revision(team_id, principal)
+            current = service.revision(team_id, principal, conversation_id=conversation_id)
             raw_after = request.headers.get("Last-Event-ID") or request.query_params.get("after")
             after = current if raw_after in (None, "") else int(raw_after)
             if after < 0:
@@ -114,14 +118,14 @@ class APIHandlers(
             next_heartbeat = time.monotonic() + 15
             while not await request.is_disconnected():
                 try:
-                    latest = service.revision(team_id, principal)
+                    latest = service.revision(team_id, principal, conversation_id=conversation_id)
                 except EXPECTED_ERRORS:
                     return
                 for value in range(revision + 1, latest + 1):
-                    data = json.dumps(
-                        {"room_id": service.room_id(team_id), "revision": value},
-                        separators=(",", ":"),
-                    )
+                    payload = {"room_id": service.room_id(team_id), "revision": value}
+                    if conversation_id:
+                        payload["conversation_id"] = conversation_id
+                    data = json.dumps(payload, separators=(",", ":"))
                     yield f"id: {value}\nevent: room.updated\ndata: {data}\n\n"
                 revision = latest
                 if time.monotonic() >= next_heartbeat:

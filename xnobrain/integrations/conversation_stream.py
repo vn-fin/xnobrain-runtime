@@ -3,7 +3,7 @@
 from xnobrain.runtime_limits import max_parallel_agents
 
 from .hermes_support import (
-    BIG_BROTHER_AGENT_ID,
+    BRAIN_AGENT_ID,
     LLM_ROUTER_DEFAULT_MODEL,
     PROVIDER_ERROR_OUTPUT_RE,
     AgentAPIError,
@@ -129,7 +129,7 @@ def _persist_cancelled_terminal(agent, output: str = "") -> bool:
 
 class ConversationStreamMixin:
     async def _suggest_next_messages(self, message: Any, output: Any, model: str) -> list[str]:
-        """Ask the router for short next-message chips after a Big Brother reply."""
+        """Ask the router for short next-message chips after a Brain reply."""
         text = await self.llm_router.generate_next_messages(
             str(message or ""), str(output or ""), model
         )
@@ -801,23 +801,43 @@ class ConversationStreamMixin:
         if not room_isolated:
             yield self._sse_data(started_event())
         deadline = time.monotonic() + timeout_seconds
+        pending: tuple[str, Any] | None = None
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise asyncio.TimeoutError
-                try:
-                    kind, payload = await asyncio.wait_for(
-                        queue.get(),
-                        timeout=min(15.0, remaining),
-                    )
-                except asyncio.TimeoutError:
-                    if time.monotonic() < deadline:
-                        yield b": keepalive\n\n"
-                        continue
-                    raise
+                if pending is not None:
+                    kind, payload = pending
+                    pending = None
+                else:
+                    try:
+                        kind, payload = await asyncio.wait_for(
+                            queue.get(),
+                            timeout=min(15.0, remaining),
+                        )
+                    except asyncio.TimeoutError:
+                        if time.monotonic() < deadline:
+                            yield b": keepalive\n\n"
+                            continue
+                        raise
                 if kind == "delta":
-                    text = str(payload)
+                    # Durable consumers persist each frame before reading the
+                    # next one, so per-token frames back-pressure the stream and
+                    # let queued deltas pile up. Coalesce everything already
+                    # available into one frame while preserving event order.
+                    texts = [str(payload)]
+                    while True:
+                        try:
+                            next_kind, next_payload = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if next_kind == "delta":
+                            texts.append(str(next_payload))
+                        else:
+                            pending = (next_kind, next_payload)
+                            break
+                    text = "".join(texts)
                     output_chunks.append(text)
                     yield self._sse_data(
                         {
@@ -882,7 +902,7 @@ class ConversationStreamMixin:
                     # status, so suggestions must precede run.completed.
                     if (
                         not room_isolated
-                        and str(prepared.get("name") or "") == BIG_BROTHER_AGENT_ID
+                        and str(prepared.get("name") or "") == BRAIN_AGENT_ID
                         and output.strip()
                     ):
                         try:

@@ -41,8 +41,7 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
         raise ServiceError(
             "verified identity required", status=401, code="trusted_context_required"
         )
-    raw_team_id = body.get("team_id")
-    team_id = str(raw_team_id).strip() or None if raw_team_id is not None else None
+    requested_team = str(body.get("team_id") or "").strip() or None
     material = {
         "subject": actor,
         "profile_identity": [profile_identity.st_dev, profile_identity.st_ino],
@@ -52,9 +51,8 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
         "intent": body["creation_intent"],
         "context": context,
         "title": body.get("title") or "New Session",
+        **({"team_id": requested_team} if requested_team else {}),
     }
-    if team_id is not None:
-        material["team_id"] = team_id
     fingerprint = hashlib.sha256(
         json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -103,17 +101,18 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
             )
         else:
             # Persist immutable context before inserting the native session.
-            sidecar = {
-                **context,
-                "agent_id": agent,
-                "conversation_id": conversation,
-                "actor_user_id": actor,
-                "actor_tenant_id": tenant,
-                "legacy_backfill": False,
-            }
-            if team_id is not None:
-                sidecar["team_id"] = team_id
-            service.repository.create_conversation_context(profile, sidecar)
+            service.repository.create_conversation_context(
+                profile,
+                {
+                    **context,
+                    "agent_id": agent,
+                    "conversation_id": conversation,
+                    "actor_user_id": actor,
+                    "actor_tenant_id": tenant,
+                    "legacy_backfill": False,
+                    **({"team_id": requested_team} if requested_team else {}),
+                },
+            )
         try:
             payload = service.agents.get_conversation(agent, conversation)
         except AgentAPIError as error:
@@ -129,14 +128,11 @@ def create_bound(service, agent: str, conversation: str, body: Mapping, context:
                 "id": conversation,
                 "title": material["title"],
             }
-            if team_id is not None:
-                create_payload["team_id"] = team_id
+            if requested_team is not None:
+                create_payload["team_id"] = requested_team
             payload = service.agents.create_conversation(agent, create_payload)
         receipt["state"] = "complete"
         repository.save(receipt)
         return service._conversation_dto(
-            agent,
-            payload["conversation"],
-            ownership_context=context,
-            team_id=team_id,
+            agent, payload["conversation"], ownership_context=context, team_id=requested_team
         )

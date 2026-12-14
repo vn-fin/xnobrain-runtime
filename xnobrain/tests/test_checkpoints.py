@@ -96,7 +96,7 @@ class CheckpointAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(global_change.status_code, 400)
         self.assertNotIn("checkpoints", yaml.safe_load((self.root / "config.yaml").read_text()))
 
-    async def test_new_profile_does_not_inherit_big_brother_enablement(self):
+    async def test_new_profile_does_not_inherit_brain_enablement(self):
         async with self.client() as client:
             enabled = await client.patch(
                 "/xnobrain/api/runtime/v1/agents-configs/big-brother",

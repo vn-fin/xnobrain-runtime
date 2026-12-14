@@ -1136,6 +1136,19 @@ class ChannelGroupSettingsRequest(BaseModel):
         return value
 
 
+class ChannelHomeTargetRequest(BaseModel):
+    """Choose (or clear with null) the cron home target from approved senders/groups."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_id: str | None = Field(default=None, max_length=256)
+
+
+class ChannelHomeTargetResult(BaseModel):
+    platform: str
+    home_channel: str | None = None
+
+
 class ChannelGroupSettingsResult(BaseModel):
     daily_limit: int = Field(ge=0, le=1000)
 

@@ -17,17 +17,17 @@ from typing import Any, Mapping
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_APPROVAL_DEFAULT_MARKER,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
-    BIG_BROTHER_NATIVE_TOOLSETS,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ID,
+    BRAIN_APPROVAL_DEFAULT_MARKER,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
+    BRAIN_MODEL_DEFAULT_MARKER,
+    BRAIN_NATIVE_TOOLSETS,
+    BRAIN_SKILL_CATEGORY,
+    BRAIN_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     DEFAULT_PROFILE_MODEL,
-    LEGACY_BIG_BROTHER_TOOLSET,
+    LEGACY_BRAIN_TOOLSET,
 )
 from ..integrations import AgentAPIError, ConfigAPIError, LLMRouterAPIError
 from ..repositories import StoreError
@@ -62,26 +62,26 @@ def enabled_team_agent_ids(team: Mapping[str, Any]) -> list[str]:
 def resolve_team_lead(team: Mapping[str, Any]) -> str:
     """Resolve the lead specialist agent ID for a team without picking Brain if avoidable."""
     orchestrator_id = str(team.get("orchestrator_id") or "").strip()
-    if orchestrator_id and orchestrator_id != BIG_BROTHER_AGENT_ID:
+    if orchestrator_id and orchestrator_id != BRAIN_AGENT_ID:
         return orchestrator_id
     synthesis_agent_id = str(team.get("synthesis_agent_id") or "").strip()
-    if synthesis_agent_id and synthesis_agent_id != BIG_BROTHER_AGENT_ID:
+    if synthesis_agent_id and synthesis_agent_id != BRAIN_AGENT_ID:
         return synthesis_agent_id
     for step in reversed(list(team.get("workflow") or ())):
         if isinstance(step, Mapping):
             step_agent = str(step.get("agent_id") or "").strip()
-            if step_agent and step_agent != BIG_BROTHER_AGENT_ID:
+            if step_agent and step_agent != BRAIN_AGENT_ID:
                 return step_agent
     members = list(team.get("members") or ())
     for member in members:
         if isinstance(member, Mapping) and member.get("enabled", True):
             member_id = str(member.get("agent_id") or "").strip()
-            if member_id and member_id != BIG_BROTHER_AGENT_ID:
+            if member_id and member_id != BRAIN_AGENT_ID:
                 return member_id
     for member in members:
         if isinstance(member, Mapping):
             member_id = str(member.get("agent_id") or "").strip()
-            if member_id and member_id != BIG_BROTHER_AGENT_ID:
+            if member_id and member_id != BRAIN_AGENT_ID:
                 return member_id
     return orchestrator_id
 
@@ -133,11 +133,11 @@ class TeamsServiceMixin:
         bundled: list[dict[str, str]] = []
         seen: set[str] = set()
         ids = enabled_team_agent_ids(team)
-        has_specialist = any(agent_id and agent_id != BIG_BROTHER_AGENT_ID for agent_id in ids)
+        has_specialist = any(agent_id and agent_id != BRAIN_AGENT_ID for agent_id in ids)
         for agent_id in ids:
             if not agent_id or agent_id in seen:
                 continue
-            if has_specialist and agent_id == BIG_BROTHER_AGENT_ID:
+            if has_specialist and agent_id == BRAIN_AGENT_ID:
                 continue
             seen.add(agent_id)
             meta = agents_by_id.get(agent_id) or {}
@@ -272,7 +272,7 @@ class TeamsServiceMixin:
         }
 
     async def test_run_team(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        """Run an isolated bounded team test execution and return signed proof + citations."""
+        """Run an ephemeral team verification test and return signed citations."""
         return await self.team_runs.test_run(team_id, body)
 
     @staticmethod

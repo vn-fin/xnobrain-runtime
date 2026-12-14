@@ -1,4 +1,4 @@
-"""Narrow Big Brother update tools backed only by typed Control HTTP APIs."""
+"""Narrow Brain update tools backed only by typed Control HTTP APIs."""
 
 from __future__ import annotations
 

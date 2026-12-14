@@ -12,6 +12,8 @@ import os
 import threading
 from typing import Any
 
+from .workload_identity import WorkloadIdentityError, read_source_identity_file
+
 ORGANIZATION = "organization"
 OWNER = "owner"
 
@@ -27,12 +29,27 @@ def owns_organization_context(context_id: str) -> bool:
     Missing ownership configuration preserves the delegated funding checks.
     """
     organization_id = os.environ.get("RUNTIME_WORKSPACE_ORGANIZATION_ID", "").strip()
-    return bool(
-        os.environ.get("RUNTIME_WORKSPACE_ID", "").strip()
-        and os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip() == ORGANIZATION
-        and organization_id
-        and organization_id == context_id
-    )
+    owner_kind = os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip()
+    workspace_id = os.environ.get("RUNTIME_WORKSPACE_ID", "").strip()
+    if owner_kind or workspace_id or organization_id:
+        return bool(
+            workspace_id
+            and owner_kind == ORGANIZATION
+            and organization_id
+            and organization_id == context_id
+        )
+    if not context_id or context_id == "personal":
+        return False
+    try:
+        return (
+            read_source_identity_file(
+                expected_user_id=f"organization:{context_id}",
+                expected_tenant_id=f"organization-{context_id}",
+            )
+            is not None
+        )
+    except WorkloadIdentityError:
+        return False
 
 
 def register(

@@ -98,6 +98,26 @@ class ControlGrantTests(unittest.TestCase):
             self.assertEqual(control_grants.get(scope), "")
             self.assertNotIn(scope, control_grants._GRANTS)
 
+    def test_organization_run_grant_only_authorizes_its_agent_profile(self):
+        first = Path("/tmp/org-agent-first")
+        second = Path("/tmp/org-agent-second")
+        with (
+            patch.object(control_grants, "_GRANTS", {}),
+            patch.object(control_grants, "_RUN_GRANTS", {}),
+            patch.object(managed_mcp, "_profile_scope", side_effect=str),
+            patch.object(managed_mcp, "reconnect_control_tasks"),
+        ):
+
+            def authorization(profile: Path) -> str | None:
+                auth = managed_mcp.ControlGrantAuth(str(profile))
+                request = httpx.Request("POST", "http://control.internal/mcp")
+                return next(auth.auth_flow(request)).headers.get("Authorization")
+
+            with control_grants.bind_run(first, "org-first-grant"):
+                self.assertEqual(authorization(first), "Bearer org-first-grant")
+                self.assertIsNone(authorization(second))
+            self.assertIsNone(authorization(first))
+
 
 class _BlockingSession:
     def __init__(self, entered: asyncio.Event, release: asyncio.Event):

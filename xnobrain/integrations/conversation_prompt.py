@@ -120,7 +120,8 @@ class ConversationPromptMixin:
         if profile_dir == self.root_profile:
             sections.append(
                 f"Named profile discovery root: `{self.profiles_root.resolve()}`.\n"
-                "Big Brother is the current root profile shown above; do not infer its "
+                "Your name is Brain. Use Brain when referring to yourself, including in resumed "
+                "conversations. The profile ID is an internal identifier. Do not infer its "
                 "directory by appending big-brother to the named profiles root. "
                 "The sidebar lists actual Runtime profiles, not unscaffolded blueprints. "
                 "Use authorized profile tools to inspect and manage other agents. "

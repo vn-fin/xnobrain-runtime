@@ -1,7 +1,7 @@
 """SQLite/WAL consistency of portable profile exports."""
 
-import sqlite3
 import json
+import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
@@ -181,6 +181,95 @@ class StateSnapshotTests(unittest.TestCase):
             self.assertNotIn("assignment_id", config["model"])
             self.assertNotIn("publisher.invalid", (imported / "config.yaml").read_text())
 
+    def test_import_restores_managed_recipe_records_without_source_owner(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": ""}),
+        ):
+            import yaml
+
+            from xnobrain.integrations.extension_policy import MANAGED_MCP_KEY
+
+            root = Path(directory)
+            repository = FileRepository(root / "data", root / "profiles")
+            profile = repository.profile_path("social-tester")
+            profile.mkdir(parents=True)
+            (profile / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        MANAGED_MCP_KEY: {
+                            "xnobrain-context7": {"url": "https://mcp.context7.com/mcp"}
+                        },
+                        "model": {"default": "auto"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            extensions = profile / ".xnobrain" / "extensions"
+            extensions.mkdir(parents=True)
+            (extensions / "state.json").write_text(
+                json.dumps(
+                    {
+                        "hooks": {},
+                        "mcp": {
+                            "context7": {
+                                "auth_configured": False,
+                                "enabled": True,
+                                "endpoint_mode": "static",
+                                "recipe_revision": 1,
+                                "revision": 1,
+                                "server_name": "xnobrain-context7",
+                            }
+                        },
+                        "plugins": {},
+                        "profile_generation": "b" * 32,
+                        "revision": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            channels = profile / ".xnobrain" / "channels"
+            channels.mkdir(parents=True)
+            (channels / "owner.json").write_text(
+                json.dumps(
+                    {
+                        "agent_id": "social-tester",
+                        "tenant_id": "publisher-tenant",
+                        "user_id": "publisher-user",
+                        "organization_id": "",
+                        "bound_at": 1.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            portability = PortabilityService(repository, root / "hermes")
+            payload, _ = portability.export({"agent_ids": ["social-tester"]})
+            with ZipFile(BytesIO(payload)) as archive:
+                exported = yaml.safe_load(
+                    archive.read("profiles/social-tester/config.yaml").decode()
+                )
+            # Export still strips the publisher's endpoint.
+            self.assertEqual(exported[MANAGED_MCP_KEY], {"xnobrain-context7": {}})
+            result = portability.apply(payload)
+            imported = repository.profile_path(result["agent_id_mappings"]["social-tester"])
+            config = yaml.safe_load((imported / "config.yaml").read_text())
+            self.assertNotIn(MANAGED_MCP_KEY, config)
+            self.assertNotIn("mcp.context7.com", (imported / "config.yaml").read_text())
+            state = json.loads((imported / ".xnobrain" / "extensions" / "state.json").read_text())
+            self.assertEqual(
+                state["mcp"]["context7"],
+                {
+                    "server_name": "xnobrain-context7",
+                    "state": "disabled",
+                    "enabled": False,
+                    "auth_configured": False,
+                    "endpoint_mode": "static",
+                    "recipe_revision": 1,
+                    "revision": 1,
+                },
+            )
+            self.assertFalse((imported / ".xnobrain" / "channels" / "owner.json").exists())
+
     def test_full_profile_archive_keeps_agent_guidance_skills_memory_and_workspace(self):
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -248,7 +337,9 @@ class StateSnapshotTests(unittest.TestCase):
                 connection.execute("INSERT INTO history VALUES ('synthetic-database-secret')")
             portability = PortabilityService(repository, root / "hermes")
             target = root / "shareable.zip"
-            metadata = portability.export_shareable("source", target, owner=PUBLISHER)
+            metadata = portability.export_shareable(
+                "source", target, owner=PUBLISHER, legacy_full_profile=True
+            )
             self.assertEqual(metadata["sha256"], portability._hash_file(target))
             with ZipFile(target) as archive:
                 names = archive.namelist()
@@ -298,7 +389,9 @@ class StateSnapshotTests(unittest.TestCase):
                 database.execute("INSERT INTO history VALUES ('history survives replay')")
             portability = PortabilityService(repository, root / "hermes")
             target = root / "shareable.zip"
-            metadata = portability.export_shareable("source", target, owner=PUBLISHER)
+            metadata = portability.export_shareable(
+                "source", target, owner=PUBLISHER, legacy_full_profile=True
+            )
             with patch(
                 "xnobrain.integrations.llm_router_support.LLM_ROUTER_API_BASE_URL",
                 "https://receiver.invalid/v1",

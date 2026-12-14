@@ -51,5 +51,5 @@ directory with a link to `HERMES_PROFILES_ROOT`.
 
 Runtime detects changes to the canonical profile directory and invalidates its
 agent list cache. The UI refreshes its list when the activity stream reports an
-agent ID that is not yet present. This lets a profile created by Big Brother's
+agent ID that is not yet present. This lets a profile created by Brain's
 CLI appear in the sidebar without restarting the browser.

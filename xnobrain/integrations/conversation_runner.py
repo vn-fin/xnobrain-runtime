@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import hashlib
+import re
 import sys
 import threading
 import uuid
@@ -15,6 +16,7 @@ from xnobrain.models.conversations import ChatRequest
 from xnobrain.runtime_limits import max_parallel_agents, session_timeout_seconds
 
 from ..feature_flags import (
+    FEATURE_AGENT_CHANNELS,
     FEATURE_AGENT_CUSTOM_PAGE,
     FEATURE_UI_CUSTOMIZATION,
 )
@@ -22,7 +24,7 @@ from ..feature_flags import (
     enabled as feature_enabled,
 )
 from .hermes_support import (
-    BIG_BROTHER_AGENT_ID,
+    BRAIN_AGENT_ID,
     LLM_ROUTER_DEFAULT_MODEL,
     MAX_TEXT_CHARS,
     AgentAPIError,
@@ -35,6 +37,19 @@ from .hermes_support import (
     route_llm_model,
     time,
 )
+from .kanban_workers import WORKER_CLI_ARGV
+
+# Hermes prints a notice on stdout whenever it repairs a tool name. The router
+# tool codec restores its own xno_ aliases through that hook, so these notices
+# are expected, carry internal alias ids, and must not reach the answer.
+_ALIAS_REPAIR_NOTICE = re.compile(
+    r"^[^\n]*\U0001f527 Auto-repaired tool name: 'xno_[0-9a-f]{24}' -> '[^'\n]+'[ \t]*$\n?",
+    re.MULTILINE,
+)
+
+
+def strip_tool_alias_notices(text: str) -> str:
+    return _ALIAS_REPAIR_NOTICE.sub("", text)
 
 
 async def _run_goal_call(profile_dir: Path, callback):
@@ -68,8 +83,8 @@ def _bind_social_channel_tools(
         return
     from ..repositories.channels import social_tools_enabled
 
-    # Big Brother starts with social tools on; every other agent starts off.
-    if not social_tools_enabled(profile_dir, default=str(prepared["name"]) == BIG_BROTHER_AGENT_ID):
+    # Brain starts with social tools on; every other agent starts off.
+    if not social_tools_enabled(profile_dir, default=str(prepared["name"]) == BRAIN_AGENT_ID):
         return
     from .channel_tools import bind_run as bind_channel_run
     from .zalo_bot_tools import bind_run as bind_zalo_bot_run
@@ -139,11 +154,33 @@ class ConversationRunnerMixin:
 
     async def chat(self, raw_name: Any, body: Mapping[str, Any]) -> dict[str, Any]:
         from .run_admission import require_admitted
+        from .team_room_isolation import TEAM_EXEC_SESSION_PREFIX
 
         require_admitted()
         from .accounting_context import accounting_binding, accounting_enabled, inference_accounting
 
-        prepared = self._prepare_chat_command(raw_name, body, require_conversation=False)
+        effective_body = dict(body)
+        if not effective_body.get("conversation_id") and (
+            effective_body.get("_team_execution") is True
+            or str(effective_body.get("parent_run_id") or "").startswith("tr_")
+        ):
+            isolated_id = TEAM_EXEC_SESSION_PREFIX + uuid.uuid4().hex
+            parent_run_id = str(effective_body.get("parent_run_id") or "")
+            # One run calls the same agent more than once (coordinator and
+            # synthesis), and session titles are unique per profile.
+            title = (
+                f"Team execution {parent_run_id} · {isolated_id[-8:]}"
+                if parent_run_id
+                else f"Team execution {isolated_id}"
+            )
+            self.create_conversation(raw_name, {"id": isolated_id, "title": title})
+            effective_body["conversation_id"] = isolated_id
+
+        prepared = self._prepare_chat_command(
+            raw_name,
+            effective_body,
+            require_conversation=bool(effective_body.get("conversation_id")),
+        )
         if prepared.get("image_paths"):
             raise AgentAPIError(
                 "Use a conversation run to send image attachments",
@@ -157,7 +194,7 @@ class ConversationRunnerMixin:
                 binding,
                 conversation_id=str(prepared.get("conversation_id") or ""),
                 run_id="run_" + uuid.uuid4().hex,
-                parent_run_id=str(body.get("parent_run_id") or ""),
+                parent_run_id=str(effective_body.get("parent_run_id") or ""),
             )
             if binding
             else nullcontext()
@@ -180,9 +217,10 @@ class ConversationRunnerMixin:
                         name,
                         [
                             sys.executable,
-                            "-m",
-                            "xnobrain.integrations.worker_cli",
-                            *prepared["command"][1:-2],
+                            *WORKER_CLI_ARGV,
+                            # Keep the message flag (-z, or --query after
+                            # `chat`); the worker reads its value from stdin.
+                            *prepared["command"][1:-1],
                             "--xnobrain-input-stdin",
                         ],
                         engine=str(prepared.get("engine") or "xnobrain"),
@@ -206,14 +244,14 @@ class ConversationRunnerMixin:
                 status=502,
             )
         after = self._latest_session_ids(profile_dir)
-        session_id = self._detect_changed_session(before, after)
+        session_id = prepared.get("conversation_id") or self._detect_changed_session(before, after)
         session = self._session(profile_dir, session_id) if session_id else None
         return {
             "object": "xnobrain.agent_chat",
             "agent": name,
             "conversation_id": session_id,
             "session": session,
-            "response": result["stdout"].strip(),
+            "response": strip_tool_alias_notices(result["stdout"]).strip(),
             "stderr": result["stderr"].strip(),
             "exit_code": result["exit_code"],
             "duration_seconds": round(time.time() - started, 3),
@@ -377,6 +415,9 @@ class ConversationRunnerMixin:
             "_room_toolsets": self._normalize_skill_list(toolsets) if toolsets else [],
             "_room_file_root": body.get("_room_file_root"),
             "_room_file_workspace": body.get("_room_file_workspace"),
+            "_room_attachments_root": body.get("_room_attachments_root"),
+            "_room_attachments_workspace": body.get("_room_attachments_workspace"),
+            "_room_allowed_attachments": body.get("_room_allowed_attachments"),
             "_room_workspace_guard": body.get("_room_workspace_guard"),
             "_room_workspace_operation": body.get("_room_workspace_operation"),
             "_room_authorize": body.get("_room_authorize"),
@@ -387,6 +428,8 @@ class ConversationRunnerMixin:
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
             "_brain_workspace_principal": body.get("_brain_workspace_principal"),
+
+            "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
@@ -969,6 +1012,26 @@ class ConversationRunnerMixin:
 
         profile_dir = Path(prepared["profile_dir"])
         name = str(prepared["name"])
+        connect_principal = prepared.get("_channel_connect_principal") or prepared.get(
+            "_agent_maker_principal"
+        )
+        connect_host = prepared.get("_channel_host_authority")
+        organization_connect = bool(
+            not room_isolated
+            and feature_enabled(FEATURE_AGENT_CHANNELS)
+            and getattr(connect_principal, "organization_id", "")
+            and getattr(connect_principal, "channel_manage_agent_id", "") == name
+        )
+        integration_connect = organization_connect or (
+            name == BRAIN_AGENT_ID
+            and bool(connect_principal or connect_host)
+            and not getattr(connect_principal or connect_host, "organization_id", "")
+        )
+        from .channel_bot_tools import allowed_for_run as channel_bots_allowed
+
+        channel_bots = channel_bots_allowed(
+            connect_principal, name=name, organization_connect=organization_connect
+        )
         workspace_dir = Path(prepared["workspace_dir"]).resolve()
         conversation_id = str(prepared["conversation_id"])
         manager = self
@@ -1111,6 +1174,9 @@ class ConversationRunnerMixin:
                         prepared.get("_room_file_root"),
                         remote=room_workspace_call if workspace_operation is not None else None,
                         guard=prepared.get("_room_workspace_guard"),
+                        attachments_root=prepared.get("_room_attachments_root"),
+                        attachments_workspace=prepared.get("_room_attachments_workspace"),
+                        allowed_attachment_paths=prepared.get("_room_allowed_attachments"),
                     )
                     native_run = agent.run_conversation
 
@@ -1551,14 +1617,14 @@ class ConversationRunnerMixin:
                 from .image_tools import install_image_tools
 
                 artifact_roots = [profile_dir / "cache"]
-                if name == BIG_BROTHER_AGENT_ID:
-                    # Big Brother already owns the root profile's tool artifacts.
+                if name == BRAIN_AGENT_ID:
+                    # Brain already owns the root profile's tool artifacts.
                     artifact_roots.append(profile_dir)
                 install_image_tools(agent, prepared["workspace_dir"], artifact_roots)
                 from .agent_maker_tools import install_tools as install_maker_tools
 
                 install_maker_tools(agent, conversation_id)
-                if name == BIG_BROTHER_AGENT_ID:
+                if name == BRAIN_AGENT_ID:
                     from .brain_workspace_tools import (
                         install_tools as install_brain_workspace_tools,
                     )
@@ -1567,13 +1633,20 @@ class ConversationRunnerMixin:
                 from .team_chat_tools import install_tools as install_team_chat_tools
 
                 install_team_chat_tools(agent, conversation_id, profile_dir)
-                if name == BIG_BROTHER_AGENT_ID and (
-                    prepared.get("_agent_maker_principal")
-                    or prepared.get("_channel_host_authority")
-                ):
+                from .workflow_tools import install_tools as install_workflow_tools
+
+                install_workflow_tools(agent, conversation_id)
+                if integration_connect:
                     from .integration_connect_tools import install_tools as install_connect_tools
 
                     install_connect_tools(agent, conversation_id, profile_dir)
+                    from .integration_status_tools import install_tools as install_status_tools
+
+                    install_status_tools(agent, conversation_id, profile_dir)
+                if channel_bots:
+                    from .channel_bot_tools import install_tools as install_channel_bot_tools
+
+                    install_channel_bot_tools(agent, conversation_id, profile_dir)
                 from .xno_data_tools import install_tools as install_xno_data_tools
 
                 install_xno_data_tools(agent, conversation_id)
@@ -1744,7 +1817,7 @@ class ConversationRunnerMixin:
         brain_workspace_bound = False
         if (
             not room_isolated
-            and str(prepared["name"]) == BIG_BROTHER_AGENT_ID
+            and str(prepared["name"]) == BRAIN_AGENT_ID
             and brain_workspace_principal
             and getattr(manager, "brain_workspace_service", None)
         ):
@@ -1782,20 +1855,42 @@ class ConversationRunnerMixin:
                 )
             )
         if (
-            (prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority"))
-            and str(prepared["name"]) == BIG_BROTHER_AGENT_ID
-            and getattr(manager, "extensions", None)
+            not room_isolated
+            and prepared.get("_team_execution") is not True
+            and str(prepared["name"]) == BRAIN_AGENT_ID
+            and getattr(manager, "workflow_platform", None)
         ):
+            from .workflow_tools import bind_run as bind_workflow_run
+
+            page_scope.enter_context(
+                bind_workflow_run(
+                    manager.workflow_platform,
+                    str(prepared["name"]),
+                    conversation_id,
+                )
+            )
+        if integration_connect and getattr(manager, "extensions", None):
             from .integration_connect_tools import bind_run as bind_connect_run
 
             page_scope.enter_context(
                 bind_connect_run(
                     manager.extensions,
                     conversation_id,
-                    prepared.get("_agent_maker_principal"),
+                    connect_principal,
                     channels_service=getattr(manager, "channels_service", None),
-                    host_authority=prepared.get("_channel_host_authority"),
+                    host_authority=connect_host,
                     mcp_grant=prepared.get("_mcp_grant") or "",
+                    mcp_service=getattr(manager, "mcp", None),
+                )
+            )
+        if channel_bots and getattr(manager, "channel_bots_service", None):
+            from .channel_bot_tools import bind_run as bind_channel_bots_run
+
+            page_scope.enter_context(
+                bind_channel_bots_run(
+                    manager.channel_bots_service,
+                    conversation_id,
+                    connect_principal,
                 )
             )
         profile_token = _api_request_profile.set(str(prepared["name"]))
@@ -1865,10 +1960,21 @@ class ConversationRunnerMixin:
                 "A loaded image is only inspected after you actually examine its pixels."
             )
             connect_guidance = None
-            if name == BIG_BROTHER_AGENT_ID and (
-                prepared.get("_agent_maker_principal") or prepared.get("_channel_host_authority")
-            ):
-                from .integration_connect_tools import CONNECT_GUIDANCE as connect_guidance
+            if integration_connect:
+                from .integration_connect_tools import (
+                    CONNECT_GUIDANCE,
+                    ORGANIZATION_CONNECT_GUIDANCE,
+                )
+
+                connect_guidance = (
+                    ORGANIZATION_CONNECT_GUIDANCE if organization_connect else CONNECT_GUIDANCE
+                )
+            if channel_bots:
+                from .channel_bot_tools import CHANNEL_BOTS_GUIDANCE
+
+                connect_guidance = "\n\n".join(
+                    filter(None, (connect_guidance, CHANNEL_BOTS_GUIDANCE))
+                )
             brain_workspace_guidance = None
             if brain_workspace_bound:
                 from .brain_workspace_tools import (

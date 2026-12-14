@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from .team_rooms import RoomArtifactRef, RoomKey, RoomMessage
+from .team_rooms import RoomArtifactRef, RoomAttachmentRef, RoomKey, RoomMessage
 from .teams import StageModel, TeamCreate, TeamRun
 
 
@@ -18,6 +18,7 @@ class OrganizationRoomExecution(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     turn_id: RoomKey
+    conversation_id: RoomKey | None = None
     mode: Literal["direct", "team"]
     target_agent_id: RoomKey | None = None
     input: TeamRun
@@ -26,6 +27,7 @@ class OrganizationRoomExecution(BaseModel):
     workspace: StrictBool = False
     reply_to_message_id: RoomKey | None = None
     artifact_ref: RoomArtifactRef | None = None
+    attachments: list[RoomAttachmentRef] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_context(self):

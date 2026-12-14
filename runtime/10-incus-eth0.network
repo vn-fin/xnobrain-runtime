@@ -3,3 +3,7 @@ Name=eth0
 
 [Network]
 DHCP=yes
+
+[DHCPv4]
+ClientIdentifier=mac
+

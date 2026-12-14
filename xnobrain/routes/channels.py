@@ -20,6 +20,8 @@ from ..models.channels import (
     ChannelGroupSeenResult,
     ChannelGroupSettingsRequest,
     ChannelGroupSettingsResult,
+    ChannelHomeTargetRequest,
+    ChannelHomeTargetResult,
     ChannelInboundMessage,
     ChannelInboundResult,
     ChannelIrcPatch,
@@ -526,6 +528,14 @@ ROUTES = (
         ChannelGroupSettingsRequest,
         tags=("Channels",),
         response_data=ChannelGroupSettingsResult,
+    ),
+    route(
+        "PUT",
+        "/agents/{agent_id}/channels/{platform}/home",
+        "channels_home_target_set",
+        ChannelHomeTargetRequest,
+        tags=("Channels",),
+        response_data=ChannelHomeTargetResult,
     ),
     route(
         "POST",

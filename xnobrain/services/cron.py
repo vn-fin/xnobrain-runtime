@@ -23,6 +23,7 @@ from ..integrations import (
 )
 from ..repositories import FileRepository
 from ..repositories.base import StoreError
+from ..repositories.channels import ChannelsRepository
 from ..repositories.runtime_update_gate import (
     WorkspaceActivity,
     require_admission,
@@ -333,13 +334,22 @@ class CronService:
                 if not target_id:
                     continue
                 target_type = "email" if target_id == "email" else "channel"
+                # Hermes reads the home from the process env, but the channel
+                # home lives in the profile .env, so check that file as well.
+                home_env = str(row.get("home_env_var") or "")
+                home_set = bool(row.get("home_target_set")) or bool(
+                    home_env and self._profile_env(profile).get(home_env, "").strip()
+                )
+                previous = discovered.get((target_type, target_id))
+                if previous is not None and previous["available"]:
+                    continue
                 discovered[(target_type, target_id)] = {
                     "target_type": target_type,
                     "id": target_id,
                     "name": str(row.get("name") or target_id.title()),
-                    "available": bool(row.get("home_target_set")),
+                    "available": home_set,
                     "degraded_reason": None
-                    if row.get("home_target_set")
+                    if home_set
                     else "No home delivery target configured",
                 }
         for profile in profiles:
@@ -1067,6 +1077,12 @@ class CronService:
             return getattr(loaded, function)(*args, **kwargs)
         finally:
             reset_hermes_home_override(token)
+
+    def _profile_env(self, profile: str) -> dict[str, str]:
+        try:
+            return ChannelsRepository(self.repository).env(self._profile_home(profile))
+        except Exception:
+            return {}
 
     def _profile_home(self, agent_id: str) -> Path:
         home = self.agents.profile_path(agent_id)

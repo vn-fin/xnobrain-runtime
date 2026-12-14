@@ -369,7 +369,7 @@ class OrganizationRoomDispatchTests(_TeamRunBase):
                 self.assertEqual(len(room_calls), 1)
 
                 payload["room"].update(
-                    mode="direct", target_agent_id="big-brother", input={"task": "Hi Big Brother"}
+                    mode="direct", target_agent_id="big-brother", input={"task": "Hi Brain"}
                 )
                 payload["room"].pop("reply_to_message_id")
                 payload["room"].pop("artifact_ref")

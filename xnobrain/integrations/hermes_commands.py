@@ -103,9 +103,13 @@ class HermesCommandsMixin:
         }
 
     def _command_env(self, hermes_home: Path, engine: str) -> dict[str, str]:
+        import json
+
+        from .extension_engine import effective_mcp_servers
         from .extension_policy import validate_profile_extensions
 
         validate_profile_extensions(hermes_home)
+        effective_mcp = effective_mcp_servers(hermes_home)
         router_api_key = self._ensure_router_api_key()
         env = os.environ.copy()
         env["HERMES_HOME"] = str(hermes_home)
@@ -113,6 +117,7 @@ class HermesCommandsMixin:
         env["HERMES_ACCEPT_HOOKS"] = "0"
         env["HERMES_ENABLE_PROJECT_PLUGINS"] = "0"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["XNOBRAIN_EFFECTIVE_MCP_SERVERS"] = json.dumps(effective_mcp, sort_keys=True)
         self._load_agent_credentials(env)
         if router_api_key:
             # Legacy credential files cannot replace the canonical mounted key.

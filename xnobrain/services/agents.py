@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -11,47 +12,40 @@ import re
 import time
 import unicodedata
 import uuid
-from datetime import timedelta
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_AGENT_ID,
-    BIG_BROTHER_APPROVAL_DEFAULT_MARKER,
-    BIG_BROTHER_DESCRIPTION,
-    BIG_BROTHER_DISPLAY_NAME,
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
-    BIG_BROTHER_NATIVE_TOOLSETS,
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
+    BRAIN_AGENT_ALIASES,
+    BRAIN_AGENT_ID,
+    BRAIN_APPROVAL_DEFAULT_MARKER,
+    BRAIN_DESCRIPTION,
+    BRAIN_DISPLAY_NAME,
+    BRAIN_INTEGRATIONS_SKILL_ID,
+    BRAIN_MODEL_DEFAULT_MARKER,
+    BRAIN_NAME_ALIAS,
+    BRAIN_NATIVE_TOOLSETS,
+    BRAIN_SKILL_CATEGORY,
+    BRAIN_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     DEFAULT_PROFILE_MODEL,
-    LEGACY_BIG_BROTHER_TOOLSET,
+    LEGACY_BRAIN_SKILL_CATEGORY,
+    LEGACY_BRAIN_SKILL_ID,
+    LEGACY_BRAIN_TOOLSET,
+    is_brain_skill,
 )
-from ..integrations import AgentAPIError, ConfigAPIError, LLMRouterAPIError
 from ..repositories import StoreError
-from .base import ServiceError, iso, utc_now
-from .constants import (
-    API_KEY_PROVIDERS,
-    DEFAULT_TEAM_COORDINATOR_PROMPT,
-    DEFAULT_TEAM_SYNTHESIS_PROMPT,
-    EVERY_SCHEDULE,
-    FREE_MODEL_PROVIDERS,
-    NO_AUTH_PROVIDERS,
-    OPENAI_COMPATIBLE_PROVIDER_DEFINITIONS,
-    PROVIDER_DEFINITIONS,
-    SAFE_TOOLSETS,
-    SUPPORTED_PROVIDERS,
-)
-from .cron import CronServiceError
+from .base import ServiceError, iso
 from .helpers import cached_method
 from .storage_budget import require_storage_growth
-from .workspace_preview import WorkspacePreview, WorkspacePreviewError
-from .workspace_upload import WorkspaceUploadError
 
 AGENT_ACTIVITY_KANBAN_TTL_SECONDS = 10.0
+_BRAIN_INTEGRATIONS_SKILL_ROOT = (
+    Path(__file__).resolve().parent.parent / "assets" / "skills" / BRAIN_INTEGRATIONS_SKILL_ID
+)
 
 
 class AgentsServiceMixin:
@@ -129,7 +123,7 @@ class AgentsServiceMixin:
         }
 
     async def ensure_default_agent(self) -> dict[str, Any]:
-        """Expose and repair the root Hermes profile as Big Brother."""
+        """Expose and repair the root Hermes profile as Brain."""
         profile = self.config.root_profile
         profile.mkdir(parents=True, exist_ok=True)
         workspace = profile / "workspace"
@@ -145,29 +139,29 @@ class AgentsServiceMixin:
                 metadata = {}
         next_metadata = {
             **metadata,
-            "name": BIG_BROTHER_AGENT_ID,
+            "name": BRAIN_AGENT_ID,
             "profile_name": "default",
-            "display_name": BIG_BROTHER_DISPLAY_NAME,
-            "title": BIG_BROTHER_DISPLAY_NAME,
-            "description": BIG_BROTHER_DESCRIPTION,
+            "display_name": BRAIN_DISPLAY_NAME,
+            "title": BRAIN_DISPLAY_NAME,
+            "description": BRAIN_DESCRIPTION,
         }
         if next_metadata != metadata:
             next_metadata["updated_at"] = time.time()
             self.repository.atomic_json(metadata_path, next_metadata)
 
-        self.agents.migrate_legacy_big_brother_profile()
-        self._migrate_big_brother_skill_category(profile)
-        self._ensure_big_brother_toolsets(profile)
+        self.agents.migrate_legacy_brain_profile()
+        self._migrate_brain_skill_category(profile)
+        self._ensure_brain_toolsets(profile)
         bundled_skill_path = (
             Path(__file__).resolve().parent.parent
             / "assets"
             / "skills"
-            / BIG_BROTHER_SKILL_ID
+            / BRAIN_SKILL_ID
             / "SKILL.md"
         )
         bundled_skill = bundled_skill_path.read_text(encoding="utf-8")
         installed_skill_path = (
-            profile / "skills" / BIG_BROTHER_SKILL_CATEGORY / BIG_BROTHER_SKILL_ID / "SKILL.md"
+            profile / "skills" / BRAIN_SKILL_CATEGORY / BRAIN_SKILL_ID / "SKILL.md"
         )
         installed_skill = (
             installed_skill_path.read_text(encoding="utf-8")
@@ -177,8 +171,8 @@ class AgentsServiceMixin:
         if installed_skill != bundled_skill:
             await self.config.install_skill(
                 {
-                    "skill_id": BIG_BROTHER_SKILL_ID,
-                    "category": BIG_BROTHER_SKILL_CATEGORY,
+                    "skill_id": BRAIN_SKILL_ID,
+                    "category": BRAIN_SKILL_CATEGORY,
                     "content": bundled_skill,
                     "enable": True,
                 }
@@ -187,28 +181,44 @@ class AgentsServiceMixin:
             (
                 item.get("enabled", True)
                 for item in self.config.list_skills()["skills"]
-                if item.get("skill_id") == BIG_BROTHER_SKILL_ID
+                if item.get("skill_id") == BRAIN_SKILL_ID
             ),
             True,
         ):
             self.config.set_skill_enabled(
-                BIG_BROTHER_SKILL_ID,
+                BRAIN_SKILL_ID,
                 {"enabled": True},
             )
+        try:
+            self._sync_brain_skill_bundle(
+                profile,
+                _BRAIN_INTEGRATIONS_SKILL_ROOT,
+                BRAIN_INTEGRATIONS_SKILL_ID,
+            )
+        except OSError:
+            logging.getLogger(__name__).warning("Brain integrations skill sync failed")
         self.agents.update_profile_registry(
-            BIG_BROTHER_AGENT_ID,
-            display_name=BIG_BROTHER_DISPLAY_NAME,
-            description=BIG_BROTHER_DESCRIPTION,
+            BRAIN_AGENT_ID,
+            display_name=BRAIN_DISPLAY_NAME,
+            description=BRAIN_DESCRIPTION,
         )
         self._cache.invalidate("agents")
-        return self.get_agent(BIG_BROTHER_AGENT_ID)
+        return self.get_agent(BRAIN_AGENT_ID)
 
-    def _migrate_big_brother_skill_category(self, profile: Path) -> None:
-        """Move the former root-level bundled skill out of profile inheritance."""
-        destination = profile / "skills" / BIG_BROTHER_SKILL_CATEGORY / BIG_BROTHER_SKILL_ID
+    def _migrate_brain_skill_category(self, profile: Path) -> None:
+        """Move former control-skill installs out of profile inheritance.
+
+        A root-level or ``custom`` copy of the current skill moves into the
+        Brain-only category. Installs that still use the former
+        ``big-brother-control`` ID and integrations guidance in the former
+        category are archived before the current bundles are installed. The
+        emptied former category is removed, so repeated calls are no-ops.
+        """
+        skills = profile / "skills"
+        destination = skills / BRAIN_SKILL_CATEGORY / BRAIN_SKILL_ID
         for legacy in (
-            profile / "skills" / BIG_BROTHER_SKILL_ID,
-            profile / "skills" / CUSTOM_SKILL_CATEGORY / BIG_BROTHER_SKILL_ID,
+            skills / BRAIN_SKILL_ID,
+            skills / CUSTOM_SKILL_CATEGORY / BRAIN_SKILL_ID,
         ):
             if not legacy.is_dir():
                 continue
@@ -216,16 +226,66 @@ class AgentsServiceMixin:
             if not destination.exists():
                 os.replace(legacy, destination)
                 continue
-            archive = (
-                profile
-                / "snapshots"
-                / "migrations"
-                / f"legacy-{BIG_BROTHER_SKILL_ID}-{time.time_ns()}"
-            )
-            archive.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(legacy, archive)
+            self._archive_legacy_brain_skill(profile, legacy)
+        for legacy in (
+            skills / LEGACY_BRAIN_SKILL_ID,
+            skills / CUSTOM_SKILL_CATEGORY / LEGACY_BRAIN_SKILL_ID,
+            skills / LEGACY_BRAIN_SKILL_CATEGORY / LEGACY_BRAIN_SKILL_ID,
+            skills / LEGACY_BRAIN_SKILL_CATEGORY / BRAIN_INTEGRATIONS_SKILL_ID,
+        ):
+            if legacy.is_dir() or legacy.is_symlink():
+                self._archive_legacy_brain_skill(profile, legacy)
+        try:
+            (skills / LEGACY_BRAIN_SKILL_CATEGORY).rmdir()
+        except OSError:
+            # Absent, or still holding unexpected content that is not ours to drop.
+            pass
 
-    def _ensure_big_brother_toolsets(self, profile: Path) -> None:
+    @staticmethod
+    def _archive_legacy_brain_skill(profile: Path, legacy: Path) -> None:
+        archive = profile / "snapshots" / "migrations" / f"legacy-{legacy.name}-{time.time_ns()}"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(legacy, archive)
+
+    @staticmethod
+    def _packaged_skill_bundle(root: Path) -> dict[str, bytes]:
+        if not root.is_dir():
+            return {}
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file() and not path.is_symlink()
+        }
+
+    def _sync_brain_skill_bundle(self, profile: Path, root: Path, skill_id: str) -> bool:
+        """Keep one packaged multi-file skill identical to its installed copy."""
+        packaged = self._packaged_skill_bundle(root)
+        if not packaged:
+            return False
+        skill_dir = profile / "skills" / BRAIN_SKILL_CATEGORY / skill_id
+        current = profile
+        for part in ("skills", BRAIN_SKILL_CATEGORY, skill_id):
+            current = current / part
+            if current.is_symlink():
+                raise OSError("bundled skill path is a symlink")
+        changed = False
+        for relative, payload in packaged.items():
+            try:
+                installed = (skill_dir / relative).read_bytes()
+            except OSError:
+                changed = True
+                break
+            if installed != payload:
+                changed = True
+                break
+        if changed:
+            for relative, payload in packaged.items():
+                self.repository.atomic_write(skill_dir / relative, payload)
+        if skill_id in self.agents._disabled_skills(self.agents._read_config(profile)):
+            self.agents._set_skill_enabled(profile, skill_id, True)
+        return changed
+
+    def _ensure_brain_toolsets(self, profile: Path) -> None:
         """Repair required capabilities without removing user-added toolsets."""
         path = profile / "config.yaml"
         try:
@@ -234,7 +294,7 @@ class AgentsServiceMixin:
             config = {}
         except (OSError, yaml.YAMLError) as exc:
             raise ServiceError(
-                "Big Brother profile config is unreadable",
+                "Brain profile config is unreadable",
                 status=500,
                 code="invalid_system_profile",
             ) from exc
@@ -257,8 +317,8 @@ class AgentsServiceMixin:
         api_server = platforms.get("api_server")
         if not isinstance(api_server, list):
             api_server = []
-        next_api_server = [item for item in api_server if item != LEGACY_BIG_BROTHER_TOOLSET]
-        for toolset in BIG_BROTHER_NATIVE_TOOLSETS:
+        next_api_server = [item for item in api_server if item != LEGACY_BRAIN_TOOLSET]
+        for toolset in BRAIN_NATIVE_TOOLSETS:
             if toolset not in next_api_server:
                 next_api_server.append(toolset)
         if next_api_server != api_server:
@@ -282,15 +342,15 @@ class AgentsServiceMixin:
             plugins["enabled"] = [*enabled_plugins, "xnobrain-runtime-updates"]
             changed = True
 
-        if not bool(xnobrain_config.get(BIG_BROTHER_MODEL_DEFAULT_MARKER)):
+        if not bool(xnobrain_config.get(BRAIN_MODEL_DEFAULT_MARKER)):
             model = config.get("model")
             if not isinstance(model, dict):
                 model = {}
                 config["model"] = model
-            model["default"] = DEFAULT_PROFILE_MODEL
-            xnobrain_config[BIG_BROTHER_MODEL_DEFAULT_MARKER] = True
+            model.setdefault("default", DEFAULT_PROFILE_MODEL)
+            xnobrain_config[BRAIN_MODEL_DEFAULT_MARKER] = True
             changed = True
-        if not bool(xnobrain_config.get(BIG_BROTHER_APPROVAL_DEFAULT_MARKER)):
+        if not bool(xnobrain_config.get(BRAIN_APPROVAL_DEFAULT_MARKER)):
             approvals = config.get("approvals")
             if not isinstance(approvals, dict):
                 approvals = {}
@@ -302,7 +362,7 @@ class AgentsServiceMixin:
                     section = {}
                     config[subsystem] = section
                 section["write_approval"] = False
-            xnobrain_config[BIG_BROTHER_APPROVAL_DEFAULT_MARKER] = True
+            xnobrain_config[BRAIN_APPROVAL_DEFAULT_MARKER] = True
             changed = True
 
         if changed:
@@ -358,13 +418,28 @@ class AgentsServiceMixin:
                         "agent ownership is unavailable", status=403, code="permission_denied"
                     )
         raw, status = self.agents.create_agent(payload)
-        if status == 201 and getattr(trusted_context, "subject", ""):
-            from ..services.portability import PortabilityService
+        if status == 201:
+            created_profile = self.repository.profile_path(raw["name"])
+            metadata_path = created_profile / "agent.json"
+            with self.repository._lock:
+                meta = {}
+                if metadata_path.is_file():
+                    try:
+                        loaded_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_meta, Mapping):
+                            meta = dict(loaded_meta)
+                    except (OSError, json.JSONDecodeError):
+                        meta = {}
+                if not meta.get("profile_instance_id"):
+                    meta["profile_instance_id"] = uuid.uuid4().hex
+                    self.repository.atomic_json(metadata_path, meta)
+            if getattr(trusted_context, "subject", ""):
+                from ..services.portability import PortabilityService
 
-            self.repository.atomic_json(
-                self.repository.profile_path(raw["name"]) / ".community-profile-owner.json",
-                PortabilityService.owner_record(trusted_context),
-            )
+                self.repository.atomic_json(
+                    created_profile / ".community-profile-owner.json",
+                    PortabilityService.owner_record(trusted_context),
+                )
         self._cache.invalidate("agents")
         return self._agent_dto(raw)
 
@@ -374,18 +449,19 @@ class AgentsServiceMixin:
             include_soul=True,
         )
 
-    @staticmethod
-    def _is_big_brother(agent_id: str) -> bool:
-        return str(agent_id or "").strip().casefold() in {
-            BIG_BROTHER_AGENT_ID,
-            BIG_BROTHER_DISPLAY_NAME.casefold(),
-            "brain",
-            "big brother",
-            "default",
-        }
+    def _is_brain(self, agent_id: str) -> bool:
+        name = str(agent_id or "").strip()
+        folded = name.casefold()
+        if folded in BRAIN_AGENT_ALIASES:
+            return True
+        if folded != BRAIN_NAME_ALIAS:
+            return False
+        # A named profile that already owns the ID keeps it.
+        profiles_root = getattr(self.repository, "profiles_root", None)
+        return profiles_root is None or not os.path.lexists(Path(profiles_root) / name)
 
     def _agent_profile_path(self, agent_id: str) -> Path:
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             return self.config.root_profile
         return self.repository.profile_path(agent_id)
 
@@ -396,7 +472,7 @@ class AgentsServiceMixin:
         target: str,
         content: bytes,
     ) -> dict[str, Any]:
-        if not self._is_big_brother(agent_id):
+        if not self._is_brain(agent_id):
             return self.repository.snapshot(agent_id, kind, target, content)
         digest = hashlib.sha256(content).hexdigest()
         snapshot_id = f"{time.time_ns()}-{digest[:12]}"
@@ -418,35 +494,182 @@ class AgentsServiceMixin:
             "created_at": time.time(),
         }
 
+    def _validate_agent_config_patch(self, config_body: Mapping[str, Any]) -> dict[str, Any]:
+        translated = dict(config_body)
+        if "reasoning_effort" in translated:
+            translated["effort"] = translated.pop("reasoning_effort")
+        if translated.get("effort") == "ultra":
+            raise ServiceError(
+                "ultra reasoning is unavailable",
+                status=422,
+                code="unsupported_reasoning_effort",
+            )
+        return translated
+
     def update_agent_metadata(self, agent_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        profile = self._agent_profile_path(agent_id)
-        metadata_path = profile / "agent.json"
-        current = {}
-        if metadata_path.is_file():
-            current = json.loads(metadata_path.read_text(encoding="utf-8"))
-        for key in ("display_name", "title", "description"):
-            if key in body:
-                current[key] = str(body[key] or "").strip()
-        if "display_name" in body:
-            current["title"] = current["display_name"]
-        elif "title" in body:
-            current["display_name"] = current["title"]
-        current["updated_at"] = time.time()
-        self.repository.atomic_json(metadata_path, current)
-        self.agents.update_profile_registry(
-            agent_id,
-            display_name=str(current.get("display_name") or current.get("title") or ""),
-            description=str(current.get("description") or ""),
+        from contextlib import nullcontext
+
+        from ..repositories.custom_page_locks import lifecycle_gate
+
+        config_patch = body.get("config")
+        if config_patch is not None:
+            if not isinstance(config_patch, Mapping):
+                raise ServiceError(
+                    "config must be an object",
+                    status=422,
+                    code="invalid_agent_config",
+                )
+            self._validate_agent_config_patch(config_patch)
+
+        gate = (
+            nullcontext()
+            if self._is_brain(agent_id)
+            else lifecycle_gate(self.repository.data_dir, agent_id)
         )
-        self._cache.invalidate("agents")
-        return self.get_agent(agent_id)
+        with gate:
+            profile = self._agent_profile_path(agent_id)
+            if profile.is_symlink() or not profile.is_dir():
+                raise StoreError("agent not found", status=404, code="not_found")
+            metadata_path = profile / "agent.json"
+            instructions_path = profile / "workspace" / "AGENTS.md"
+            soul_path = profile / "SOUL.md"
+            config_path = profile / "config.yaml"
+
+            with self.repository._lock:
+                current: dict[str, Any] = {}
+                if metadata_path.is_file():
+                    current = json.loads(metadata_path.read_text(encoding="utf-8"))
+                current_revision = max(1, int(current.get("revision") or 1))
+                expected_rev = body.get("expected_revision")
+                if expected_rev is None:
+                    expected_rev = body.get("revision")
+                if expected_rev is not None:
+                    if int(expected_rev) != current_revision:
+                        raise ServiceError(
+                            "agent revision conflict",
+                            status=409,
+                            code="agent_revision_conflict",
+                        )
+
+                backups: dict[Path, bytes | None] = {
+                    path: (path.read_bytes() if path.is_file() else None)
+                    for path in (metadata_path, instructions_path, soul_path, config_path)
+                }
+                next_meta = dict(current)
+                if "name" in body and body["name"] is not None and body.get("display_name") is None:
+                    next_meta["display_name"] = str(body["name"] or "").strip()
+                    next_meta["title"] = next_meta["display_name"]
+                for key in ("display_name", "title", "description"):
+                    if key in body and body[key] is not None:
+                        next_meta[key] = str(body[key] or "").strip()
+                if "display_name" in body and body["display_name"] is not None:
+                    next_meta["title"] = next_meta["display_name"]
+                elif "title" in body and body["title"] is not None:
+                    next_meta["display_name"] = next_meta["title"]
+                prev_test_status = str(next_meta.get("test_status") or "untested")
+                next_meta["revision"] = current_revision + 1
+                next_meta["test_status"] = (
+                    "stale" if prev_test_status in {"passed", "failed", "running"} else "untested"
+                )
+                next_meta["updated_at"] = time.time()
+
+                try:
+                    # Apply config first so invalid config keys/values fail before any
+                    # other profile file is mutated, and rollback all files on any error.
+                    if isinstance(config_patch, Mapping) and config_patch:
+                        self.update_agent_config(agent_id, config_patch)
+                    if "instructions" in body and body["instructions"] is not None:
+                        workspace = profile / "workspace"
+                        workspace.mkdir(parents=True, exist_ok=True)
+                        if backups[instructions_path] is not None:
+                            self._snapshot_agent(
+                                agent_id,
+                                "memory",
+                                "agents-instructions",
+                                backups[instructions_path],
+                            )
+                        self.repository.atomic_write(
+                            instructions_path,
+                            str(body["instructions"]).encode("utf-8"),
+                            mode=0o640,
+                        )
+                    if "soul" in body and body["soul"] is not None:
+                        if backups[soul_path] is not None:
+                            self._snapshot_agent(agent_id, "memory", "soul", backups[soul_path])
+                        self.repository.atomic_write(
+                            soul_path,
+                            str(body["soul"]).encode("utf-8"),
+                            mode=0o640,
+                        )
+                    self.repository.atomic_json(metadata_path, next_meta)
+                except Exception:
+                    for path, original_bytes in backups.items():
+                        try:
+                            if original_bytes is None:
+                                if path.exists() and not path.is_symlink():
+                                    path.unlink()
+                            else:
+                                path.parent.mkdir(parents=True, exist_ok=True)
+                                self.repository.atomic_write(path, original_bytes, mode=0o640)
+                        except OSError:
+                            logging.getLogger(__name__).warning(
+                                "Failed to restore profile file during metadata rollback"
+                            )
+                    self._cache.invalidate("agents")
+                    raise
+                current = next_meta
+            self.agents.update_profile_registry(
+                agent_id,
+                display_name=str(current.get("display_name") or current.get("title") or ""),
+                description=str(current.get("description") or ""),
+            )
+            self._cache.invalidate("agents")
+            detail = self.get_agent(agent_id)
+            return {
+                **detail,
+                "agent_id": detail["id"],
+                "name": detail["display_name"],
+                "updated_at": iso(),
+            }
+
+    def verify_agent_revision(
+        self,
+        agent_id: str,
+        expected_revision: int | None,
+    ) -> None:
+        if expected_revision is None:
+            return
+        raw_profile = self.repository.profiles_root / self.repository._id(agent_id)
+        profile = self.repository.profile_path(agent_id)
+        if raw_profile.is_symlink() or not profile.is_dir():
+            raise StoreError("agent not found", status=404, code="not_found")
+        metadata_path = profile / "agent.json"
+        current_meta: dict[str, Any] = {}
+        if metadata_path.is_file():
+            try:
+                loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    current_meta = dict(loaded)
+            except (OSError, json.JSONDecodeError):
+                current_meta = {}
+        current_revision = max(1, int(current_meta.get("revision") or 1))
+        if current_revision != int(expected_revision):
+            raise ServiceError(
+                "agent revision conflict",
+                status=409,
+                code="agent_revision_conflict",
+            )
 
     def delete_agent(
-        self, agent_id: str, *, retained_page_owner: str | None = None
+        self,
+        agent_id: str,
+        *,
+        retained_page_owner: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             raise ServiceError(
-                "Big Brother is a protected system profile",
+                "Brain is a protected system profile",
                 status=409,
                 code="protected_agent",
             )
@@ -467,6 +690,23 @@ class AgentsServiceMixin:
             profile = self.repository.profile_path(agent_id)
             if raw_profile.is_symlink() or not profile.is_dir():
                 raise StoreError("agent not found", status=404, code="not_found")
+            if expected_revision is not None:
+                metadata_path = profile / "agent.json"
+                current_meta: dict[str, Any] = {}
+                if metadata_path.is_file():
+                    try:
+                        loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            current_meta = dict(loaded)
+                    except (OSError, json.JSONDecodeError):
+                        current_meta = {}
+                current_revision = max(1, int(current_meta.get("revision") or 1))
+                if current_revision != int(expected_revision):
+                    raise ServiceError(
+                        "agent revision conflict",
+                        status=409,
+                        code="agent_revision_conflict",
+                    )
             app = pages.directory(agent_id)
             # Damaged files/backups still require deliberate resolution.
             if app.exists() and any(app.iterdir()):
@@ -483,6 +723,14 @@ class AgentsServiceMixin:
                             status=409,
                             code="custom_page_archive_required",
                         )
+            try:
+                from ..integrations.extension_engine import mcp_disconnect
+
+                mcp_disconnect(profile)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "MCP sessions were not stopped for a deleted agent"
+                )
             deleted_tasks = self.kanban.delete_assignee_tasks(agent_id)
             self.repository.hard_delete_profile(agent_id)
             projects = getattr(self, "agent_projects", None)
@@ -497,6 +745,7 @@ class AgentsServiceMixin:
             self._cache.invalidate("agents")
             return {
                 "deleted": True,
+                "agent_id": agent_id,
                 "recoverable": False,
                 "kanban_tasks_deleted": deleted_tasks,
             }
@@ -531,7 +780,7 @@ class AgentsServiceMixin:
                 status=422,
                 code="unsupported_reasoning_effort",
             )
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             checkpoint_value = translated.pop("checkpoints_enabled", None)
             if translated:
                 self.config.update_config(translated)
@@ -550,7 +799,7 @@ class AgentsServiceMixin:
         return result
 
     def list_skills(self, agent_id: str) -> list[dict[str, Any]]:
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             return self.config.list_skills()["skills"]
         return self.agents.list_skills(agent_id)["skills"]
 
@@ -563,16 +812,14 @@ class AgentsServiceMixin:
         return [
             item
             for item in skills
-            if str(item.get("skill_id") or "") != BIG_BROTHER_SKILL_ID
-            and Path(str(item.get("relative_path") or "")).parts[:1]
-            != (BIG_BROTHER_SKILL_CATEGORY,)
+            if not is_brain_skill(item.get("skill_id"), item.get("relative_path"))
         ]
 
     @staticmethod
     def _reject_control_skill(skill_id: str) -> None:
-        if str(skill_id).strip() == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(skill_id):
             raise ServiceError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 status=403,
                 code="protected_skill",
             )
@@ -582,9 +829,7 @@ class AgentsServiceMixin:
         agents = await self.list_agents_async()
         agent_ids = [str(item.get("id") or "").strip() for item in agents]
         agent_ids = [agent_id for agent_id in agent_ids if agent_id]
-        profile_agent_ids = [
-            agent_id for agent_id in agent_ids if not self._is_big_brother(agent_id)
-        ]
+        profile_agent_ids = [agent_id for agent_id in agent_ids if not self._is_brain(agent_id)]
         concurrency = asyncio.Semaphore(8)
 
         async def agent_skills(agent_id: str) -> tuple[str, list[dict[str, Any]]]:
@@ -600,7 +845,7 @@ class AgentsServiceMixin:
         root_skills = root_payload["skills"]
         skills_by_agent = dict(agent_results)
         for agent_id in agent_ids:
-            if self._is_big_brother(agent_id):
+            if self._is_brain(agent_id):
                 skills_by_agent[agent_id] = root_skills
         return {
             "skills": self._default_skills(root_skills),
@@ -657,9 +902,7 @@ class AgentsServiceMixin:
             raise ServiceError("select at least one agent", status=422, code="invalid_agent_ids")
         known = {str(item.get("id") or "").strip() for item in await self.list_agents_async()}
         invalid = [
-            agent_id
-            for agent_id in agent_ids
-            if agent_id not in known or self._is_big_brother(agent_id)
+            agent_id for agent_id in agent_ids if agent_id not in known or self._is_brain(agent_id)
         ]
         if invalid:
             raise ServiceError(
@@ -693,7 +936,7 @@ class AgentsServiceMixin:
     async def install_skill(self, agent_id: str, body: Mapping[str, Any]) -> list[dict[str, Any]]:
         install_body = dict(body)
         requested_id = str(install_body.get("skill_id") or install_body.get("name") or "").strip()
-        if not self._is_big_brother(agent_id):
+        if not self._is_brain(agent_id):
             self._reject_control_skill(requested_id)
         has_payload = "content" in install_body or bool(
             str(install_body.get("source") or "").strip()
@@ -714,7 +957,7 @@ class AgentsServiceMixin:
                     status=404,
                     code="skill_not_found",
                 )
-            if self._is_big_brother(agent_id):
+            if self._is_brain(agent_id):
                 return self.config.set_skill_enabled(
                     skill_id,
                     {"enabled": False},
@@ -729,7 +972,7 @@ class AgentsServiceMixin:
                     code="invalid_skill",
                 ) from exc
 
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             return (
                 await self.config.install_skill(
                     {
@@ -760,7 +1003,7 @@ class AgentsServiceMixin:
     def set_skill_enabled(
         self, agent_id: str, skill_id: str, body: Mapping[str, Any]
     ) -> list[dict[str, Any]]:
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             return self.config.set_skill_enabled(skill_id, body)["skills"]
         self._reject_control_skill(skill_id)
         profile = self.repository.profile_path(agent_id)
@@ -778,7 +1021,7 @@ class AgentsServiceMixin:
         return self.agents.set_skill_enabled(agent_id, skill_id, body)["skills"]
 
     def remove_skill(self, agent_id: str, skill_id: str) -> list[dict[str, Any]]:
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             return self.config.delete_skill(skill_id)["skills"]
         self._reject_control_skill(skill_id)
         path = self.repository.profile_path(agent_id) / "skills" / skill_id / "SKILL.md"
@@ -796,15 +1039,39 @@ class AgentsServiceMixin:
         return result
 
     def list_snapshots(self, agent_id: str, kind: str | None = None) -> list[dict[str, Any]]:
-        if self._is_big_brother(agent_id):
+        if self._is_brain(agent_id):
             return self._list_root_snapshots(kind)
         return self.repository.list_snapshots(agent_id, kind)
 
+    @staticmethod
+    def _restore_config(profile: Path, payload: bytes) -> bytes:
+        """Snapshots restore preferences, never MCP servers or catalog grants."""
+        from ..integrations.extension_policy import MANAGED_MCP_KEY, read_config
+
+        config = yaml.safe_load(payload)
+        if not isinstance(config, dict):
+            raise StoreError("invalid config snapshot", status=409, code="invalid_profile")
+        current = read_config(profile)
+        # Catalog lifecycle and MCP servers are never restored from snapshots;
+        # keep live entries and drop snapshot-only MCP entries without staging.
+        config.pop(MANAGED_MCP_KEY, None)
+        if MANAGED_MCP_KEY in current:
+            config[MANAGED_MCP_KEY] = copy.deepcopy(current[MANAGED_MCP_KEY])
+        config.pop("mcp_servers", None)
+        if "mcp_servers" in current:
+            config["mcp_servers"] = copy.deepcopy(current["mcp_servers"])
+        return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode()
+
     def restore_snapshot(self, agent_id: str, snapshot_id: str) -> dict[str, Any]:
-        if self._is_big_brother(agent_id):
-            result = self._restore_root_snapshot(snapshot_id)
-        else:
-            result = self.repository.restore_snapshot(agent_id, snapshot_id)
+        from ..repositories.custom_page_locks import lifecycle_gate
+
+        with lifecycle_gate(self.repository.data_dir, self.agents._agent_name(agent_id)):
+            if self._is_brain(agent_id):
+                result = self._restore_root_snapshot(snapshot_id)
+            else:
+                result = self.repository.restore_snapshot(
+                    agent_id, snapshot_id, prepare_config=self._restore_config
+                )
         self._cache.invalidate("agents")
         return result
 
@@ -830,7 +1097,7 @@ class AgentsServiceMixin:
             result.append(
                 {
                     "id": path.stem,
-                    "agent_id": BIG_BROTHER_AGENT_ID,
+                    "agent_id": BRAIN_AGENT_ID,
                     "kind": current_kind,
                     "target": target,
                     "hash": hashlib.sha256(payload).hexdigest(),
@@ -856,7 +1123,24 @@ class AgentsServiceMixin:
         else:
             skill_relative = Path(*relative.parts[2:-1])
             destination = self.config.root_profile / "skills" / skill_relative / "SKILL.md"
-        self.repository.atomic_write(destination, source.read_bytes(), mode=0o640)
+        payload = source.read_bytes()
+        if item["kind"] == "config":
+            from ..integrations.extension_policy import update_config
+
+            def _apply_restored(_current: dict[str, Any]) -> dict[str, Any]:
+                restored_bytes = self._restore_config(self.config.root_profile, payload)
+                restored = yaml.safe_load(restored_bytes)
+                return restored if isinstance(restored, dict) else {}
+
+            update_config(
+                self.config.root_profile,
+                _apply_restored,
+                preserve_mcp=True,
+                normalize_router=False,
+                mode=0o640,
+            )
+        else:
+            self.repository.atomic_write(destination, payload, mode=0o640)
         return item
 
     @staticmethod
@@ -876,7 +1160,7 @@ class AgentsServiceMixin:
             "description": str(metadata.get("description") or ""),
         }
         public_config = {
-            "model": str(config.get("model") or "auto"),
+            "model": str(config.get("model") or ""),
             "reasoning_effort": str(config.get("effort") or "medium"),
             "approval_mode": str(config.get("approval_mode") or "off"),
             "skills_write_approval": bool(config.get("skills_write_approval", False)),
@@ -887,6 +1171,15 @@ class AgentsServiceMixin:
         selected_provider = str(config.get("provider") or "").strip()
         if selected_provider and selected_provider != "xnobrain":
             public_config["provider"] = selected_provider
+        raw_source_draft_rev = metadata.get("source_draft_revision")
+        source_draft_revision: int | None = None
+        if raw_source_draft_rev is not None:
+            try:
+                parsed_rev = int(raw_source_draft_rev)
+                if parsed_rev > 0:
+                    source_draft_revision = parsed_rev
+            except (TypeError, ValueError):
+                source_draft_revision = None
         result = {
             "id": name,
             "name": display_name,
@@ -894,6 +1187,13 @@ class AgentsServiceMixin:
             "title": display_name,
             "description": str(metadata.get("description") or ""),
             "status": str(metadata.get("status") or "active"),
+            "revision": max(1, int(metadata.get("revision") or 1)),
+            "test_status": str(metadata.get("test_status") or "untested"),
+            "profile_instance_id": metadata.get("profile_instance_id"),
+            "source_draft_id": metadata.get("source_draft_id"),
+            "source_draft_revision": source_draft_revision,
+            "approved_digest": metadata.get("approved_digest"),
+            "snapshot_id": metadata.get("snapshot_id"),
             "workspace_path": str(item.get("workspace_path") or ""),
             "config": public_config,
             "created_at": metadata.get("created_at"),
@@ -902,4 +1202,14 @@ class AgentsServiceMixin:
         }
         if include_soul:
             result["soul"] = str(item.get("soul") or "")
+            instructions = str(item.get("instructions") or "")
+            workspace_path = str(item.get("workspace_path") or "").strip()
+            if not instructions and workspace_path:
+                agents_md = Path(workspace_path) / "AGENTS.md"
+                if agents_md.is_file():
+                    try:
+                        instructions = agents_md.read_text(encoding="utf-8")
+                    except OSError:
+                        instructions = ""
+            result["instructions"] = instructions
         return result

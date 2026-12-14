@@ -174,6 +174,82 @@ def read_source_identity_file(
     return _source_identity(value, expected_user_id, expected_tenant_id)
 
 
+def _service_source_identity(value: dict) -> WorkloadIdentity:
+    """Parse a version-1 source identity without an owner binding."""
+    version = value.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+        raise WorkloadIdentityError("identity_version_invalid")
+    workspace_id = _text(value.get("workspace_id"), "identity_malformed")
+    workload_id = str(value.get("workload_id") or "").strip()
+    user_id = str(value.get("user_id") or "").strip()
+    tenant_id = str(value.get("tenant_id") or "").strip()
+    token = _text(value.get("token"), "identity_malformed")
+    return WorkloadIdentity(
+        workspace_id=workspace_id,
+        workload_id=workload_id,
+        user_id=user_id,
+        tenant_id=tenant_id,
+        token=token,
+        kind="source",
+        token_fingerprint=_token_fingerprint(token),
+    )
+
+
+def resolve_service_identity(environ: dict[str, str] | None = None) -> WorkloadIdentity | None:
+    """Resolve the workspace service token without an owner binding.
+
+    Control resolves the workspace and organization from its own database for
+    workspace-scoped internal calls, so only the workspace token is needed.
+    Returns ``None`` when no workspace identity is configured and raises on an
+    incomplete managed environment.
+    """
+    env = os.environ if environ is None else environ
+    workspace_id = str(env.get("RUNTIME_WORKSPACE_ID") or "").strip()
+    workload_id = str(env.get("RUNTIME_WORKLOAD_ID") or "").strip()
+    workload_token = str(env.get("RUNTIME_WORKLOAD_TOKEN") or "").strip()
+    owner_tenant_id = str(env.get("RUNTIME_WORKSPACE_OWNER_TENANT_ID") or "").strip()
+
+    if workload_id or workload_token or owner_tenant_id:
+        if not workspace_id or not workload_id or not workload_token:
+            raise WorkloadIdentityError("managed_identity_partial")
+        return WorkloadIdentity(
+            workspace_id=_text(workspace_id, "managed_identity_malformed"),
+            workload_id=_text(workload_id, "managed_identity_malformed"),
+            user_id="",
+            tenant_id=owner_tenant_id,
+            token=_text(workload_token, "managed_identity_malformed"),
+            kind="managed",
+            token_fingerprint=_token_fingerprint(workload_token),
+        )
+
+    configured = str(env.get(IDENTITY_FILE_ENV) or "").strip()
+    if configured:
+        path = Path(configured)
+        if not path.is_absolute() or ".." in path.parts:
+            raise WorkloadIdentityError("identity_path_invalid")
+        value = _read_file(path)
+        if value is None:
+            raise WorkloadIdentityError("identity_unavailable")
+        return _service_source_identity(value)
+
+    value = _read_file(Path(DEFAULT_IDENTITY_PATH))
+    if value is not None:
+        return _service_source_identity(value)
+
+    legacy_token = str(env.get("RUNTIME_INTERNAL_SERVICE_TOKEN") or "").strip()
+    if not workspace_id or not legacy_token:
+        return None
+    return WorkloadIdentity(
+        workspace_id=_text(workspace_id, "legacy_identity_malformed"),
+        workload_id="",
+        user_id="",
+        tenant_id="",
+        token=_text(legacy_token, "legacy_identity_malformed"),
+        kind="legacy",
+        token_fingerprint=_token_fingerprint(legacy_token),
+    )
+
+
 def resolve_workload_identity(
     *,
     expected_user_id: str,

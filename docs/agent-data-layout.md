@@ -11,9 +11,9 @@ RUNTIME_HERMES_PROFILES_ROOT=/srv/xnobrain-data/profiles
 
 | Resource | Path |
 | --- | --- |
-| Big Brother profile | `/srv/xnobrain-data/root/` |
-| Big Brother deliverables and file API | `/srv/xnobrain-data/root/workspace/` |
-| Big Brother and common skill catalog | `/srv/xnobrain-data/root/skills/` |
+| Brain profile | `/srv/xnobrain-data/root/` |
+| Brain deliverables and file API | `/srv/xnobrain-data/root/workspace/` |
+| Brain and common skill catalog | `/srv/xnobrain-data/root/skills/` |
 | Named profile | `/srv/xnobrain-data/profiles/<agent-id>/` |
 | Named profile deliverables and file API | `/srv/xnobrain-data/profiles/<agent-id>/workspace/` |
 | Named profile skills | `/srv/xnobrain-data/profiles/<agent-id>/skills/` |
@@ -30,8 +30,8 @@ Docker development uses `RUNTIME_AGENT_DATA_ROOT=/opt/data/agent`:
 
 | Resource | Path relative to the configured root |
 | --- | --- |
-| Big Brother profile | `big-brother/` |
-| Big Brother deliverables and file API | `big-brother/workspace/` |
+| Brain profile | `big-brother/` |
+| Brain deliverables and file API | `big-brother/workspace/` |
 | Named profile | `<agent-id>/` |
 | Named profile deliverables and file API | `<agent-id>/workspace/` |
 | Creator's blueprint records | `<creator-id>/.xnobrain/agent-blueprints/` |
@@ -87,7 +87,7 @@ Prepare an offline cutover as follows:
    profile root while writers remain stopped; never replace a populated real
    directory blindly. Verify the startup linker accepts that layout.
 6. Restart the selected Runtime. Verify profile IDs and sidebar inventory,
-   conversations, skills and blueprint state. In a new and a resumed Big Brother
+   conversations, skills and blueprint state. In a new and a resumed Brain
    session, create a disposable deliverable and read it through the authenticated
    workspace file API. Verify named-profile isolation too.
 7. Keep the original backup until verification and rollback policy are satisfied.

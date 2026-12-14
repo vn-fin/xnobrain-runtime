@@ -260,13 +260,20 @@ class CustomPageService:
             fail("custom_page_invalid_pagination", 422)
         return self.repository.retained(owner, offset, limit)
 
-    def remove_agent(self, agent_id, body, trusted):
+    def remove_agent(
+        self,
+        agent_id,
+        body,
+        trusted,
+        *,
+        expected_agent_revision: int | None = None,
+    ):
         """Explicitly retain an archived app, then remove its writer profile."""
         self.require_mutation(storage_growth=False)
         owner = self.authority(agent_id, trusted, retained=True)
-        from ..defaults import BIG_BROTHER_AGENT_ID
+        from ..defaults import BRAIN_AGENT_ID
 
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             fail("protected_agent", 409)
         body = validated(PageLifecycle, body)
         if body["confirmation"] != f"REMOVE AGENT {agent_id}":
@@ -275,18 +282,35 @@ class CustomPageService:
             run.agent_id == agent_id for run in self.platform.conversation_runs._active.values()
         ):
             fail("custom_page_jobs_active")
+        verify_profile = (
+            (lambda: self.platform.verify_agent_revision(agent_id, expected_agent_revision))
+            if expected_agent_revision is not None
+            else None
+        )
         return self.repository.remove_agent(
             agent_id,
             owner,
             body["expected_revision"],
-            lambda: self.platform.delete_agent(agent_id, retained_page_owner=owner),
+            lambda: self.platform.delete_agent(
+                agent_id,
+                retained_page_owner=owner,
+                expected_revision=expected_agent_revision,
+            ),
+            verify_profile=verify_profile,
         )
 
     def removal_recovery(self, agent_id, trusted):
         owner = self.authority(agent_id, trusted, retained=True)
         return self.repository.removal_recovery(agent_id, owner)
 
-    def recover_removal(self, agent_id, body, trusted):
+    def recover_removal(
+        self,
+        agent_id,
+        body,
+        trusted,
+        *,
+        expected_agent_revision: int | None = None,
+    ):
         from ..models.custom_page import RecoverRemoval
 
         self.require_mutation(storage_growth=False)
@@ -303,12 +327,22 @@ class CustomPageService:
             self.platform.agents.sync_profiles_registry()
             self.platform._cache.invalidate("agents")
 
+        verify_profile = (
+            (lambda: self.platform.verify_agent_revision(agent_id, expected_agent_revision))
+            if expected_agent_revision is not None
+            else None
+        )
         return self.repository.recover_removal(
             agent_id,
             owner,
             selected,
-            lambda: self.platform.delete_agent(agent_id, retained_page_owner=owner),
+            lambda: self.platform.delete_agent(
+                agent_id,
+                retained_page_owner=owner,
+                expected_revision=expected_agent_revision,
+            ),
             finalize,
+            verify_profile=verify_profile,
         )
 
     def cancel(self, agent_id, revision, trusted):

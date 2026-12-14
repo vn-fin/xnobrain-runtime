@@ -491,6 +491,8 @@ class ExtensionOperationTests(unittest.TestCase):
         self.assertFalse(plugin.exists())
 
     def test_remove_drops_catalog_integration_connection_and_record(self):
+        from xnobrain.integrations import managed_mcp
+
         state = extension_policy.load_state(self.profile)
         state["mcp"]["aave"] = {"server_name": "xnobrain-aave", "enabled": True, "revision": 1}
         extension_policy.save_state(self.profile, state)
@@ -507,7 +509,45 @@ class ExtensionOperationTests(unittest.TestCase):
         disconnect.assert_called_once_with(self.profile, "xnobrain-aave")
         config = yaml.safe_load((self.profile / "config.yaml").read_text())
         self.assertEqual(list(config[extension_policy.MANAGED_MCP_KEY]), ["other"])
-        self.assertNotIn("aave", extension_policy.load_state(self.profile)["mcp"])
+        record = extension_policy.load_state(self.profile)["mcp"]["aave"]
+        self.assertEqual(record["state"], "removed")
+        self.assertFalse(record["enabled"])
+        self.assertFalse(record["auth_configured"])
+
+        # Excluded from inventory and effective MCP.
+        inventory = self.service.list_plugins("research", self.trusted)
+        self.assertEqual(inventory["mcp_servers"], [])
+        self.assertNotIn("aave", {item["id"] for item in inventory["plugins"]})
+        self.assertEqual(extension_engine.effective_mcp_servers(self.profile), {})
+
+        # Never revived by mirror recovery and never restarted by reconciliation.
+        extension_policy.atomic_json(
+            extension_policy.state_root(self.profile) / "mcp-recovery.json",
+            {
+                "catalog_id": "aave",
+                "server_name": "xnobrain-aave",
+                "config_digest": "abc",
+                "record": {
+                    "server_name": "xnobrain-aave",
+                    "state": "enabled",
+                    "enabled": True,
+                    "revision": 1,
+                },
+            },
+        )
+        self.service._recover_mcp_mirror(self.profile)
+        self.assertEqual(
+            extension_policy.load_state(self.profile)["mcp"]["aave"]["state"], "removed"
+        )
+        with patch.object(managed_mcp, "sync_profile_mcp") as sync_mcp:
+            extension_engine.refresh_profile_mcp(self.profile)
+        if sync_mcp.called:
+            _profile, _gen, catalog_servers, custom_servers, plugin_servers = (
+                sync_mcp.call_args.args
+            )
+            self.assertNotIn("xnobrain-aave", catalog_servers)
+            self.assertNotIn("xnobrain-aave", custom_servers)
+            self.assertNotIn("xnobrain-aave", plugin_servers)
 
     def test_remove_of_unknown_plugin_fails_instead_of_reporting_success(self):
         operation = self.queue("remove", plugin_id="missing")

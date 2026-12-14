@@ -16,7 +16,7 @@ LLM_ROUTER_PROVIDER = f"custom:{LLM_ROUTER_PROVIDER_KEY}"
 LLM_ROUTER_BASE_URL = os.environ.get("RUNTIME_LLM_ROUTER_URL", "").rstrip("/")
 LLM_ROUTER_API_BASE_URL = LLM_ROUTER_BASE_URL
 LLM_ROUTER_KEY_ENV = "RUNTIME_LLM_API_KEY"
-LLM_ROUTER_DEFAULT_MODEL = "auto"
+LLM_ROUTER_DEFAULT_MODEL = "default"
 OPENCODE_ZEN_ROUTER_ALIAS = "ocz"
 OPENCODE_ZEN_API_BASE_URL = "https://opencode.ai/zen/v1"
 
@@ -57,6 +57,34 @@ class LLMRouterAPIError(RuntimeError):
         self.status = status
 
 
+def inherits_model(value: Any) -> bool:
+    name = str(value or "").strip().lower()
+    return name in {"", "auto", "default"} or name.endswith("/auto")
+
+
+def brain_model(root: Path | None = None, *choices: Any, required: bool = True) -> str:
+    """Resolve legacy placeholders at execution time within this workspace."""
+    for value in choices:
+        if not inherits_model(value):
+            return route_llm_model(value)
+    import yaml
+
+    path = Path(root or os.environ.get("HERMES_ROOT_PROFILE") or Path.home() / ".hermes")
+    try:
+        config = yaml.safe_load((path / "config.yaml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        config = None
+    model = config.get("model") if isinstance(config, Mapping) else None
+    value = model.get("default") if isinstance(model, Mapping) else model
+    if not inherits_model(value):
+        return route_llm_model(value)
+    if required:
+        raise LLMRouterAPIError(
+            "Select a default Brain model", code="brain_model_required", status=409
+        )
+    return ""
+
+
 def route_llm_model(model: Any) -> str:
     model_id = str(model or "").strip()
     if not model_id.startswith("oc/"):
@@ -83,13 +111,10 @@ def normalize_llm_router_config(
         config["model"] = model_config
 
     selected_model = str(
-        model
-        or model_config.get("default")
-        or model_config.get("model")
-        or LLM_ROUTER_DEFAULT_MODEL
+        model or model_config.get("default") or model_config.get("model") or "default"
     ).strip()
-    if not selected_model:
-        selected_model = LLM_ROUTER_DEFAULT_MODEL
+    if inherits_model(selected_model):
+        selected_model = "default"
     selected_model = route_llm_model(selected_model)
 
     current_selection = str(model_config.get("selection_provider") or "").strip().lower()

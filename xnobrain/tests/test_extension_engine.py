@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -165,6 +166,50 @@ class ExtensionEngineTests(unittest.TestCase):
             self.assertEqual(engine.mcp_status(profile), [])
             engine.mcp_disconnect(profile, "xnobrain-context7")
 
+    def test_imported_catalog_record_without_declaration_reports_disabled(self):
+        from xnobrain.integrations import managed_mcp
+
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            save_state(
+                profile,
+                {
+                    "plugins": {},
+                    "hooks": {},
+                    "mcp": {
+                        "context7": {
+                            "server_name": "xnobrain-context7",
+                            "enabled": False,
+                            "auth_configured": False,
+                            "endpoint_mode": "static",
+                            "recipe_revision": 1,
+                            "revision": 1,
+                        }
+                    },
+                    "profile_generation": "a" * 32,
+                    "revision": 1,
+                },
+            )
+            with patch.object(managed_mcp, "profile_mcp_status", return_value={}):
+                rows = engine.mcp_status(profile)
+            self.assertEqual(
+                rows,
+                [
+                    {
+                        "catalog_id": "context7",
+                        "server_name": "xnobrain-context7",
+                        "enabled": False,
+                        "configured": False,
+                        "auth_configured": False,
+                        "revision": 1,
+                        "recipe_revision": 1,
+                        "connection_generation": 0,
+                        "connected": False,
+                        "status": "disabled",
+                    }
+                ],
+            )
+
     def test_control_proxy_probe_uses_managed_task_status(self):
         from xnobrain.integrations import managed_mcp
 
@@ -189,7 +234,7 @@ class ExtensionEngineTests(unittest.TestCase):
                 {
                     "plugins": {},
                     "hooks": {},
-                    "mcp": {},
+                    "mcp": {"docs": {"server_name": "xnobrain-docs"}},
                     "profile_generation": "a" * 32,
                     "revision": 1,
                 },
@@ -206,11 +251,68 @@ class ExtensionEngineTests(unittest.TestCase):
                 patch.object(engine, "_query") as query,
                 patch.object(engine, "public_https") as https,
             ):
-                result = engine.mcp_probe(profile, "xnobrain-docs")
+                result = engine.mcp_probe(profile, "docs")
             self.assertEqual(result, status["xnobrain-docs"])
             live.assert_called_once_with(profile, "a" * 32)
             query.assert_not_called()
             https.assert_not_called()
+
+    def test_catalog_probe_resolves_stale_record_name_to_live_server(self):
+        from xnobrain.integrations import managed_mcp
+
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            connection_id = "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"
+            (profile / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "xnobrain_managed_mcp_servers": {
+                            "xnobrain-notion": {
+                                "url": "http://control.internal/xnobrain/api/control/"
+                                f"internal/v1/mcp/{connection_id}",
+                                "xnobrain_connection_id": connection_id,
+                            }
+                        }
+                    }
+                )
+            )
+            save_state(
+                profile,
+                {
+                    "plugins": {},
+                    "hooks": {},
+                    # A record migrated from the old logical naming still stores
+                    # "notion" while the declaration and live task are canonical.
+                    "mcp": {"notion": {"server_name": "notion", "enabled": True}},
+                    "profile_generation": "a" * 32,
+                    "revision": 1,
+                },
+            )
+            scope = managed_mcp._profile_scope(profile)
+            task = SimpleNamespace(
+                session=object(),
+                _ready=SimpleNamespace(is_set=lambda: True),
+                _registered_tool_names=["mcp__notion__search", "mcp__notion__fetch"],
+                _connection_generation=1,
+            )
+            key = (scope, "a" * 32, "xnobrain-notion")
+            managed_mcp._MANAGED_TASKS[key] = task
+            try:
+                rows = engine.mcp_status(profile)
+                with patch.object(engine, "_query") as query:
+                    result = engine.mcp_probe(profile, "notion")
+            finally:
+                managed_mcp._MANAGED_TASKS.pop(key, None)
+            expected = {
+                "connected": True,
+                "status": "connected",
+                "tools_count": 2,
+                "generation": 1,
+            }
+            self.assertEqual(result, expected)
+            self.assertEqual(rows[0]["server_name"], "xnobrain-notion")
+            self.assertTrue(rows[0]["connected"])
+            query.assert_not_called()
 
     def test_refresh_routes_profile_mcp_servers_through_scoped_adapter(self):
         from xnobrain.integrations import managed_mcp
@@ -296,7 +398,19 @@ class ExtensionEngineTests(unittest.TestCase):
             (profile / "config.yaml").write_text(
                 yaml.safe_dump({MANAGED_MCP_KEY: {"xnobrain-xno-financial-statements": installed}})
             )
-            save_state(profile, {**load_state(profile), "profile_generation": "a" * 32})
+            save_state(
+                profile,
+                {
+                    **load_state(profile),
+                    "profile_generation": "a" * 32,
+                    "mcp": {
+                        "xno-financial-statements": {
+                            "server_name": "xnobrain-xno-financial-statements",
+                            "enabled": True,
+                        }
+                    },
+                },
+            )
             with (
                 patch.dict(
                     os.environ,
@@ -880,7 +994,7 @@ class ExtensionEngineTests(unittest.TestCase):
             )
             self.assertEqual(engine.scan_plugin(plugin)["scan"]["status"], "BLOCKED")
 
-    def test_cached_bytecode_is_included_in_hash_and_blocks_approval(self):
+    def test_cached_bytecode_is_hashed_and_never_survives_scan_or_approval(self):
         with tempfile.TemporaryDirectory() as root:
             plugin = self.plugin(self.profile(root))
             previous = tree_digest(plugin)
@@ -888,7 +1002,18 @@ class ExtensionEngineTests(unittest.TestCase):
             cache.mkdir()
             (cache / "__init__.cpython-311.pyc").write_bytes(b"binary-cache")
             self.assertNotEqual(tree_digest(plugin), previous)
-            self.assertEqual(engine.scan_plugin(plugin)["scan"]["status"], "BLOCKED")
+            # Source-backed generated caches are dropped before scanning, so the
+            # reviewed digest covers source only and no bytecode can execute.
+            engine.scan_plugin(plugin)
+            self.assertFalse(cache.exists())
+            self.assertEqual(tree_digest(plugin), previous)
+            # Bytecode without source fails closed instead of being dropped.
+            cache.mkdir()
+            (cache / "hidden.cpython-311.pyc").write_bytes(b"binary-cache")
+            with self.assertRaises(AgentAPIError) as error:
+                engine.scan_plugin(plugin)
+            self.assertEqual(error.exception.code, "plugin_unsafe")
+            self.assertTrue(cache.exists())
 
     def test_discovery_subprocess_does_not_inherit_service_credentials(self):
         with tempfile.TemporaryDirectory() as root:
@@ -905,6 +1030,23 @@ class ExtensionEngineTests(unittest.TestCase):
             self.assertNotIn("RUNTIME_INTERNAL_SERVICE_TOKEN", environment)
             self.assertEqual(environment["HOME"], str(profile))
             self.assertEqual(environment["HERMES_ACCEPT_HOOKS"], "0")
+
+    def test_discovery_subprocess_uses_import_entrypoint_not_dash_m(self):
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            result = SimpleNamespace(
+                returncode=0, communicate=lambda *args, **kwargs: ("XNOBRAIN_EXTENSION_JSON=[]", "")
+            )
+            with patch.object(engine.subprocess, "Popen", return_value=result) as run:
+                engine._query(profile, "tools")
+            argv = run.call_args.args[0]
+            self.assertEqual(
+                argv,
+                [sys.executable, *engine.EXTENSION_ENGINE_ARGV, "tools", str(profile)],
+            )
+            self.assertEqual(argv[1], "-c")
+            self.assertIn("_main()", argv[2])
+            self.assertNotIn("-m", argv)
 
     def test_auto_accept_config_cannot_bypass_native_hook_approval(self):
         with tempfile.TemporaryDirectory() as root:

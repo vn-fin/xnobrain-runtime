@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 from opentelemetry import trace
 
-from ..integrations.run_admission import BOOT_ID, AdmissionClient, admitted_root
+from ..integrations.run_admission import BOOT_ID, AdmissionClient, admitted_root, managed
 from ..repositories.base import StoreError
 from ..repositories.custom_page_locks import (
     ConversationLease,
@@ -56,6 +56,8 @@ class RunAdmissionService:
         for name in (
             "_agent_maker_principal",
             "_brain_workspace_principal",
+
+            "_channel_connect_principal",
             "_custom_page_principal",
         ):
             private.pop(name, None)
@@ -188,26 +190,48 @@ class RunAdmissionService:
         )
 
     @asynccontextmanager
-    async def admit_ephemeral(self, run_id: str, kind: str = "team"):
-        """Register, claim, and release an immediate admission for an ephemeral run."""
-        admission = await self.client.register(run_id, kind=kind, immediate=True)
-        if admission.get("state") != "offered":
-            with suppress(ServiceError):
-                await self.client.receipt(admission, "cancelled")
+    async def admit_ephemeral(self, run_id, kind="team"):
+        """Admit a short, non-durable run (a workflow test) for its lifetime only."""
+        if not managed():
+            yield None
+            return
+        try:
+            admission = await self.client.register(run_id, kind, immediate=True)
+            if admission["state"] == "offered":
+                admission = await self.client.claim(admission)
+        except (ServiceError, StoreError) as error:
+            logging.getLogger(__name__).warning(
+                "Ephemeral run admission rejected",
+                extra={
+                    "event": "run_admission_ephemeral_rejected",
+                    "run_id": run_id,
+                    "error": error.code,
+                    "http_status_code": error.status,
+                },
+            )
+            raise ServiceError(
+                "New tasks are temporarily unavailable; retry shortly",
+                status=503,
+                code="capacity_service_unavailable",
+            ) from None
+        if admission["state"] != "starting":
+            logging.getLogger(__name__).warning(
+                "Ephemeral run admission rejected",
+                extra={
+                    "event": "run_admission_ephemeral_rejected",
+                    "run_id": run_id,
+                    "error": admission.get("reason_code") or "capacity_" + str(admission["state"]),
+                },
+            )
+            if admission["state"] in {"offered", "waiting"}:
+                with suppress(ServiceError):
+                    await self.client.receipt(admission, "cancelled")
             raise ServiceError(
                 "New tasks are temporarily unavailable; retry shortly",
                 status=503,
                 code="capacity_service_unavailable",
             )
-        admission = await self.client.claim(admission)
-        if admission.get("state") != "starting":
-            with suppress(ServiceError):
-                await self.client.receipt(admission, "cancelled")
-            raise ServiceError(
-                "New tasks are temporarily unavailable; retry shortly",
-                status=503,
-                code="capacity_service_unavailable",
-            )
+        admission = {**admission, "runtime_boot": admission.get("runtime_boot") or BOOT_ID}
         final_state = "finished"
         try:
             with admitted_root(admission):
@@ -437,6 +461,31 @@ class RunAdmissionService:
                     "Layout task cancelled", status=403, code="ui_assistance_cancelled"
                 )
 
+    @staticmethod
+    def _dispatch_principals(record, trusted):
+        """Return host-owned principals that accompany one admitted run.
+
+        Control-verified identity never comes from the client payload. Personal
+        runs keep the agent maker and custom page scopes; an organization run
+        only receives the channel connect principal when Control signed this
+        exact agent as its channel manager.
+        """
+        principals = {}
+        if trusted is None:
+            return principals
+        ownership_kind = (record.get("ownership_context") or {}).get("owner_kind")
+        if ownership_kind == "personal":
+            principals["_custom_page_principal"] = trusted
+            if not record.get("ui_assistance") and record.get("custom_page_datasets") is None:
+                principals["_agent_maker_principal"] = trusted
+        elif (
+            ownership_kind == "organization"
+            and trusted.organization_id
+            and trusted.channel_manage_agent_id == record["agent_id"]
+        ):
+            principals["_channel_connect_principal"] = trusted
+        return principals
+
     async def _dispatch(self, row, record, offer):
         from .conversation_runs import _ActiveConversationRun
 
@@ -519,16 +568,7 @@ class RunAdmissionService:
                     and not payload.get("_room_isolated")
                 ):
                     payload["_brain_workspace_principal"] = trusted
-                if (
-                    trusted is not None
-                    and (record.get("ownership_context") or {}).get("owner_kind") == "personal"
-                ):
-                    payload["_custom_page_principal"] = trusted
-                    if (
-                        not record.get("ui_assistance")
-                        and record.get("custom_page_datasets") is None
-                    ):
-                        payload["_agent_maker_principal"] = trusted
+                payload.update(self._dispatch_principals(record, trusted))
                 capacity = {
                     **(record.get("capacity") or {}),
                     "state": "admitted",

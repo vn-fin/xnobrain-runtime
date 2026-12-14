@@ -22,7 +22,8 @@ from .runtime_build_identity import source_installed_identity
 from .runtime_data_volume import verify_volume
 from .runtime_update_storage import RuntimeUpdateStorage, RuntimeUpdateStorageError
 
-LOCK_VERIFICATION_METHODS = {
+VERIFICATION_METHODS = {
+    "verify-hermes-heartbeats": "hermes_heartbeats_v1",
     "verify-extension-locks": "extension_locks_v1",
     "verify-native-cache-lock": "native_cache_lock_v1",
 }
@@ -199,17 +200,65 @@ def restore_ready(request: dict, *, data_anchor: Path = Path("/srv/xnobrain-data
         return result
 
 
-def verify_extension_locks(request: dict, *, data_anchor: Path) -> dict:
+def _verify_lock_changes(storage, manifest, failed, action):
+    verification = storage.verify(manifest)
+    count = verification.get("extension_locks_added", 0)
+    changes = verification.get("changes", {})
+    cache_added = verification.get("native_package_cache_lock_added", False)
+    if action == "verify-native-cache-lock":
+        expected_locks = (
+            cache_added
+            and count == 1
+            and changes.get("log_appends") == 0
+            and changes.get("sqlite_equivalent") == 0
+            and failed.get("data_verification", {}).get("changes") == changes
+        )
+    else:
+        expected_locks = not cache_added and count in (1, 2)
+    if (
+        not verification["preserved"]
+        or not expected_locks
+        or failed.get("data_loss_accepted")
+        or changes.get("added") != count
+        or changes.get("removed") != 0
+        or changes.get("changed") != 0
+        or failed.get("manifest_digest") != verification["manifest_digest"]
+    ):
+        raise ValueError("original checkpoint failed extension lock verification")
+    return verification
+
+
+def _verify_heartbeat_changes(storage, manifest, failed):
+    # An old post-verify cannot identify these paths. Re-scan the immutable
+    # checkpoint under the durable gates with the source-only verifier.
+    changes = {"added": 0, "removed": 0, "changed": 0, "log_appends": 0, "sqlite_equivalent": 0}
+    if failed.get("data_verification", {}).get("changes") != {**changes, "changed": 3}:
+        raise ValueError("unexpected legacy heartbeat failure")
+    proof = storage.verify_source(manifest)
+    if not proof["preserved"] or proof.get("heartbeat_updates") != 3 or proof["changes"] != changes:
+        raise ValueError("original checkpoint failed heartbeat verification")
+    return proof
+
+
+def verify_legacy_checkpoint(request: dict, *, data_anchor: Path) -> dict:
     """Recheck the original v3 checkpoint under the running service's durable gates."""
     action = request.get("action", "verify-extension-locks")
-    method = LOCK_VERIFICATION_METHODS[action]
+    method = VERIFICATION_METHODS[action]
     paths, binding, journal = _context(request, data_anchor, stopped=False)
     checkpoint_id = request["checkpoint_id"]
     with update_operation(paths[0]), checkpoint_gate(paths[0]):
         operation, steps, existing = _fenced_checkpoint(journal, binding, checkpoint_id)
         last = steps.get("post_verify") or {}
-        original = steps.get("post_verify_before_lock_recovery")
+        heartbeat = action == "verify-hermes-heartbeats"
+        evidence_key = (
+            "post_verify_before_heartbeat_recovery"
+            if heartbeat
+            else "post_verify_before_lock_recovery"
+        )
+        original = steps.get(evidence_key)
         failed = original or last
+        if heartbeat and last.get("verified") is False:
+            failed = last
         ready = steps.get("readiness") or {}
         installed = source_installed_identity()
         if (
@@ -230,30 +279,14 @@ def verify_extension_locks(request: dict, *, data_anchor: Path) -> dict:
             )
         ):
             raise ValueError("missing fenced legacy verification evidence")
-        verification = RuntimeUpdateStorage(*paths).verify(existing["manifest"])
-        count = verification.get("extension_locks_added", 0)
-        changes = verification.get("changes", {})
-        cache_added = verification.get("native_package_cache_lock_added", False)
-        if action == "verify-native-cache-lock":
-            expected_locks = (
-                cache_added
-                and count == 1
-                and changes.get("log_appends") == 0
-                and changes.get("sqlite_equivalent") == 0
-                and failed.get("data_verification", {}).get("changes") == changes
-            )
+        storage = RuntimeUpdateStorage(*paths)
+        manifest = existing["manifest"]
+        if heartbeat:
+            if failed.get("data_loss_accepted"):
+                raise ValueError("heartbeat recovery requires intact data")
+            verification = _verify_heartbeat_changes(storage, manifest, failed)
         else:
-            expected_locks = not cache_added and count in (1, 2)
-        if (
-            not verification["preserved"]
-            or not expected_locks
-            or failed.get("data_loss_accepted")
-            or changes.get("added") != count
-            or changes.get("removed") != 0
-            or changes.get("changed") != 0
-            or failed.get("manifest_digest") != verification["manifest_digest"]
-        ):
-            raise ValueError("original checkpoint failed extension lock verification")
+            verification = _verify_lock_changes(storage, manifest, failed, action)
         result = {
             **binding,
             "checkpoint_id": checkpoint_id,
@@ -268,13 +301,20 @@ def verify_extension_locks(request: dict, *, data_anchor: Path) -> dict:
         # A lost reply can re-enter the helper directly, or the installed
         # Runtime can repeat its failed scan before the Gateway calls us again.
         if last.get("verified") is True:
-            if any(last.get(key) != value for key, value in result.items()):
-                raise ValueError("previous lock verification proof differs")
-            return last
-        if original and {**last, "verified_at": None} != {**original, "verified_at": None}:
+            if all(last.get(key) == value for key, value in result.items()):
+                return last
+            # Only the freshly scanned heartbeat digest may move between retries.
+            stable = result.keys() - {"manifest_digest", "data_verification"}
+            if not heartbeat or any(last.get(key) != result[key] for key in stable):
+                raise ValueError("previous offline verification proof differs")
+        elif (
+            not heartbeat
+            and original
+            and {**last, "verified_at": None} != {**original, "verified_at": None}
+        ):
             raise ValueError("original failed scan differs")
         result["verified_at"] = iso()
-        steps.setdefault("post_verify_before_lock_recovery", failed)
+        steps.setdefault(evidence_key, failed)
         steps["post_verify"] = result
         journal.save_operation({**operation, "steps": steps, "updated_at": iso()})
         return result
@@ -295,8 +335,8 @@ def main() -> None:
             print(checkpoint(request, data_anchor=data_anchor))
         elif action == "restore-ready":
             print(json.dumps(restore_ready(request, data_anchor=data_anchor)))
-        elif action in LOCK_VERIFICATION_METHODS:
-            print(json.dumps(verify_extension_locks(request, data_anchor=data_anchor)))
+        elif action in VERIFICATION_METHODS:
+            print(json.dumps(verify_legacy_checkpoint(request, data_anchor=data_anchor)))
         else:
             raise ValueError("unsupported offline action")
     except (

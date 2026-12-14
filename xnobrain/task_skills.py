@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 
-from .defaults import BIG_BROTHER_SKILL_ID
+from .defaults import is_brain_skill
 
 
 def task_skill_ids(skills: Iterable[str] | None) -> list[str]:
@@ -15,6 +15,6 @@ def task_skill_ids(skills: Iterable[str] | None) -> list[str]:
         dict.fromkeys(
             skill
             for value in skills or []
-            if (skill := str(value or "").strip()) and skill != BIG_BROTHER_SKILL_ID
+            if (skill := str(value or "").strip()) and not is_brain_skill(skill)
         )
     )

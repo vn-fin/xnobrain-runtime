@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..integrations.accounting_context import organization_inference
 from ..integrations.organization_team_executions import (
     OrganizationTeamExecutionClient,
@@ -65,7 +65,7 @@ class _ExecutionPlatform(TeamsServiceMixin):
         )
 
     def _enabled_team_skills(self, agent_id):
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             return super()._enabled_team_skills(agent_id)
         return []
 
@@ -80,7 +80,7 @@ class _ExecutionAgents:
         self.require_native_funding = False
 
     def list_skills(self, agent_id):
-        return self.local.list_skills(agent_id) if agent_id == BIG_BROTHER_AGENT_ID else {}
+        return self.local.list_skills(agent_id) if agent_id == BRAIN_AGENT_ID else {}
 
     def native_token(self, model):
         token = self.coordinator_tokens.get(model or self.native_default_model)
@@ -89,7 +89,7 @@ class _ExecutionAgents:
         return token
 
     async def chat(self, agent_id, request):
-        if agent_id == BIG_BROTHER_AGENT_ID:
+        if agent_id == BRAIN_AGENT_ID:
             request = {
                 key: value
                 for key, value in request.items()
@@ -153,12 +153,14 @@ class _ExecutionRun(TeamRunService):
 
     async def _room_chat(self, record, turn, agent_id, request, on_started):
         task = turn["input"].get("task") or ""
+        turn_attachments = list(turn.get("attachments") or [])
         context = room_prompt(
             task,
             turn["messages"],
             turn["pinned_message_ids"],
             turn.get("reply_to_message_id"),
             turn.get("artifact_ref"),
+            attachments=turn_attachments,
         )
         stage_prompt = request.get("message")
         if stage_prompt:
@@ -167,7 +169,7 @@ class _ExecutionRun(TeamRunService):
                 "utf-8", errors="ignore"
             )
         request = {**request, "message": context, "skills": []}
-        if agent_id != BIG_BROTHER_AGENT_ID:
+        if agent_id != BRAIN_AGENT_ID:
             if agent_id not in self.agents.members:
                 raise ServiceError(
                     "Room agent is outside the team", status=403, code="room_agent_not_runnable"
@@ -192,7 +194,7 @@ class _ExecutionRun(TeamRunService):
         may_use_files = (artifact_stage or shared_workspace) and "file" in (
             request.get("toolsets") or []
         )
-        if not may_use_files:
+        if not may_use_files and not turn_attachments:
             if source and (stage == "direct" or (stage == "synthesis" and is_revision(task))):
                 raise room_source_unavailable()
             return await self._local_room_agent(agent_id, request, on_started, authorize, token)
@@ -207,7 +209,31 @@ class _ExecutionRun(TeamRunService):
             outputs.mkdir(parents=True)
             message = request["message"]
             file_tools = None
-            if shared_workspace:
+            attachment_scope = {}
+            if turn_attachments:
+                attachments_dir = workspace / scope / "attachments"
+                attachments_dir.mkdir(parents=True, exist_ok=True)
+                allowed_paths = []
+                for item in turn_attachments:
+                    raw = await self.agents.client.download_attachment(item["id"])
+                    expected_sha = str(item.get("sha256") or "").strip().lower()
+                    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
+                        raise ServiceError(
+                            "Conversation attachment checksum mismatch",
+                            status=422,
+                            code="file_checksum_mismatch",
+                        )
+                    att_dir = attachments_dir / item["id"]
+                    att_dir.mkdir(parents=True, exist_ok=True)
+                    dest = att_dir / Path(item["name"]).name
+                    dest.write_bytes(raw)
+                    allowed_paths.append(f"{item['id']}/{dest.name}")
+                attachment_scope = {
+                    "attachments_root": f"{scope}/attachments",
+                    "attachments_workspace": workspace,
+                    "allowed_attachment_paths": allowed_paths,
+                }
+            if shared_workspace and may_use_files:
                 client = self.agents.client
                 label = f"step:{binding['step_id']}" if stage == "step" else stage
 
@@ -225,7 +251,7 @@ class _ExecutionRun(TeamRunService):
                     native=True,
                 )
                 message += WORKSPACE_TOOL_INSTRUCTIONS
-            if source:
+            if source and may_use_files:
                 item = await authorize()
                 try:
                     imported = await artifact_io(
@@ -242,23 +268,31 @@ class _ExecutionRun(TeamRunService):
                         raise error from None
                     raise room_source_unavailable() from None
                 message += f"\n\nApproved room input (read-only): {imported['path']}"
-            if artifact_stage and (source or not shared_workspace):
+            if artifact_stage and may_use_files and (source or not shared_workspace):
                 message += (
                     "\n\nIf the current request requires a new or revised file, write one UTF-8 "
                     f"deliverable under {scope}/outputs/. A written deliverable is published after "
                     "the stage completes. Keep the source file intact."
                 )
+            file_kwargs = (
+                {
+                    "file_root": scope,
+                    "file_workspace": workspace,
+                    "file_operation": file_tools,
+                }
+                if may_use_files
+                else {}
+            )
             result = await self._local_room_agent(
                 agent_id,
                 {**request, "message": message},
                 on_started,
                 authorize,
                 token,
-                file_root=scope,
-                file_workspace=workspace,
-                file_operation=file_tools,
+                **file_kwargs,
+                **attachment_scope,
             )
-            if not artifact_stage:
+            if not artifact_stage or not may_use_files:
                 return result
             reply = {
                 "agent_id": agent_id,
@@ -379,7 +413,7 @@ class _ExecutionRun(TeamRunService):
                 (team["synthesis_agent_id"], team.get("synthesis_model")),
                 *((step["agent_id"], step.get("model")) for step in workflow),
             ]
-        native_models = {model for agent, model in stages if agent == BIG_BROTHER_AGENT_ID}
+        native_models = {model for agent, model in stages if agent == BRAIN_AGENT_ID}
         if native_models and self.agents.require_native_funding:
             try:
                 for model in native_models:
@@ -390,7 +424,7 @@ class _ExecutionRun(TeamRunService):
                 )
                 raise ServiceError(str(error), status=503, code=code) from error
         elif native_models and self.analytics is not None:
-            await self.analytics.require_execution_budget(BIG_BROTHER_AGENT_ID)
+            await self.analytics.require_execution_budget(BRAIN_AGENT_ID)
 
     async def _persist(self, record):
         marker = record.get("pending_room_output")
@@ -442,7 +476,7 @@ class OrganizationTeamExecutions:
             raise ServiceError("invalid organization team member", status=400)
         team["synthesis_agent_id"] = team.get("synthesis_agent_id") or team["orchestrator_id"]
         members = {member["agent_id"]: member.get("enabled", True) for member in team["members"]}
-        members.setdefault(BIG_BROTHER_AGENT_ID, True)
+        members.setdefault(BRAIN_AGENT_ID, True)
         eligible = {agent_id for agent_id, enabled in members.items() if enabled}
         if not {team["orchestrator_id"], team["synthesis_agent_id"]} <= eligible:
             raise ServiceError("organization team role requires an enabled member", status=400)
@@ -481,6 +515,14 @@ class OrganizationTeamExecutions:
         if request.method == "POST":
             async with self.lock:
                 return execution_snapshot(await self._start(key, repo, body))
+        if "session_id" in params:
+            session_id = repo._id(params["session_id"], "session id")
+            reader = TeamRunService(
+                repo,
+                self.platform.agents,
+                self._execution_platform(repo, params["organization_id"]),
+            )
+            return await reader.get_run_session(team_id, run_id, session_id)
         engine = self.executions.get(key)
         if engine is None:
             engine = TeamRunService(
@@ -542,12 +584,12 @@ class OrganizationTeamExecutions:
         if isinstance(agents, _ExecutionAgents):
             agents.coordinator_tokens = body.get("coordinator_tokens") or {}
             agents.native_default_model = body.get("native_default_model")
-            if not agents.native_default_model and team["orchestrator_id"] == BIG_BROTHER_AGENT_ID:
+            if not agents.native_default_model and team["orchestrator_id"] == BRAIN_AGENT_ID:
                 agents.native_default_model = team.get("coordinator_model")
             # Older non-Room dispatches could omit tokens for the two native roles.
             legacy_native_roles = (
-                team["orchestrator_id"] == team["synthesis_agent_id"] == BIG_BROTHER_AGENT_ID
-                and BIG_BROTHER_AGENT_ID not in agents.members
+                team["orchestrator_id"] == team["synthesis_agent_id"] == BRAIN_AGENT_ID
+                and BRAIN_AGENT_ID not in agents.members
                 and not body.get("native_default_model")
             )
             agents.require_native_funding = bool(

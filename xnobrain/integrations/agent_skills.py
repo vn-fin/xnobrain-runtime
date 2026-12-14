@@ -2,8 +2,6 @@
 
 from .default_skills import bundled_skill_ids
 from .hermes_support import (
-    BIG_BROTHER_SKILL_CATEGORY,
-    BIG_BROTHER_SKILL_ID,
     CUSTOM_SKILL_CATEGORY,
     MAX_TEXT_CHARS,
     AgentAPIError,
@@ -11,6 +9,7 @@ from .hermes_support import (
     Mapping,
     Path,
     hashlib,
+    is_brain_skill,
     json,
     os,
     shutil,
@@ -208,10 +207,7 @@ class AgentSkillsMixin:
             relative = source.relative_to(root)
             frontmatter = self._read_skill_frontmatter(skill_file)
             skill_id = str(frontmatter.get("name") or source.name).strip()
-            if exclude_control and (
-                skill_id == BIG_BROTHER_SKILL_ID
-                or relative.parts[:1] == (BIG_BROTHER_SKILL_CATEGORY,)
-            ):
+            if exclude_control and is_brain_skill(skill_id, relative):
                 continue
             if not skill_id or skill_id in inventory:
                 continue
@@ -269,9 +265,9 @@ class AgentSkillsMixin:
         if not isinstance(body, Mapping):
             raise AgentAPIError("request body must be an object", code="invalid_skill_request")
         requested_id = str(body.get("skill_id") or body.get("name") or "").strip()
-        if requested_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(requested_id):
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -330,9 +326,9 @@ class AgentSkillsMixin:
         if not isinstance(body, Mapping) or not ({"enabled", "description"} & set(body)):
             raise AgentAPIError("enabled or description is required", code="invalid_skill_request")
         skill_id = self._skill_id(raw_skill_id)
-        if skill_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(skill_id):
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -387,9 +383,9 @@ class AgentSkillsMixin:
         name = self._agent_name(raw_name)
         profile_dir = self._require_profile(name)
         skill_id = self._skill_id(raw_skill_id)
-        if skill_id == BIG_BROTHER_SKILL_ID:
+        if is_brain_skill(skill_id):
             raise AgentAPIError(
-                "Big Brother control skill is restricted to Big Brother",
+                "Brain control skill is restricted to Brain",
                 code="protected_skill",
                 status=403,
             )
@@ -453,21 +449,37 @@ class AgentSkillsMixin:
         profile_dir: Path,
         before: set[str],
     ) -> set[str]:
+        from .extension_policy import update_config
+
         new_skill_ids = self._skill_ids_for_profile(profile_dir) - before
         if not new_skill_ids:
             return set()
-        config = self._read_config(profile_dir)
-        disabled = self._disabled_skills(config)
-        self._write_disabled_skills(profile_dir, config, disabled | new_skill_ids)
+
+        def _mutate(config: dict[str, Any]) -> None:
+            disabled = self._disabled_skills(config) | new_skill_ids
+            self._normalize_agent_skill_config(config)
+            skills_config = config.get("skills")
+            if not isinstance(skills_config, dict):
+                skills_config = {}
+                config["skills"] = skills_config
+            skills_config["disabled"] = sorted(disabled)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
         return new_skill_ids
 
     def _clear_seeded_disabled_skills(self, profile_dir: Path) -> None:
+        from .extension_policy import update_config
+
         config = self._read_config(profile_dir)
-        skills_config = config.get("skills")
-        if isinstance(skills_config, dict):
-            skills_config["disabled"] = []
-            with (profile_dir / "config.yaml").open("w", encoding="utf-8") as file:
-                yaml.safe_dump(config, file, sort_keys=False, allow_unicode=False)
+        if not isinstance(config.get("skills"), dict):
+            return
+
+        def _mutate(current: dict[str, Any]) -> None:
+            skills_config = current.get("skills")
+            if isinstance(skills_config, dict):
+                skills_config["disabled"] = []
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _normalize_agent_skill_config(self, config: dict[str, Any]) -> None:
         shared_dir = str(self.root_profile / "skills")
@@ -523,9 +535,7 @@ class AgentSkillsMixin:
             name_value = str(frontmatter.get("name") or skill_id).strip()
             if name_value:
                 skill_id = name_value
-            if skill_id == BIG_BROTHER_SKILL_ID or rel_parent.parts[:1] == (
-                BIG_BROTHER_SKILL_CATEGORY,
-            ):
+            if is_brain_skill(skill_id, rel_parent):
                 continue
             if skill_id in seen:
                 continue
@@ -561,13 +571,22 @@ class AgentSkillsMixin:
         return disabled
 
     def _set_skill_enabled(self, profile_dir: Path, skill_id: str, enabled: bool) -> None:
-        config = self._read_config(profile_dir)
-        disabled = self._disabled_skills(config)
-        if enabled:
-            disabled.discard(skill_id)
-        else:
-            disabled.add(skill_id)
-        self._write_disabled_skills(profile_dir, config, disabled)
+        from .extension_policy import update_config
+
+        def _mutate(config: dict[str, Any]) -> None:
+            disabled = self._disabled_skills(config)
+            if enabled:
+                disabled.discard(skill_id)
+            else:
+                disabled.add(skill_id)
+            self._normalize_agent_skill_config(config)
+            skills_config = config.get("skills")
+            if not isinstance(skills_config, dict):
+                skills_config = {}
+                config["skills"] = skills_config
+            skills_config["disabled"] = sorted(disabled)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _write_disabled_skills(
         self,
@@ -575,14 +594,17 @@ class AgentSkillsMixin:
         config: dict[str, Any],
         disabled: set[str],
     ) -> None:
-        self._normalize_agent_skill_config(config)
-        skills_config = config.get("skills")
-        if not isinstance(skills_config, dict):
-            skills_config = {}
-            config["skills"] = skills_config
-        skills_config["disabled"] = sorted(disabled)
-        with (profile_dir / "config.yaml").open("w", encoding="utf-8") as file:
-            yaml.safe_dump(config, file, sort_keys=False, allow_unicode=False)
+        from .extension_policy import update_config
+
+        def _mutate(current: dict[str, Any]) -> None:
+            self._normalize_agent_skill_config(current)
+            skills_config = current.get("skills")
+            if not isinstance(skills_config, dict):
+                skills_config = {}
+                current["skills"] = skills_config
+            skills_config["disabled"] = sorted(disabled)
+
+        update_config(profile_dir, _mutate, preserve_mcp=True, normalize_router=False)
 
     def _read_skill_frontmatter(self, path: Path) -> dict[str, Any]:
         try:

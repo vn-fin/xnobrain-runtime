@@ -8,7 +8,7 @@ import uuid
 from contextlib import nullcontext
 from typing import Any, Mapping
 
-from ..defaults import BIG_BROTHER_AGENT_ID
+from ..defaults import BRAIN_AGENT_ID
 from ..models.team_chat import TeamCallMember, TeamRunWorkflow
 from ..repositories.base import StoreError
 from .base import ServiceError
@@ -62,7 +62,7 @@ class TeamChatService:
             if not isinstance(member, Mapping) or not member.get("enabled", True):
                 continue
             aid = str(member.get("agent_id") or "").strip()
-            if not aid or aid == BIG_BROTHER_AGENT_ID:
+            if not aid or aid == BRAIN_AGENT_ID:
                 continue
             ensure_entry(
                 aid,
@@ -74,7 +74,7 @@ class TeamChatService:
             if not isinstance(step, Mapping):
                 continue
             aid = str(step.get("agent_id") or "").strip()
-            if not aid or aid == BIG_BROTHER_AGENT_ID:
+            if not aid or aid == BRAIN_AGENT_ID:
                 continue
             ensure_entry(
                 aid,
@@ -87,7 +87,7 @@ class TeamChatService:
             ("synthesis_agent_id", "synthesis"),
         ):
             aid = str(team.get(key) or "").strip()
-            if not aid or aid == BIG_BROTHER_AGENT_ID:
+            if not aid or aid == BRAIN_AGENT_ID:
                 continue
             ensure_entry(aid, fallback_role, [])
 
@@ -205,7 +205,7 @@ class TeamChatService:
         workflow = self.platform._build_team_workflow(team, {"task": task})
         agents_by_id = self.platform._team_agents_index()
         synth_candidate = resolve_team_lead(team)
-        has_non_brain_synth = bool(synth_candidate and synth_candidate != BIG_BROTHER_AGENT_ID)
+        has_non_brain_synth = bool(synth_candidate and synth_candidate != BRAIN_AGENT_ID)
 
         budget_ids = {str(step["agent_id"]) for step in workflow}
         if synthesize_parallel_leaves and has_non_brain_synth:
@@ -574,7 +574,7 @@ class TeamChatService:
             updates.require_dispatch()
 
         target_id = str(member_agent_id or "").strip()
-        if target_id == BIG_BROTHER_AGENT_ID:
+        if target_id == BRAIN_AGENT_ID:
             raise ServiceError(
                 "Brain (big-brother) cannot be called as a member inside a Team.",
                 status=422,
@@ -582,12 +582,12 @@ class TeamChatService:
             )
         team = self._require_team(team_id)
         participant_ids = {
-            aid for aid in enabled_team_agent_ids(team) if aid and aid != BIG_BROTHER_AGENT_ID
+            aid for aid in enabled_team_agent_ids(team) if aid and aid != BRAIN_AGENT_ID
         }
         for step in team.get("workflow") or []:
             if isinstance(step, Mapping):
                 aid = str(step.get("agent_id") or "").strip()
-                if aid and aid != BIG_BROTHER_AGENT_ID:
+                if aid and aid != BRAIN_AGENT_ID:
                     participant_ids.add(aid)
         if target_id not in participant_ids:
             raise ServiceError(

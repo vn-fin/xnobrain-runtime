@@ -24,6 +24,7 @@ from . import (
     agents,
     analytics,
     automation,
+    channel_bots,
     channels,
     checkpoints,
     conversations,
@@ -105,7 +106,7 @@ def route_groups() -> tuple[tuple[Route, ...], ...]:
     if feature_enabled(FEATURE_AGENT_EXTENSIONS):
         optional += (extensions.ROUTES,)
     if feature_enabled(FEATURE_AGENT_CHANNELS):
-        optional += (channels.ROUTES,)
+        optional += (channels.ROUTES, channel_bots.ROUTES)
     if feature_enabled(FEATURE_TEAM_ROOM_CONVERSATIONS):
         optional += (team_rooms.ROUTES, team_room_workspace.ROUTES)
     groups = optional + BASE_ROUTE_GROUPS
@@ -186,6 +187,14 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.team_room_workspace_transfer(request)
+    elif route.special == "room_attachment_transfer":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.team_room_attachment_transfer(request)
+    elif route.special == "conversation_attachment_transfer":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.conversation_attachment_transfer(request)
     elif route.special == "community_skill_export":
 
         async def endpoint(request: Request):
@@ -252,6 +261,10 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.team_run_event_stream(request)
+    elif route.special == "team_test_run_stream":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.team_test_run_event_stream(request)
     elif route.special == "conversation_run_stream":
 
         async def endpoint(request: Request) -> Response:
@@ -286,6 +299,8 @@ def setup_routes(app: Any, handlers: Any) -> None:
 
     install_extension_validation_handler(app)
     routes = tuple(route for group in route_groups() for route in group)
+    if any(item.operation.startswith("channel_bots_") for item in routes):
+        channel_bots.install_error_handler(app)
     for route in routes:
         raw_response = route.special in {
             "stream",
@@ -296,6 +311,8 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "workspace_preview",
             "workspace_workbook",
             "room_workspace_transfer",
+            "room_attachment_transfer",
+            "conversation_attachment_transfer",
             "community_snapshot",
             "bundle_export",
             "bundle_upload",
@@ -306,6 +323,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "agent_activity_stream",
             "kanban_stream",
             "team_run_stream",
+            "team_test_run_stream",
             "team_room_stream",
             "conversation_run_stream",
             "agent_chat_completions",
@@ -321,6 +339,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             tags=list(route.tags),
             include_in_schema=route.include_in_schema,
             response_model=None if raw_response else response_model,
+            dependencies=list(route.dependencies),
         )
 
     # Hermes CLI serves its bundled SPA from a catch-all route. Compatibility

@@ -218,7 +218,7 @@ class NativeImageToolTests(unittest.IsolatedAsyncioTestCase):
                 _vision_support("cc/claude-synthetic", {"model": {"supports_vision": False}})
             )
 
-    async def test_big_brother_artifact_root_and_provider_failure_are_explicit(self):
+    async def test_brain_artifact_root_and_provider_failure_are_explicit(self):
         with TemporaryDirectory() as directory:
             profile = Path(directory)
             root = profile / "workspace"

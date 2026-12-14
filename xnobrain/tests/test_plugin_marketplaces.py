@@ -193,8 +193,11 @@ class PluginMarketplaceTests(unittest.IsolatedAsyncioTestCase):
         organization = await self.client.get(
             f"{ROOT}/plugins/marketplaces", headers=self.headers(organization="org")
         )
-        self.assertEqual(organization.status_code, 403)
-        self.assertEqual(organization.json()["error"]["code"], "permission_denied")
+        # Control authorizes organization administrators for marketplace paths
+        # (they carry no agent binding, hence no signed management header), so
+        # a principal-signed organization request reads this workspace's store.
+        self.assertEqual(organization.status_code, 200, organization.text)
+        self.assertEqual(len(organization.json()["data"]["marketplaces"]), 1)
 
 
 if __name__ == "__main__":

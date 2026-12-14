@@ -42,7 +42,7 @@ Status convention: `[ ]` not run, `[x]` passed, `[!]` failed/bug filed, `[-]` un
 ## 2. Agent library and profile lifecycle
 
 - [x] Verify Agents list loads and search is isolated from credential autofill. Direct Chrome inspection confirmed the search uses a dedicated `agent-filter-query` name with `autocomplete="off"` (BUG-009).
-- [x] Verify the pinned Big Brother/profile behavior and pin/unpin controls for other agents.
+- [x] Verify the pinned Brain/profile behavior and pin/unpin controls for other agents.
 - [x] Verify green status appears only during an active conversation or task; idle agents remain gray.
 - [x] Create `QA 2026-08-14 Primary Agent` with a description and `cx/gpt-5.6-luna`.
 - [x] Validate required create-agent fields and invalid input feedback. Direct Chrome verification shows `Display name *`, focuses the field, renders `Display name is required.`, and exposes no internal API route (BUG-001).

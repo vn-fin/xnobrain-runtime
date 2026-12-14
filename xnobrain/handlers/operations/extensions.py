@@ -73,7 +73,9 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "extensions_plugin_mcp_reconnect": (
-            lambda: service.reconnect_plugin_mcp(path["agent_id"], context()),
+            lambda: service.reconnect_plugin_mcp(
+                path["agent_id"], context(), dict(request.query_params)
+            ),
             "plugin MCP reconnect requested",
             200,
         ),
@@ -118,8 +120,25 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             202,
         ),
         "extensions_plugin_disconnect": (
-            lambda: service.disconnect_catalog(path["agent_id"], path["plugin_id"], context()),
+            lambda: service.disconnect_catalog(
+                path["agent_id"],
+                path["plugin_id"],
+                context(),
+                remove=str(request.query_params.get("remove", "")).strip().lower()
+                in {"1", "true", "yes"},
+                kind=str(request.query_params.get("kind", "")).strip().lower() or None,
+            ),
             "extension disconnected",
+            200,
+        ),
+        "integrations_operation_apply": (
+            lambda: service.apply_integration_operation(path["agent_id"], body, context()),
+            "integration operation applied",
+            200,
+        ),
+        "integrations_operation_get": (
+            lambda: service.get_integration_operation(path["agent_id"], path["op_id"], context()),
+            "integration operation retrieved",
             200,
         ),
         "extensions_operation_create": (

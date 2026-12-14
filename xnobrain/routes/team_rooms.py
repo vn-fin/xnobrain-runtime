@@ -1,6 +1,14 @@
 """Personal Team Room API declarations."""
 
-from xnobrain.models.team_rooms import RoomMessageInput, RoomSnapshot, RoomSummary
+from xnobrain.models.team_rooms import (
+    RoomAttachmentRef,
+    RoomConversationCreate,
+    RoomConversationRename,
+    RoomConversationSummary,
+    RoomMessageInput,
+    RoomSnapshot,
+    RoomSummary,
+)
 
 from .definition import route
 
@@ -10,6 +18,44 @@ _TAGS = ("Team Rooms",)
 ROUTES = (
     route("GET", "/teams/rooms", "team_rooms_list", tags=_TAGS, response_data=list[RoomSummary]),
     route("GET", _PATH, "team_rooms_get", tags=_TAGS, response_data=RoomSnapshot),
+    route(
+        "GET",
+        _PATH + "/conversations",
+        "team_rooms_conversations_list",
+        tags=_TAGS,
+        response_data=list[RoomConversationSummary],
+    ),
+    route(
+        "POST",
+        _PATH + "/conversations",
+        "team_rooms_conversations_create",
+        RoomConversationCreate,
+        tags=_TAGS,
+        response_data=RoomConversationSummary,
+    ),
+    route(
+        "PATCH",
+        _PATH + "/conversations/{conversation_id}",
+        "team_rooms_conversations_rename",
+        RoomConversationRename,
+        tags=_TAGS,
+        response_data=RoomConversationSummary,
+    ),
+    route(
+        "POST",
+        _PATH + "/conversations/{conversation_id}/attachments",
+        "team_rooms_attachment_upload",
+        special="room_attachment_transfer",
+        tags=_TAGS,
+        response_data=RoomAttachmentRef,
+    ),
+    route(
+        "GET",
+        _PATH + "/conversations/{conversation_id}/attachments/{attachment_id}",
+        "team_rooms_attachment_download",
+        special="room_attachment_transfer",
+        tags=_TAGS,
+    ),
     route(
         "POST",
         _PATH + "/messages",

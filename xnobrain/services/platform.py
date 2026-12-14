@@ -7,7 +7,7 @@ from typing import Any
 import yaml
 
 from ..defaults import (
-    BIG_BROTHER_MODEL_DEFAULT_MARKER,
+    BRAIN_MODEL_DEFAULT_MARKER,
     DEFAULT_PROFILE_MODEL,
     pin_api_server_disabled,
 )
@@ -138,6 +138,8 @@ class PlatformService(
         self.agents.brain_workspace_service = self.brain_workspace
         self.team_chat = TeamChatService(self)
         self.agents.team_chat_service = self.team_chat
+
+        self.agents.workflow_platform = self
         from .team_runs import TeamRunService
 
         self.team_runs = TeamRunService(repository, agents, self, self.analytics)
@@ -173,6 +175,10 @@ class PlatformService(
         self.time_control = TimeControlService(self)
         self.channels = ChannelsService(self)
         self.agents.channels_service = self.channels
+        from .channel_bots import ChannelBotsService
+
+        self.channel_bots = ChannelBotsService(self)
+        self.agents.channel_bots_service = self.channel_bots
         from .source_owner import SourceOwnerService
 
         self.source_owner = SourceOwnerService(self)
@@ -222,13 +228,13 @@ class PlatformService(
                 xnobrain_config = {}
                 config["xnobrain"] = xnobrain_config
                 changed = True
-            if not bool(xnobrain_config.get(BIG_BROTHER_MODEL_DEFAULT_MARKER)):
+            if not bool(xnobrain_config.get(BRAIN_MODEL_DEFAULT_MARKER)):
                 model = config.get("model")
                 if not isinstance(model, dict):
                     model = {}
                     config["model"] = model
                 model["default"] = DEFAULT_PROFILE_MODEL
-                xnobrain_config[BIG_BROTHER_MODEL_DEFAULT_MARKER] = True
+                xnobrain_config[BRAIN_MODEL_DEFAULT_MARKER] = True
                 changed = True
             approvals = config.get("approvals")
             if not isinstance(approvals, dict):

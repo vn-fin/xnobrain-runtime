@@ -291,6 +291,74 @@ class StreamingHandlers:
             },
         )
 
+    async def team_test_run_event_stream(self, request: Request) -> StreamingResponse:
+        """Stream live step transitions and terminal result for an ephemeral team test run."""
+        team_id = request.path_params["team_id"]
+        test_run_id = request.path_params["test_run_id"]
+        runs = self.service.team_runs
+        try:
+            runs.get_test_run(team_id, test_run_id)
+        except EXPECTED_ERRORS as error:
+            return self.failure(error)
+        raw_cursor = request.headers.get("Last-Event-ID") or request.query_params.get("after")
+        try:
+            cursor = max(0, int(raw_cursor)) if raw_cursor is not None and raw_cursor != "" else -1
+        except (TypeError, ValueError):
+            cursor = -1
+
+        async def events():
+            nonlocal cursor
+            connected = {
+                "test_run_id": test_run_id,
+                "team_id": team_id,
+                "revision": max(0, cursor),
+            }
+            yield (
+                f"id: {max(0, cursor)}\nevent: connected\n"
+                f"data: {json.dumps(connected, separators=(',', ':'))}\n\n"
+            )
+            while True:
+                if await request.is_disconnected():
+                    return
+                try:
+                    snapshot = runs.get_test_run(team_id, test_run_id)
+                except EXPECTED_ERRORS as error:
+                    yield (
+                        "event: error\n"
+                        f"data: {json.dumps({'message': public_error_message(error)})}\n\n"
+                    )
+                    return
+                revision = int(snapshot.get("revision", 0))
+                if revision > cursor:
+                    cursor = revision
+                    payload = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+                    yield f"id: {cursor}\nevent: test_run\ndata: {payload}\n\n"
+                if snapshot.get("status") in {"completed", "failed", "cancelled"}:
+                    done = {"test_run_id": test_run_id, "status": snapshot["status"]}
+                    yield (
+                        f"id: {cursor}\nevent: done\n"
+                        f"data: {json.dumps(done, separators=(',', ':'))}\n\n"
+                    )
+                    return
+                entry = runs.test_run_entry(team_id, test_run_id)
+                if entry is not None:
+                    try:
+                        await asyncio.wait_for(entry.changed.wait(), timeout=1.0)
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     async def conversation_run_event_stream(self, request: Request) -> StreamingResponse:
         """Replay persisted chat events, then follow the detached run live."""
         agent_id = str(request.query_params.get("agent") or "").strip()
