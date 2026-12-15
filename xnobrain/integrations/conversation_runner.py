@@ -50,6 +50,48 @@ _CHANNEL_BOT_TURN_CONTEXT_HEADER = (
     "[Hướng dẫn bắt buộc của bot — áp dụng cho câu trả lời này, "
     "kể cả khi các câu trả lời trước chưa làm đúng]"
 )
+_CHANNEL_BOT_TURN_CONTEXT_MARKER = f"\n\n{_CHANNEL_BOT_TURN_CONTEXT_HEADER}"
+
+
+def _strip_channel_bot_turn_context(messages: Any) -> Any:
+    """Remove historical channel-bot user-message injections before replay."""
+    if not isinstance(messages, list):
+        return messages
+    cleaned: list[Any] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            cleaned.append(message)
+            continue
+        api_content = message.get("api_content")
+        if not isinstance(api_content, str) or _CHANNEL_BOT_TURN_CONTEXT_MARKER not in api_content:
+            cleaned.append(message)
+            continue
+        prefix = api_content.split(_CHANNEL_BOT_TURN_CONTEXT_MARKER, 1)[0]
+        updated = dict(message)
+        if updated.get("content") == prefix:
+            updated.pop("api_content", None)
+        else:
+            updated["api_content"] = prefix
+        cleaned.append(updated)
+    return cleaned
+
+
+def _install_channel_bot_history_filter(session_db: Any) -> None:
+    """Ensure every session-DB history reload drops historical bot notes."""
+    if session_db is None:
+        return
+    cls = type(session_db)
+    original = getattr(cls, "get_messages_as_conversation", None)
+    if not callable(original) or getattr(
+        original, "_xnobrain_channel_bot_filter", False
+    ):
+        return
+
+    def get_messages_as_conversation(self, *args: Any, **kwargs: Any) -> Any:
+        return _strip_channel_bot_turn_context(original(self, *args, **kwargs))
+
+    get_messages_as_conversation._xnobrain_channel_bot_filter = True
+    cls.get_messages_as_conversation = get_messages_as_conversation
 
 
 def strip_tool_alias_notices(text: str) -> str:
@@ -1104,6 +1146,9 @@ class ConversationRunnerMixin:
                 # Stage per-run channel bot instructions on the current user
                 # message; Hermes consumes and clears this one-shot note.
                 agent._gateway_turn_context_notes = channel_bot_turn_notes
+                _install_channel_bot_history_filter(
+                    getattr(agent, "_session_db", None)
+                )
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
@@ -2031,7 +2076,9 @@ class ConversationRunnerMixin:
                 history = (
                     []
                     if room_isolated
-                    else await adapter._conversation_history_for_session(conversation_id)
+                    else _strip_channel_bot_turn_context(
+                        await adapter._conversation_history_for_session(conversation_id)
+                    )
                 )
                 if smart_route_name and not first_turn:
                     try:

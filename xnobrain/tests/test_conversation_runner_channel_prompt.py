@@ -11,6 +11,9 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from xnobrain.integrations.conversation_runner import (
+    _install_channel_bot_history_filter,
+)
 from xnobrain.integrations.hermes import AgentManager
 from xnobrain.routes.setup import setup_routes
 
@@ -21,7 +24,7 @@ class _HandlerStub:
 
 
 class ChannelPromptRunnerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_channel_bot_prompt_is_ephemeral_fresh_and_joined_first(self):
+    async def test_channel_bot_prompt_is_fresh_and_historical_note_is_stripped(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             manager = AgentManager(
@@ -35,6 +38,8 @@ class ChannelPromptRunnerTests(unittest.IsolatedAsyncioTestCase):
             )
             conversation_id = conversation["conversation"]["id"]
             observed: list[tuple[str, str | None, str]] = []
+            observed_history: list[list[dict]] = []
+            history_source: list[dict] = []
 
             class FakeSessionAdapter:
                 def __init__(self, _config):
@@ -45,7 +50,7 @@ class ChannelPromptRunnerTests(unittest.IsolatedAsyncioTestCase):
                     return []
 
                 async def _conversation_history_for_session(self, _session_id):
-                    return []
+                    return list(history_source)
 
                 def _create_agent(self, **kwargs):
                     return type(
@@ -81,6 +86,7 @@ class ChannelPromptRunnerTests(unittest.IsolatedAsyncioTestCase):
                             getattr(agent, "_gateway_turn_context_notes", ""),
                         )
                     )
+                    observed_history.append(list(kwargs.get("conversation_history") or []))
                     kwargs["agent_ref"][0] = agent
                     kwargs["stream_delta_callback"]("ok")
                     return (
@@ -117,6 +123,24 @@ class ChannelPromptRunnerTests(unittest.IsolatedAsyncioTestCase):
                     require_conversation=True,
                 )
                 await run(first)
+                header = (
+                    "[Hướng dẫn bắt buộc của bot — áp dụng cho câu trả lời này, "
+                    "kể cả khi các câu trả lời trước chưa làm đúng]"
+                )
+                history_source[:] = [
+                    {
+                        "role": "user",
+                        "content": "ê",
+                        "api_content": f"ê\n\n{header}\n\nBot rules v1",
+                    },
+                    {
+                        "role": "user",
+                        "content": "second",
+                        "api_content": (
+                            f"second\n\nPrefetched memory\n\n{header}\n\nOld rules"
+                        ),
+                    },
+                ]
                 second = manager._prepare_chat_command(
                     "channel-bot",
                     {
@@ -154,6 +178,44 @@ class ChannelPromptRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Bot rules v1", observed[1][2])
             self.assertEqual(observed[2][2], "")
             self.assertNotIn("Bot rules", observed[2][1] or "")
+            replayed = observed_history[1]
+            self.assertEqual(replayed[0]["content"], "ê")
+            self.assertNotIn("api_content", replayed[0])
+            self.assertEqual(replayed[1]["content"], "second")
+            self.assertEqual(replayed[1]["api_content"], "second\n\nPrefetched memory")
+            self.assertNotIn("Hướng dẫn bắt buộc của bot", replayed[1]["api_content"])
+            self.assertIn("Bot rules", observed[1][2])
+
+    def test_session_db_reload_filter_strips_bot_note(self):
+        header = (
+            "[Hướng dẫn bắt buộc của bot — áp dụng cho câu trả lời này, "
+            "kể cả khi các câu trả lời trước chưa làm đúng]"
+        )
+
+        class FakeSessionDB:
+            def get_messages_as_conversation(self, _session_id):
+                return [
+                    {
+                        "role": "user",
+                        "content": "old",
+                        "api_content": f"old\n\n{header}\n\nOld rules",
+                    },
+                    {
+                        "role": "user",
+                        "content": "kept",
+                        "api_content": (
+                            f"kept\n\nPrefetched memory\n\n{header}\n\nOld rules"
+                        ),
+                    },
+                ]
+
+        db = FakeSessionDB()
+        _install_channel_bot_history_filter(db)
+        loader = getattr(type(db), "get_messages_as_conversation")
+        messages = loader(db, "session-1")
+        self.assertEqual(messages[0], {"role": "user", "content": "old"})
+        self.assertEqual(messages[1]["content"], "kept")
+        self.assertEqual(messages[1]["api_content"], "kept\n\nPrefetched memory")
 
 
 class ChannelPromptRouteTests(unittest.IsolatedAsyncioTestCase):
