@@ -1928,6 +1928,10 @@ class ConversationRunnerMixin:
                 from .run_tool_policy import keep_run_tool_surface
 
                 keep_run_tool_surface(agent)
+                # Hermes adds its board-worker protocol whenever the kanban tools
+                # are present. A chat has no assigned card, so it only made the
+                # model spend its first call on kanban_show without a task.
+                agent._kanban_worker_guidance = ""
                 return agent
 
         adapter = RunScopedAPIServerAdapter(PlatformConfig(enabled=True))
