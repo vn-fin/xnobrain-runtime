@@ -1482,6 +1482,50 @@ class FT0016ContractTests(unittest.TestCase):
         self.assertEqual((got["outcome"], got["revision"]), ("applied", 2))
         self.assertEqual(self._apply(disable_req), got)
 
+    def test_catalog_recovery_handles_legacy_record_without_revision(self):
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = SimpleNamespace(subject="user-1", tenant_id="tenant-1", catalog_recipe=recipe)
+        old_cid = "11111111-2222-3333-4444-555555555555"
+        new_cid = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            self.ext_service.install_catalog(
+                "research",
+                {"catalog_id": "notion", "recipe_revision": 1, "connection_id": old_cid},
+                trusted,
+            )
+            state = extension_policy.load_state(self.profile)
+            state["mcp"]["notion"].pop("revision", None)
+            extension_policy.save_state(self.profile, state)
+            with patch.object(self.ext_service, "_save", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    self.ext_service.install_catalog(
+                        "research",
+                        {
+                            "catalog_id": "notion",
+                            "recipe_revision": 1,
+                            "connection_id": new_cid,
+                            "connection_revision": 1,
+                            "expected_revision": 1,
+                            "expected_connection_id": old_cid,
+                        },
+                        trusted,
+                    )
+            self.ext_service._recover_mcp_mirror(self.profile)
+            recovered = extension_policy.load_state(self.profile)["mcp"]["notion"]
+            self.assertEqual(
+                (
+                    recovered["revision"],
+                    recovered["connection_id"],
+                    recovered["connection_revision"],
+                ),
+                (2, new_cid, 1),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

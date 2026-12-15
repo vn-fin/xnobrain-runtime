@@ -1248,8 +1248,9 @@ class ExtensionsService:
             raise self._binding_conflict()
         old = prior_record or {}
         exists = prior_record is not None and old.get("state") != "removed"
+        before_revision = int(old.get("revision", 1)) if exists else int(old.get("revision", 0))
         if expected_revision is not None:
-            self._check_expected_revision(expected_revision, exists, int(old.get("revision", 1)))
+            self._check_expected_revision(expected_revision, exists, before_revision)
         self._check_binding_write(
             self._current_target_binding(profile, state, "catalog_mcp", entry["id"]),
             connection_id,
@@ -1280,7 +1281,7 @@ class ExtensionsService:
             "auth_configured": auth_configured,
             "endpoint_mode": endpoint_mode,
             "recipe_revision": entry["recipe_revision"],
-            "revision": int(old.get("revision", 0)) + 1,
+            "revision": before_revision + 1,
         }
         if isinstance(connection_id, str) and connection_id.strip():
             mcp_record["connection_id"] = connection_id.strip()
@@ -1295,7 +1296,7 @@ class ExtensionsService:
                 "agent_id": agent_id,
                 "catalog_id": entry["id"],
                 "configured": True,
-                "revision": int(old.get("revision", 1)),
+                "revision": before_revision,
                 "server_name": server_name,
                 "enabled": True,
                 "auth_configured": auth_configured,
@@ -1312,7 +1313,7 @@ class ExtensionsService:
                 "server_name": server_name,
                 "config_digest": self._mcp_config_digest(server_config),
                 "record": state["mcp"][entry["id"]],
-                "before_revision": int(old.get("revision", 0)),
+                "before_revision": before_revision,
                 "before_connection_id": old.get("connection_id"),
                 "before_connection_revision": old.get("connection_revision"),
             },
@@ -1550,13 +1551,19 @@ class ExtensionsService:
             previous = existing_record or {}
             if not isinstance(previous, dict):
                 raise ValueError("unreadable previous binding")
-            if record == previous or record.get("revision", 0) <= previous.get("revision", 0):
+            previous_exists = existing_record is not None and previous.get("state") != "removed"
+            previous_rev = (
+                int(previous.get("revision", 1))
+                if previous_exists
+                else int(previous.get("revision", 0))
+            )
+            if record == previous or record.get("revision", 0) <= previous_rev:
                 # A crash after the state write or a superseded marker must never
                 # repeat an effect or replace a newer binding with an older one.
                 marker.unlink(missing_ok=True)
                 return
             if "before_revision" in intent and (
-                intent["before_revision"] != previous.get("revision", 0)
+                intent["before_revision"] != previous_rev
                 or intent.get("before_connection_id") != previous.get("connection_id")
                 or intent.get("before_connection_revision") != previous.get("connection_revision")
             ):
