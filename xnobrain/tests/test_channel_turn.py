@@ -364,6 +364,7 @@ class ChannelTurnServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["idempotency_key"], "zalo:message-1")
         self.assertEqual(body["input"], "hello there")
         self.assertNotIn("toolsets", body)
+        self.assertNotIn("_channel_bot_prompt", body)
         thread_path = self.profile / "zalo" / "threads.json"
         self.assertEqual(thread_path.stat().st_mode & 0o777, 0o600)
         mapping = json.loads(thread_path.read_text(encoding="utf-8"))
@@ -590,6 +591,28 @@ class ChannelTurnServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Do not send", result["reply"])
         self.assertNotIn("connect card", result["reply"].lower())
         self.assertNotIn("control.internal", result["reply"])
+
+    async def test_turn_passes_fresh_agent_system_prompt_to_run(self):
+        config_path = self.profile / "config.yaml"
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        config.setdefault("agent", {})["system_prompt"] = "Bot instructions v1"
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+        await self.service.run_internal_turn(_body(), TOKEN)
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        config.setdefault("agent", {})["system_prompt"] = "Bot instructions v2"
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        await self.service.run_internal_turn(
+            _body(message_id="message-2", text="second"), TOKEN
+        )
+
+        self.assertEqual(len(self.platform.run_calls), 2)
+        first_agent, first_conversation, first_body = self.platform.run_calls[0]
+        second_agent, second_conversation, second_body = self.platform.run_calls[1]
+        self.assertEqual(first_agent, "agent-1")
+        self.assertEqual(first_conversation, second_conversation)
+        self.assertEqual(first_body.get("_channel_bot_prompt"), "Bot instructions v1")
+        self.assertEqual(second_body.get("_channel_bot_prompt"), "Bot instructions v2")
 
     async def test_dm_and_group_turns_use_the_agent_default_toolsets(self):
         self._approve_zalo_group()

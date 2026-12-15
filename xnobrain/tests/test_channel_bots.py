@@ -33,11 +33,20 @@ from xnobrain.services.channel_bots import (
 )
 from xnobrain.services.channels import ChannelsService
 from xnobrain.services.constants import SAFE_TOOLSETS
+from xnobrain.trusted_context import (
+    TRUSTED_ORGANIZATION_HEADER,
+    TRUSTED_SIGNATURE_HEADER,
+    TRUSTED_SUBJECT_HEADER,
+    TRUSTED_TENANT_HEADER,
+    TrustedRequestContext,
+    principal_signature,
+)
 
 TOKEN = "internal-test-token"
 TENANT = "organization-org_1"
 ORGANIZATION = "org_1"
 USER = "user-1"
+PERSONAL_TENANT = "tenant-personal-1"
 BOT_TOKEN = "123456:abcdefghijklmnop"
 SLACK_BOT_TOKEN = "xoxb-1234567890-abcdefghij"
 SLACK_APP_TOKEN = "xapp-1-A0123456789-abcdefghij"
@@ -101,9 +110,15 @@ class _AgentAPI:
         self.calls: list[dict] = []
         self.reply = "Tra loi thu"
 
-    async def completion(self, agent_id, body, trusted, title="API request"):
+    async def completion(self, agent_id, body, trusted, title="API request", model=None):
         self.calls.append(
-            {"agent_id": agent_id, "body": dict(body), "trusted": trusted, "title": title}
+            {
+                "agent_id": agent_id,
+                "body": dict(body),
+                "trusted": trusted,
+                "title": title,
+                "model": model,
+            }
         )
         return {"choices": [{"message": {"role": "assistant", "content": self.reply}}]}
 
@@ -238,7 +253,7 @@ def _patch_get_me(monkeypatch, ok=True, reason="", username=None):
     monkeypatch.setattr(ChannelBotsService, "_get_me", staticmethod(get_me))
 
 
-def _create(service, name="Bot Uu Viet", channel="Telegram", **kwargs):
+def _create(service, name="Bot Uu Viet", channel="Telegram", trusted=None, **kwargs):
     body = {
         "name": name,
         "channel": channel,
@@ -262,17 +277,18 @@ def _create(service, name="Bot Uu Viet", channel="Telegram", **kwargs):
             "products": [{"name": "Goi A", "note": "San pham"}],
             "files": [],
         },
+        "model": "gpt-4o",
     }
     body.update(kwargs)
-    return service.create_bot(body)
+    return service.create_bot(body, trusted=trusted)
 
 
-def _activate(service, bot_id, monkeypatch, token=BOT_TOKEN):
+def _activate(service, bot_id, monkeypatch, token=BOT_TOKEN, trusted=None):
     control = _FakeControl()
     _patch_control(monkeypatch, control)
     _patch_get_me(monkeypatch)
-    asyncio.run(service.put_credential(bot_id, {"key": token}))
-    return service.patch_bot(bot_id, {"status": "active"})
+    asyncio.run(service.put_credential(bot_id, {"key": token}, trusted=trusted))
+    return service.patch_bot(bot_id, {"status": "active"}, trusted=trusted)
 
 
 def _profile_config(platform, bot_id):
@@ -344,9 +360,88 @@ def test_v2_shape_create_patch_and_delete(service, platform):
     assert not platform.repository.profile_path("bot-uu-viet").exists()
 
 
+def test_model_create_patch_dto_and_reject_clear(service, platform):
+    bot = _create(service, model=" gpt-4o ")
+    assert bot["model"] == "gpt-4o"
+    config = _profile_config(platform, bot["id"])
+    assert config["platforms"]["telegram"]["extra"]["model"] == "gpt-4o"
+    assert platform.channels._channel_model(config, "telegram") == "gpt-4o"
+    assert service.get_bot(bot["id"])["model"] == "gpt-4o"
+    assert service.list_bots()["items"][0]["model"] == "gpt-4o"
+
+    unchanged = service.patch_bot(bot["id"], {"tone": "Ngắn gọn"})
+    assert unchanged["model"] == "gpt-4o"
+
+    updated = service.patch_bot(bot["id"], {"model": "claude-3.7"})
+    assert updated["model"] == "claude-3.7"
+    assert (
+        _profile_config(platform, bot["id"])["platforms"]["telegram"]["extra"]["model"]
+        == "claude-3.7"
+    )
+
+    for value in ("", None, "   "):
+        with pytest.raises(ServiceError) as raised:
+            service.patch_bot(bot["id"], {"model": value})
+        assert raised.value.status == 422
+        assert raised.value.code == "channel_bot_model_required"
+    assert service.get_bot(bot["id"])["model"] == "claude-3.7"
+    assert (
+        _profile_config(platform, bot["id"])["platforms"]["telegram"]["extra"]["model"]
+        == "claude-3.7"
+    )
+
+
+def test_model_validation_rejects_invalid_values(service, platform):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ChannelBotPatch(model=123)
+    with pytest.raises(ValidationError):
+        ChannelBotPatch(model="x" * 257)
+    with pytest.raises(ValidationError):
+        ChannelBotPatch(model="bad\nmodel")
+    assert ChannelBotPatch(model=" gpt-4o ").model == "gpt-4o"
+    assert ChannelBotPatch(model="   ").model is None
+
+    bot = _create(service)
+    for value in ("x" * 257, "bad\nmodel", 123):
+        with pytest.raises(ServiceError) as raised:
+            service.patch_bot(bot["id"], {"model": value})
+        assert raised.value.status == 422
+        assert raised.value.code == "invalid_model"
+    with pytest.raises(ServiceError) as raised:
+        service.create_bot(
+            {"name": "Bot Bad Model", "channel": "Telegram", "model": "x" * 257}
+        )
+    assert raised.value.status == 422
+    assert raised.value.code == "invalid_model"
+    assert not platform.repository.profile_path("bot-bad-model").exists()
+
+
+def test_create_requires_model(service, platform):
+    for body in (
+        {"name": "Bot No Model", "channel": "Telegram"},
+        {"name": "Bot No Model", "channel": "Telegram", "model": None},
+        {"name": "Bot No Model", "channel": "Telegram", "model": ""},
+        {"name": "Bot No Model", "channel": "Telegram", "model": "   "},
+    ):
+        with pytest.raises(ServiceError) as raised:
+            service.create_bot(body)
+        assert raised.value.status == 422
+        assert raised.value.code == "channel_bot_model_required"
+    assert not platform.repository.profile_path("bot-no-model").exists()
+
+    created = ChannelBotCreate(name="Bot", channel="Telegram", model=" gpt-4o ")
+    assert created.model == "gpt-4o"
+
+
 def test_create_numbers_a_taken_name(service):
-    first = service.create_bot({"name": "Bot mới", "channel": "Zalo"})
-    second = service.create_bot({"name": "Bot mới", "channel": "Zalo"})
+    first = service.create_bot(
+        {"name": "Bot mới", "channel": "Zalo", "model": "gpt-4o"}
+    )
+    second = service.create_bot(
+        {"name": "Bot mới", "channel": "Zalo", "model": "gpt-4o"}
+    )
     assert first["name"] == "Bot mới"
     assert second["name"] == "Bot mới 2"
     assert second["id"] != first["id"]
@@ -355,7 +450,9 @@ def test_create_numbers_a_taken_name(service):
 def test_unsupported_channels_are_422(service):
     for channel in ("ZaloOA", "Messenger", "Teams", "zalo_bot", "zalo", "slack"):
         with pytest.raises(ServiceError) as raised:
-            service.create_bot({"name": f"Bot {channel}", "channel": channel})
+            service.create_bot(
+                {"name": f"Bot {channel}", "channel": channel, "model": "gpt-4o"}
+            )
         assert raised.value.status == 422
         assert raised.value.code == "unsupported_channel"
 
@@ -373,7 +470,9 @@ def test_v2_channels_round_trip():
 
 def test_new_channels_create_and_keep_their_name(service):
     for name in ("ZaloCN", "Slack"):
-        bot = service.create_bot({"name": f"Bot {name}", "channel": name})
+        bot = service.create_bot(
+            {"name": f"Bot {name}", "channel": name, "model": "gpt-4o"}
+        )
         assert bot["channel"] == name
         assert bot["connection"]["state"] == "needs_token"
         assert service.get_bot(bot["id"])["channel"] == name
@@ -674,6 +773,35 @@ def test_activation_requires_credential_and_prompt(service, monkeypatch):
     assert service.patch_bot("bot-uu-viet", {"status": "active"})["status"] == "active"
 
 
+def _strip_stored_model(platform, bot_id, channel="telegram"):
+    path = platform.repository.profile_path(bot_id) / "config.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    config["platforms"][channel]["extra"].pop("model", None)
+    path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+
+def test_activation_requires_stored_model(service, platform, monkeypatch):
+    bot = _create(service)
+    _strip_stored_model(platform, bot["id"])
+    assert service.get_bot(bot["id"])["model"] is None
+
+    control = _FakeControl()
+    _patch_control(monkeypatch, control)
+    _patch_get_me(monkeypatch)
+    assert service.patch_bot(bot["id"], {"status": "paused"})["status"] == "paused"
+    asyncio.run(service.put_credential(bot["id"], {"key": BOT_TOKEN}))
+    with pytest.raises(ServiceError) as raised:
+        service.patch_bot(bot["id"], {"status": "active"})
+    assert raised.value.status == 422
+    assert raised.value.code == "channel_bot_model_required"
+
+    activated = service.patch_bot(
+        bot["id"], {"status": "active", "model": "claude-3.7"}
+    )
+    assert activated["status"] == "active"
+    assert activated["model"] == "claude-3.7"
+
+
 def test_active_open_access_and_credential_put(service, platform, monkeypatch):
     _create(service)
     bot = _activate(service, "bot-uu-viet", monkeypatch)
@@ -706,8 +834,13 @@ def test_language_is_saved_and_composed_into_prompt(service, platform):
 
 def test_route_models_accept_language_and_daily_limit():
     created = ChannelBotCreate(
-        name="Bot", channel="Telegram", language="Tiếng Anh", daily_limit=5
+        name="Bot",
+        channel="Telegram",
+        model="gpt-4o",
+        language="Tiếng Anh",
+        daily_limit=5,
     )
+    assert created.model == "gpt-4o"
     assert created.language == "Tiếng Anh"
     assert created.daily_limit == 5
 
@@ -878,7 +1011,9 @@ def test_groups_read_from_channel_store(service, platform):
     assert bot["groups"][0]["last_seen"]
     assert bot["group"] == bot["groups"][0]
 
-    other = service.create_bot({"name": "Bot Khong Nhom", "channel": "Telegram"})
+    other = service.create_bot(
+        {"name": "Bot Khong Nhom", "channel": "Telegram", "model": "gpt-4o"}
+    )
     assert other["groups"] == []
     assert other["group"] is None
 
@@ -1033,6 +1168,97 @@ def test_chat_runs_agent_without_sending(service, platform, monkeypatch):
     assert raised.value.status == 409
 
 
+def test_chat_passes_stored_model(service, platform):
+    bot = _create(service, model="gpt-4o")
+    result = asyncio.run(
+        service.chat(bot["id"], {"content": "Xin chao"}, "user-1")
+    )
+    assert result == {"content": "Tra loi thu", "source": "test"}
+    call = platform.agent_api.calls[-1]
+    assert call["body"]["model"] == bot["id"]
+    assert call["model"] == "gpt-4o"
+
+
+def test_chat_requires_stored_model(service, platform):
+    bot = _create(service)
+    _strip_stored_model(platform, bot["id"])
+    with pytest.raises(ServiceError) as raised:
+        asyncio.run(service.chat(bot["id"], {"content": "Xin chao"}, "user-1"))
+    assert raised.value.status == 422
+    assert raised.value.code == "channel_bot_model_required"
+    assert platform.agent_api.calls == []
+
+
+def test_personal_activation_binds_owner_and_rejects_another_subject(
+    service, platform, monkeypatch
+):
+    personal = TrustedRequestContext(subject=USER, tenant_id=PERSONAL_TENANT)
+    bot = _create(service, trusted=personal)
+    _activate(service, bot["id"], monkeypatch, trusted=personal)
+    profile = platform.repository.profile_path(bot["id"])
+    owner = platform.channels.repository.read_owner(profile)
+    assert owner["user_id"] == USER
+    assert owner["tenant_id"] == PERSONAL_TENANT
+    assert owner["organization_id"] == ""
+    assert platform.channels._require_owner_binding(bot["id"], profile)["user_id"] == USER
+
+    other = TrustedRequestContext(subject="user-2", tenant_id=PERSONAL_TENANT)
+    with pytest.raises(ServiceError) as raised:
+        service.patch_bot(bot["id"], {"status": "active"}, trusted=other)
+    assert raised.value.status == 403
+    assert raised.value.code == "channel_owner_mismatch"
+
+
+def test_organization_activation_writes_no_personal_owner(service, platform, monkeypatch):
+    bot = _create(service)
+    _activate(service, bot["id"], monkeypatch)
+    profile = platform.repository.profile_path(bot["id"])
+    assert platform.channels.repository.read_owner(profile) is None
+
+
+def test_personal_zalo_qr_start_binds_owner(service, platform, monkeypatch):
+    personal = TrustedRequestContext(subject=USER, tenant_id=PERSONAL_TENANT)
+    bot = _create(service, name="Bot Zalo Personal", channel="ZaloCN", trusted=personal)
+    monkeypatch.setattr(
+        service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
+    )
+
+    async def channel_qr(_agent_id):
+        return {
+            "status": "qr",
+            "image_base64": base64.b64encode(ZALO_QR_PNG).decode("ascii"),
+        }
+
+    monkeypatch.setattr(service.channels, "channel_qr", channel_qr)
+    started = asyncio.run(service.start_zalo_qr(bot["id"], trusted=personal))
+    assert started["session_id"]
+    profile = platform.repository.profile_path(bot["id"])
+    owner = platform.channels.repository.read_owner(profile)
+    assert owner["user_id"] == USER
+    assert owner["tenant_id"] == PERSONAL_TENANT
+    assert owner["organization_id"] == ""
+    assert platform.channels._require_owner_binding(bot["id"], profile)["user_id"] == USER
+
+
+def test_personal_chat_uses_the_personal_trusted_context(service, platform):
+    personal = TrustedRequestContext(subject=USER, tenant_id=PERSONAL_TENANT)
+    _create(service)
+    result = asyncio.run(
+        service.chat(
+            "bot-uu-viet",
+            {"content": "Xin chao"},
+            USER,
+            trusted=personal,
+        )
+    )
+    assert result == {"content": "Tra loi thu", "source": "test"}
+    call = platform.agent_api.calls[-1]
+    assert call["trusted"] == personal
+    assert call["trusted"].subject == USER
+    assert call["trusted"].tenant_id == PERSONAL_TENANT
+    assert call["trusted"].organization_id == ""
+
+
 # -- routes ---------------------------------------------------------------
 
 
@@ -1043,6 +1269,44 @@ def _sign(method: str, path: str) -> dict[str, str]:
             TOKEN, method, path, USER, TENANT, ORGANIZATION
         ),
     }
+
+
+def _personal_headers(
+    method: str,
+    path: str,
+    *,
+    subject: str = USER,
+    tenant: str = PERSONAL_TENANT,
+) -> dict[str, str]:
+    return {
+        "x-xnobrain-org-admin-user": subject,
+        "x-xnobrain-org-admin-signature": org_admin_signature(
+            TOKEN, method, path, subject, tenant, ""
+        ),
+        TRUSTED_SUBJECT_HEADER: subject,
+        TRUSTED_TENANT_HEADER: tenant,
+        TRUSTED_ORGANIZATION_HEADER: "",
+        TRUSTED_SIGNATURE_HEADER: principal_signature(TOKEN, subject, tenant, ""),
+    }
+
+
+def _use_personal_workspace(monkeypatch, *, owner_tenant: str | None = PERSONAL_TENANT) -> None:
+    monkeypatch.delenv("RUNTIME_WORKSPACE_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("RUNTIME_WORKSPACE_OWNER_KIND", raising=False)
+    if owner_tenant is None:
+        monkeypatch.delenv("RUNTIME_WORKSPACE_OWNER_TENANT_ID", raising=False)
+    else:
+        monkeypatch.setenv("RUNTIME_WORKSPACE_OWNER_TENANT_ID", owner_tenant)
+
+
+def _get_channel_bots(app, headers=None):
+    path = f"{API_PREFIX}/channel-bots"
+
+    async def scenario():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            return await client.get(path, headers=headers)
+
+    return asyncio.run(scenario())
 
 
 class _Handlers:
@@ -1106,6 +1370,222 @@ def test_routes_require_signature_and_expose_v2_shape(app, service):
             assert bot["channel"] == "Telegram"
             assert bot["key_masked"] == ""
             assert bot["group"] is None
+
+    asyncio.run(scenario())
+
+
+def test_personal_route_accepted_with_env_tenant(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    response = _get_channel_bots(app, _personal_headers("GET", path))
+    assert response.status_code == 200
+
+
+def test_personal_route_accepted_without_env_tenant(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch, owner_tenant=None)
+    path = f"{API_PREFIX}/channel-bots"
+    response = _get_channel_bots(app, _personal_headers("GET", path))
+    assert response.status_code == 200
+
+
+def _assert_personal_rejected(app, headers):
+    response = _get_channel_bots(app, headers)
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "org_admin_signature_required"
+
+
+def test_personal_route_rejects_missing_principal_headers(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("GET", path)
+    headers.pop(TRUSTED_SUBJECT_HEADER)
+    headers.pop(TRUSTED_TENANT_HEADER)
+    headers.pop(TRUSTED_ORGANIZATION_HEADER)
+    headers.pop(TRUSTED_SIGNATURE_HEADER)
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_forged_principal_signature(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("GET", path)
+    headers[TRUSTED_SIGNATURE_HEADER] = "0" * 64
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_principal_subject_mismatch(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("GET", path, subject=USER)
+    headers[TRUSTED_SUBJECT_HEADER] = "user-2"
+    headers[TRUSTED_SIGNATURE_HEADER] = principal_signature(TOKEN, "user-2", PERSONAL_TENANT, "")
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_tenant_that_differs_from_env(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch, owner_tenant=TENANT)
+    path = f"{API_PREFIX}/channel-bots"
+    _assert_personal_rejected(app, _personal_headers("GET", path))
+
+
+def test_personal_route_rejects_principal_with_organization(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("GET", path)
+    headers[TRUSTED_ORGANIZATION_HEADER] = ORGANIZATION
+    headers[TRUSTED_SIGNATURE_HEADER] = principal_signature(
+        TOKEN, USER, PERSONAL_TENANT, ORGANIZATION
+    )
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_signature_computed_with_organization(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("GET", path)
+    headers["x-xnobrain-org-admin-signature"] = org_admin_signature(
+        TOKEN, "GET", path, USER, PERSONAL_TENANT, ORGANIZATION
+    )
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_signature_for_another_path(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("GET", f"{path}/other")
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_signature_for_another_method(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    path = f"{API_PREFIX}/channel-bots"
+    headers = _personal_headers("POST", path)
+    _assert_personal_rejected(app, headers)
+
+
+def test_personal_route_rejects_organization_owner_kind_without_org_env(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    monkeypatch.setenv("RUNTIME_WORKSPACE_OWNER_KIND", " Organization ")
+    path = f"{API_PREFIX}/channel-bots"
+    _assert_personal_rejected(app, _personal_headers("GET", path))
+
+
+def test_personal_route_rejects_empty_service_token(app, service, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    monkeypatch.setenv("RUNTIME_INTERNAL_SERVICE_TOKEN", "")
+    path = f"{API_PREFIX}/channel-bots"
+    _assert_personal_rejected(app, _personal_headers("GET", path))
+
+
+def test_organization_route_accepts_org_signature_and_rejects_personal_signature(app, service):
+    path = f"{API_PREFIX}/channel-bots"
+    accepted = _get_channel_bots(app, _sign("GET", path))
+    assert accepted.status_code == 200
+    rejected = _get_channel_bots(app, _personal_headers("GET", path))
+    assert rejected.status_code == 401
+    assert rejected.json()["error"]["code"] == "org_admin_signature_required"
+
+
+def test_personal_route_forwards_trusted_context(app, service, platform, monkeypatch):
+    _use_personal_workspace(monkeypatch)
+    _patch_get_me(monkeypatch)
+    _patch_control(monkeypatch, _FakeControl())
+    path = f"{API_PREFIX}/channel-bots"
+    bot_path = f"{path}/bot-ca-nhan"
+
+    async def scenario():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            created = await client.post(
+                path,
+                json={
+                    "name": "Bot Cá Nhân",
+                    "channel": "Telegram",
+                    "model": "gpt-4o",
+                    "prompt": "Hỗ trợ khách hàng",
+                },
+                headers=_personal_headers("POST", path),
+            )
+            assert created.status_code == 201
+            credential = await client.put(
+                f"{bot_path}/credential",
+                json={"key": BOT_TOKEN},
+                headers=_personal_headers("PUT", f"{bot_path}/credential"),
+            )
+            assert credential.status_code == 200
+            active = await client.patch(
+                bot_path,
+                json={"status": "active"},
+                headers=_personal_headers("PATCH", bot_path),
+            )
+            assert active.status_code == 200
+            chat = await client.post(
+                f"{bot_path}/chat",
+                json={"content": "Xin chao"},
+                headers=_personal_headers("POST", f"{bot_path}/chat"),
+            )
+            assert chat.status_code == 200
+
+    asyncio.run(scenario())
+    profile = platform.repository.profile_path("bot-ca-nhan")
+    owner = platform.channels.repository.read_owner(profile)
+    assert owner["user_id"] == USER
+    assert owner["tenant_id"] == PERSONAL_TENANT
+    call = platform.agent_api.calls[-1]
+    assert call["trusted"].subject == USER
+    assert call["trusted"].tenant_id == PERSONAL_TENANT
+    assert call["trusted"].organization_id == ""
+
+
+def test_routes_create_and_patch_require_model(app, service):
+    path = f"{API_PREFIX}/channel-bots"
+
+    async def scenario():
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            missing = await client.post(
+                path,
+                json={"name": "Bot Thiếu Model", "channel": "Telegram"},
+                headers=_sign("POST", path),
+            )
+            assert missing.status_code == 422
+            assert (
+                missing.json()["error"]["code"] == "channel_bot_model_required"
+            )
+            empty = await client.post(
+                path,
+                json={
+                    "name": "Bot Rỗng Model",
+                    "channel": "Telegram",
+                    "model": "   ",
+                },
+                headers=_sign("POST", path),
+            )
+            assert empty.status_code == 422
+            assert empty.json()["error"]["code"] == "channel_bot_model_required"
+
+            created = await client.post(
+                path,
+                json={
+                    "name": "Bot Có Model",
+                    "channel": "Telegram",
+                    "model": "gpt-4o",
+                },
+                headers=_sign("POST", path),
+            )
+            assert created.status_code == 201
+            bot_path = f"{path}/{created.json()['data']['id']}"
+            for value in ("", None):
+                cleared = await client.patch(
+                    bot_path,
+                    json={"model": value},
+                    headers=_sign("PATCH", bot_path),
+                )
+                assert cleared.status_code == 422
+                assert (
+                    cleared.json()["error"]["code"]
+                    == "channel_bot_model_required"
+                )
 
     asyncio.run(scenario())
 

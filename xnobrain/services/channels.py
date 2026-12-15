@@ -1376,11 +1376,18 @@ class ChannelsService:
             "run_mode": "background",
             "idempotency_key": _turn_idempotency_key(request["platform"], request["message_id"]),
         }
-        channel_model = self._channel_model(
-            self.repository.config(profile), request["platform"]
-        )
+        profile_config = self.repository.config(profile)
+        channel_model = self._channel_model(profile_config, request["platform"])
         if channel_model:
             run_body["model"] = channel_model
+        agent_config = profile_config.get("agent")
+        bot_prompt = (
+            str(agent_config.get("system_prompt") or "").strip()
+            if isinstance(agent_config, Mapping)
+            else ""
+        )
+        if bot_prompt:
+            run_body["_channel_bot_prompt"] = bot_prompt
         if group_turn:
             await self._consume_group_turn(
                 profile,

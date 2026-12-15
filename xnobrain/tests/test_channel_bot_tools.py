@@ -135,6 +135,7 @@ class ChannelBotToolTests(unittest.TestCase):
                 "bot": {
                     "name": "CSKH",
                     "channel": "Telegram",
+                    "model": "gpt-4o",
                     "prompt": "Trả lời khách hàng.",
                     "filters": {"scope": ["đơn hàng"]},
                 },
@@ -145,6 +146,7 @@ class ChannelBotToolTests(unittest.TestCase):
         body = self.service.calls[0][1]
         self.assertEqual(body["name"], "CSKH")
         self.assertEqual(body["channel"], "Telegram")
+        self.assertEqual(body["model"], "gpt-4o")
         self.assertEqual(body["filters"]["scope"], ["đơn hàng"])
         self.assertNotIn("key_masked", result["bot"])
         self.assertIn("Agent → Bot hỗ trợ kênh → CSKH → tab Kênh", result["bot"]["next_steps"])
@@ -164,6 +166,37 @@ class ChannelBotToolTests(unittest.TestCase):
             [("patch_bot", "bot-1", {"tone": "Ngắn gọn"})],
         )
         self.assertIn("next_steps", result["bot"])
+
+    def test_update_passes_model_and_serves_activation_guard_error(self):
+        result = self._call(
+            {
+                "action": "update",
+                "bot_id": "bot-1",
+                "bot": {"status": "active", "model": "claude-3.7"},
+            }
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            self.service.calls[-1],
+            ("patch_bot", "bot-1", {"status": "active", "model": "claude-3.7"}),
+        )
+
+        self.service.error = ServiceError(
+            "channel bot model is required",
+            status=422,
+            code="channel_bot_model_required",
+        )
+        failed = self._call(
+            {"action": "update", "bot_id": "bot-1", "bot": {"status": "active"}}
+        )
+        self.assertFalse(failed["success"])
+        self.assertEqual(
+            failed["error"],
+            {
+                "code": "channel_bot_model_required",
+                "message": "channel bot model is required",
+            },
+        )
 
     def test_connected_bot_has_no_next_steps(self):
         self.service.bot = _dto(connected=True)
@@ -371,6 +404,7 @@ class ChannelBotRegistrationTests(unittest.TestCase):
         for name in properties:
             self.assertNotIn("token", name)
             self.assertNotIn("secret", name)
+        self.assertIn("model", properties["bot"]["description"])
         self.assertIn("never accepts tokens", schema["description"])
         self.assertIn(tools.TOOL_NAME, tools.CHANNEL_BOTS_GUIDANCE)
         self.assertIn("Agent → Bot hỗ trợ kênh", tools.CHANNEL_BOTS_GUIDANCE)

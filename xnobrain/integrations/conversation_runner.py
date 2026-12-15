@@ -47,6 +47,52 @@ _ALIAS_REPAIR_NOTICE = re.compile(
     r"^[^\n]*\U0001f527 Auto-repaired tool name: 'xno_[0-9a-f]{24}' -> '[^'\n]+'[ \t]*$\n?",
     re.MULTILINE,
 )
+_CHANNEL_BOT_TURN_CONTEXT_HEADER = (
+    "[Hướng dẫn bắt buộc của bot — áp dụng cho câu trả lời này, "
+    "kể cả khi các câu trả lời trước chưa làm đúng]"
+)
+_CHANNEL_BOT_TURN_CONTEXT_MARKER = f"\n\n{_CHANNEL_BOT_TURN_CONTEXT_HEADER}"
+
+
+def _strip_channel_bot_turn_context(messages: Any) -> Any:
+    """Remove historical channel-bot user-message injections before replay."""
+    if not isinstance(messages, list):
+        return messages
+    cleaned: list[Any] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            cleaned.append(message)
+            continue
+        api_content = message.get("api_content")
+        if not isinstance(api_content, str) or _CHANNEL_BOT_TURN_CONTEXT_MARKER not in api_content:
+            cleaned.append(message)
+            continue
+        prefix = api_content.split(_CHANNEL_BOT_TURN_CONTEXT_MARKER, 1)[0]
+        updated = dict(message)
+        if updated.get("content") == prefix:
+            updated.pop("api_content", None)
+        else:
+            updated["api_content"] = prefix
+        cleaned.append(updated)
+    return cleaned
+
+
+def _install_channel_bot_history_filter(session_db: Any) -> None:
+    """Ensure every session-DB history reload drops historical bot notes."""
+    if session_db is None:
+        return
+    cls = type(session_db)
+    original = getattr(cls, "get_messages_as_conversation", None)
+    if not callable(original) or getattr(
+        original, "_xnobrain_channel_bot_filter", False
+    ):
+        return
+
+    def get_messages_as_conversation(self, *args: Any, **kwargs: Any) -> Any:
+        return _strip_channel_bot_turn_context(original(self, *args, **kwargs))
+
+    get_messages_as_conversation._xnobrain_channel_bot_filter = True
+    cls.get_messages_as_conversation = get_messages_as_conversation
 
 
 def strip_tool_alias_notices(text: str) -> str:
@@ -434,6 +480,7 @@ class ConversationRunnerMixin:
 
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
+            "_channel_bot_prompt": body.get("_channel_bot_prompt"),
             "_target_agent_prompt": body.get("_target_agent_prompt"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
@@ -1047,6 +1094,12 @@ class ConversationRunnerMixin:
             "reasoning": str(prepared.get("route_reasoning") or ""),
             "tier": str(prepared.get("smart_route_tier") or ""),
         }
+        channel_bot_prompt = str(prepared.get("_channel_bot_prompt") or "").strip()
+        channel_bot_turn_notes = (
+            f"{_CHANNEL_BOT_TURN_CONTEXT_HEADER}\n\n{channel_bot_prompt}"
+            if channel_bot_prompt
+            else ""
+        )
         configured_reasoning = (
             str(
                 self._get_nested(
@@ -1094,6 +1147,12 @@ class ConversationRunnerMixin:
                         agent = super()._create_agent(*args, **kwargs)
                 else:
                     agent = super()._create_agent(*args, **kwargs)
+                # Stage per-run channel bot instructions on the current user
+                # message; Hermes consumes and clears this one-shot note.
+                agent._gateway_turn_context_notes = channel_bot_turn_notes
+                _install_channel_bot_history_filter(
+                    getattr(agent, "_session_db", None)
+                )
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
@@ -1960,6 +2019,10 @@ class ConversationRunnerMixin:
                 )
                 or None
             )
+            if channel_bot_prompt:
+                feature_prompt = "\n\n".join(
+                    filter(None, (channel_bot_prompt, feature_prompt))
+                )
             target_agent_prompt = str(prepared.get("_target_agent_prompt") or "").strip()
             if target_agent_prompt:
                 feature_prompt = "\n\n".join(filter(None, (target_agent_prompt, feature_prompt)))
@@ -2024,7 +2087,9 @@ class ConversationRunnerMixin:
                 history = (
                     []
                     if room_isolated
-                    else await adapter._conversation_history_for_session(conversation_id)
+                    else _strip_channel_bot_turn_context(
+                        await adapter._conversation_history_for_session(conversation_id)
+                    )
                 )
                 if smart_route_name and not first_turn:
                     try:

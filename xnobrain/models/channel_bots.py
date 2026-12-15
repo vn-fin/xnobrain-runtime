@@ -12,6 +12,19 @@ ChannelBotStatus = Literal["draft", "active", "paused"]
 _MAX_CONTEXT_ITEMS = 50
 
 
+def _model_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("model must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("model contains invalid control characters")
+    return cleaned
+
+
 def _bounded_list(value: Any, *, limit: int = 100, item_length: int = 200) -> list[str]:
     if value is None:
         return []
@@ -95,6 +108,12 @@ class ChannelBotCreate(BaseModel):
     tools: list[str] = Field(default_factory=list)
     context: ChannelBotContext = Field(default_factory=ChannelBotContext)
     daily_limit: int | None = Field(default=None, ge=1, le=MAX_GROUP_DAILY_LIMIT)
+    model: str | None = Field(default=None, max_length=256)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _model(cls, value: Any) -> str | None:
+        return _model_value(value)
 
     @field_validator("name")
     @classmethod
@@ -135,6 +154,12 @@ class ChannelBotPatch(BaseModel):
     tools: list[str] | None = None
     context: ChannelBotContext | None = None
     daily_limit: int | None = Field(default=None, ge=1, le=MAX_GROUP_DAILY_LIMIT)
+    model: str | None = Field(default=None, max_length=256)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _model(cls, value: Any) -> str | None:
+        return _model_value(value)
 
     @field_validator("name")
     @classmethod
