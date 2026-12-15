@@ -59,7 +59,6 @@ class RunAdmissionService:
         for name in (
             "_agent_maker_principal",
             "_brain_workspace_principal",
-
             "_channel_connect_principal",
             "_custom_page_principal",
         ):

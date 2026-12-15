@@ -85,9 +85,7 @@ def _install_channel_bot_history_filter(session_db: Any) -> None:
         return
     cls = type(session_db)
     original = getattr(cls, "get_messages_as_conversation", None)
-    if not callable(original) or getattr(
-        original, "_xnobrain_channel_bot_filter", False
-    ):
+    if not callable(original) or getattr(original, "_xnobrain_channel_bot_filter", False):
         return
 
     def get_messages_as_conversation(self, *args: Any, **kwargs: Any) -> Any:
@@ -663,7 +661,6 @@ class ConversationRunnerMixin:
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
             "_brain_workspace_principal": body.get("_brain_workspace_principal"),
-
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_channel_bot_prompt": body.get("_channel_bot_prompt"),
@@ -1340,9 +1337,7 @@ class ConversationRunnerMixin:
                 # Stage per-run channel bot instructions on the current user
                 # message; Hermes consumes and clears this one-shot note.
                 agent._gateway_turn_context_notes = channel_bot_turn_notes
-                _install_channel_bot_history_filter(
-                    getattr(agent, "_session_db", None)
-                )
+                _install_channel_bot_history_filter(getattr(agent, "_session_db", None))
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
@@ -2220,9 +2215,7 @@ class ConversationRunnerMixin:
                 or None
             )
             if channel_bot_prompt:
-                feature_prompt = "\n\n".join(
-                    filter(None, (channel_bot_prompt, feature_prompt))
-                )
+                feature_prompt = "\n\n".join(filter(None, (channel_bot_prompt, feature_prompt)))
             target_agent_prompt = str(prepared.get("_target_agent_prompt") or "").strip()
             if target_agent_prompt:
                 feature_prompt = "\n\n".join(filter(None, (target_agent_prompt, feature_prompt)))
