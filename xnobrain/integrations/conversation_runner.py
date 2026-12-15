@@ -46,6 +46,10 @@ _ALIAS_REPAIR_NOTICE = re.compile(
     r"^[^\n]*\U0001f527 Auto-repaired tool name: 'xno_[0-9a-f]{24}' -> '[^'\n]+'[ \t]*$\n?",
     re.MULTILINE,
 )
+_CHANNEL_BOT_TURN_CONTEXT_HEADER = (
+    "[Hướng dẫn bắt buộc của bot — áp dụng cho câu trả lời này, "
+    "kể cả khi các câu trả lời trước chưa làm đúng]"
+)
 
 
 def strip_tool_alias_notices(text: str) -> str:
@@ -431,6 +435,7 @@ class ConversationRunnerMixin:
 
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
+            "_channel_bot_prompt": body.get("_channel_bot_prompt"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
         }
@@ -1043,6 +1048,12 @@ class ConversationRunnerMixin:
             "reasoning": str(prepared.get("route_reasoning") or ""),
             "tier": str(prepared.get("smart_route_tier") or ""),
         }
+        channel_bot_prompt = str(prepared.get("_channel_bot_prompt") or "").strip()
+        channel_bot_turn_notes = (
+            f"{_CHANNEL_BOT_TURN_CONTEXT_HEADER}\n\n{channel_bot_prompt}"
+            if channel_bot_prompt
+            else ""
+        )
         configured_reasoning = (
             str(
                 self._get_nested(
@@ -1090,6 +1101,9 @@ class ConversationRunnerMixin:
                         agent = super()._create_agent(*args, **kwargs)
                 else:
                     agent = super()._create_agent(*args, **kwargs)
+                # Stage per-run channel bot instructions on the current user
+                # message; Hermes consumes and clears this one-shot note.
+                agent._gateway_turn_context_notes = channel_bot_turn_notes
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
@@ -1952,6 +1966,10 @@ class ConversationRunnerMixin:
                 )
                 or None
             )
+            if channel_bot_prompt:
+                feature_prompt = "\n\n".join(
+                    filter(None, (channel_bot_prompt, feature_prompt))
+                )
             image_guidance = (
                 "For scanned PDFs, render pages and inspect the resulting images with vision_analyze. "
                 "Rendering a page or failing to extract text does not mean it has been visually inspected. "

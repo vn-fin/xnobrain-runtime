@@ -577,6 +577,7 @@ class ConversationRunService:
             # Host authority is never accepted from the request body.
             payload.pop("_channel_host_authority", None)
             payload.pop("_channel_host_authority_data", None)
+            payload.pop("_channel_bot_prompt", None)
             payload.pop("attachment", None)
             payload.pop("attachments", None)
             payload["input"] = runner_message
@@ -602,6 +603,9 @@ class ConversationRunService:
                 payload["_mcp_grant"] = mcp_grant
             if host is not None:
                 payload["_channel_host_authority"] = host
+                channel_bot_prompt = str(body.get("_channel_bot_prompt") or "").strip()
+                if channel_bot_prompt:
+                    payload["_channel_bot_prompt"] = channel_bot_prompt
 
             if (
                 context.get("owner_kind") == "personal"
