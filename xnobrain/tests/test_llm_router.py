@@ -929,6 +929,15 @@ class LLMRouterConfigTests(unittest.TestCase):
         self.assertNotIn("fallback_providers", config)
         self.assertEqual(config["agent"]["reasoning_effort"], "high")
 
+    def test_normalize_bounds_silent_streams_without_replacing_a_chosen_limit(self) -> None:
+        config: dict[str, Any] = {}
+        normalize_llm_router_config(config, "cx/gpt-5.4")
+        self.assertEqual(config["agent"]["local_stream_stale_timeout"], 300)
+
+        chosen = {"agent": {"local_stream_stale_timeout": 600}}
+        normalize_llm_router_config(chosen, "cx/gpt-5.4")
+        self.assertEqual(chosen["agent"]["local_stream_stale_timeout"], 600)
+
     def test_router_headers_use_provisioned_workload_identity(self) -> None:
         with patch.dict(
             os.environ,
