@@ -434,6 +434,7 @@ class ConversationRunnerMixin:
 
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
+            "_target_agent_prompt": body.get("_target_agent_prompt"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
         }
@@ -1959,6 +1960,9 @@ class ConversationRunnerMixin:
                 )
                 or None
             )
+            target_agent_prompt = str(prepared.get("_target_agent_prompt") or "").strip()
+            if target_agent_prompt:
+                feature_prompt = "\n\n".join(filter(None, (target_agent_prompt, feature_prompt)))
             image_guidance = (
                 "For scanned PDFs, render pages and inspect the resulting images with vision_analyze. "
                 "Rendering a page or failing to extract text does not mean it has been visually inspected. "

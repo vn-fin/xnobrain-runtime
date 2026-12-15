@@ -110,6 +110,7 @@ class ConversationRunRepositoryMixin:
                 "attachment",
                 "attachments",
                 "image_paths",
+                "target_agent_id",
             )
             if key in body
         }
