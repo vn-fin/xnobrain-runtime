@@ -47,6 +47,15 @@ class PluginMcpConnection(BaseModel):
 class ProviderConnection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     connection_id: UUID
+    connection_revision: int | None = Field(default=None, ge=1)
+
+
+class PluginMcpReconnect(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    catalog_id: str | None = Field(default=None, min_length=1, max_length=128)
+    connection_id: UUID | None = None
+    connection_revision: int | None = Field(default=None, ge=1)
 
 
 class ExtensionApproval(BaseModel):
@@ -99,6 +108,7 @@ class IntegrationOperationServer(BaseModel):
 
     url: str
     xnobrain_connection_id: str | None = Field(default=None, max_length=128)
+    xnobrain_connection_revision: int | None = Field(default=None, ge=1)
 
 
 class IntegrationOperationRequest(BaseModel):
@@ -110,6 +120,9 @@ class IntegrationOperationRequest(BaseModel):
     action: Literal["enable", "disable", "detach", "remove", "create"]
     expected_revision: int = Field(ge=-1)
     connection_id: str | None = Field(default=None, max_length=128)
+    connection_revision: int | None = Field(default=None, ge=1)
+    expected_connection_id: str | None = Field(default=None, max_length=128)
+    expected_connection_revision: int | None = Field(default=None, ge=1)
     server: IntegrationOperationServer | None = None
 
     @model_validator(mode="after")

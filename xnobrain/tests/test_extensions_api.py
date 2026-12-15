@@ -1372,6 +1372,43 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(self.extensions.worker._process, operation)
         self.assertEqual(raised.exception.code, "plugin_id_mismatch")
 
+    async def test_plugin_mcp_reconnect_accepts_optional_connection_binding_body(self):
+        from xnobrain.integrations import control_grants, managed_mcp
+
+        state = extension_policy.load_state(self.profile)
+        state["mcp"]["notion"] = {
+            "server_name": "xnobrain-notion",
+            "state": "enabled",
+            "enabled": True,
+            "revision": 1,
+            "connection_id": "11111111-1111-4111-8111-111111111111",
+            "connection_revision": 1,
+        }
+        extension_policy.save_state(self.profile, state)
+        conn_id = "22222222-2222-4222-8222-222222222222"
+        with (
+            patch.object(control_grants, "set"),
+            patch.object(managed_mcp, "reconnect_profile_mcp", return_value="reconnected"),
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            res = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/mcp/reconnect?catalog_id=notion",
+                headers=self.headers(),
+                json={"connection_id": conn_id, "connection_revision": 3},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        saved = extension_policy.load_state(self.profile)["mcp"]["notion"]
+        self.assertEqual(saved["connection_id"], conn_id)
+        self.assertEqual(saved["connection_revision"], 3)
+        self.assertEqual(saved["revision"], 2)
+
+        invalid = await self.client.post(
+            f"{API_PREFIX}/agents-plugins/research/mcp/reconnect?catalog_id=notion",
+            headers=self.headers(),
+            json={"connection_id": "not-a-uuid", "connection_revision": 3},
+        )
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+
 
 if __name__ == "__main__":
     unittest.main()

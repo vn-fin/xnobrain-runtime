@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
@@ -401,13 +402,13 @@ class FT0016ContractTests(unittest.TestCase):
         self.assertIn("docs", extension_engine.effective_mcp_servers(self.profile))
 
     def test_item6_and_7_operations_ledger_revisions_and_gateway(self):
-        # Inventory reports integration_ops_version: 2.
+        # Inventory reports integration_ops_version: 3.
         with (
             patch.object(extension_engine, "plugin_inventory", return_value=[]),
             patch.object(extension_engine, "mcp_status", return_value=[]),
         ):
             inv = self.ext_service.list_plugins("research", self.trusted)
-        self.assertEqual(inv["integration_ops_version"], 2)
+        self.assertEqual(inv["integration_ops_version"], 3)
 
         # Unknown op_id -> 404 integration_op_unknown.
         with self.assertRaises(ServiceError) as unknown_err:
@@ -899,6 +900,246 @@ class FT0016ContractTests(unittest.TestCase):
         for idx in range(10):
             self.assertNotIn(f"op-old-{idx}", kept_ids)
         self.assertEqual(len(pruned), 521)
+
+    def test_binding_version_lock_blocks_stale_plugin_and_catalog_disconnects(self):
+        # Set up an installed native plugin with provider.json at revision 1.
+        plugin_dir = self.profile / "plugins" / "sepay"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "provider.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "sepay",
+                    "revision": 1,
+                    "version": "1.0.0",
+                    "name": {"en": "SePay"},
+                    "description": {"en": "Bank webhook"},
+                    "tools": [
+                        {
+                            "name": "list_tx",
+                            "mode": "read",
+                            "description": "List transactions",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"id": {"type": "string"}},
+                            },
+                        }
+                    ],
+                    "connection_fields": [
+                        {
+                            "name": "api_token",
+                            "kind": "text",
+                            "secret": True,
+                            "required": True,
+                            "max_length": 128,
+                            "label": {"en": "API token"},
+                        }
+                    ],
+                    "skill": {
+                        "name": "sepay",
+                        "path": "skills/sepay/SKILL.md",
+                        "description": "Bank webhook",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        digest = extension_policy.tree_digest(plugin_dir)
+        state = extension_policy.load_state(self.profile)
+        state["plugins"]["sepay"] = {
+            "revision": 1,
+            "artifact_digest": digest,
+            "scan": {"status": "COMPLETED", "verdict": "clean", "artifact_digest": digest},
+            "approval": {"approved": True, "artifact_digest": digest},
+            "native_package": {
+                "schema_version": 1,
+                "definition_revision": 1,
+                "package_sha256": "a" * 64,
+            },
+        }
+        extension_policy.save_state(self.profile, state)
+        extension_engine.plugin_set_enabled(self.profile, "sepay", True)
+
+        conn_r2 = "22222222-2222-4222-8222-222222222222"
+        conn_r3 = "33333333-3333-4333-8333-333333333333"
+        with (
+            patch.object(extension_engine, "plugin_inventory") as mock_inv,
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            mock_inv.return_value = [{"id": "sepay", "name": "SePay", "enabled": True}]
+            bind_r2 = self.ext_service.set_provider_connection(
+                "research",
+                "sepay",
+                {"connection_id": conn_r2, "connection_revision": 2},
+                self.trusted,
+            )
+            self.assertEqual(bind_r2["revision"], 2)
+            self.assertEqual(bind_r2["connection_revision"], 2)
+
+            inv2 = self.ext_service.list_plugins("research", self.trusted)
+            sepay_row = next(p for p in inv2["plugins"] if p["id"] == "sepay")
+            self.assertEqual(sepay_row["revision"], 2)
+            self.assertEqual(
+                sepay_row["provider_connection"],
+                {"connection_id": conn_r2, "connection_revision": 2},
+            )
+
+            # Rotating to r3 bumps plugin revision from 2 -> 3 and records r3.
+            bind_r3 = self.ext_service.set_provider_connection(
+                "research",
+                "sepay",
+                {"connection_id": conn_r3, "connection_revision": 3},
+                self.trusted,
+            )
+            self.assertEqual(bind_r3["revision"], 3)
+
+            # Stale same-connection downgrade on r3 -> r2 fails with 409 runtime_binding_conflict.
+            with self.assertRaises(ServiceError) as stale_put:
+                self.ext_service.set_provider_connection(
+                    "research",
+                    "sepay",
+                    {"connection_id": conn_r3, "connection_revision": 2},
+                    self.trusted,
+                )
+            self.assertEqual(stale_put.exception.status, 409)
+            self.assertEqual(stale_put.exception.code, "runtime_binding_conflict")
+
+        # Freezing native plugin detach with expected_revision -1 is rejected.
+        with self.assertRaises(ServiceError) as neg_detach:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-native-neg:research",
+                    "kind": "plugin",
+                    "target_id": "sepay",
+                    "action": "detach",
+                    "expected_revision": -1,
+                },
+                self.trusted,
+            )
+        self.assertEqual(neg_detach.exception.status, 409)
+        self.assertEqual(neg_detach.exception.code, "runtime_revision_conflict")
+
+        # Stale disconnect for r2 with expected plugin revision 2 (while active is 3) fails with 409.
+        with self.assertRaises(ServiceError) as stale_rev_rm:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-native-r2-rev:research",
+                    "kind": "plugin",
+                    "target_id": "sepay",
+                    "action": "remove",
+                    "expected_revision": 2,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                self.trusted,
+            )
+        self.assertEqual(stale_rev_rm.exception.status, 409)
+        self.assertEqual(stale_rev_rm.exception.code, "runtime_revision_conflict")
+
+        # Even if caller saw plugin revision 3, mismatched expected_connection_id/revision for r2 fails 409.
+        with self.assertRaises(ServiceError) as stale_bind_rm:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-native-r2-bind:research",
+                    "kind": "plugin",
+                    "target_id": "sepay",
+                    "action": "remove",
+                    "expected_revision": 3,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                self.trusted,
+            )
+        self.assertEqual(stale_bind_rm.exception.status, 409)
+        self.assertEqual(stale_bind_rm.exception.code, "runtime_binding_conflict")
+
+        # Verify r3 stays bound and enabled on Runtime.
+        current_state = extension_policy.load_state(self.profile)
+        self.assertEqual(
+            current_state["provider_connections"]["sepay"],
+            {"connection_id": conn_r3, "connection_revision": 3},
+        )
+        self.assertTrue(self.ext_service._plugin_enabled(self.profile, "sepay"))
+
+        # Catalog MCP: enable r2 -> enable/reconnect r3 -> stale remove for r2 fails 409 and keeps r3.
+        notion_recipe = {
+            "id": "notion",
+            "installability": "installable",
+            "recipe_revision": 1,
+            "mcp": {
+                "transport": "http",
+                "endpoint_mode": "static",
+                "auth": {"kind": "oauth"},
+            },
+        }
+        cat_trusted = SimpleNamespace(
+            subject="user-1",
+            tenant_id="tenant-1",
+            organization_id="org-1",
+            channel_manage_agent_id="research",
+            ownership_context={"owner_kind": "organization", "owner_id": "org-1"},
+            catalog_recipe=notion_recipe,
+        )
+        with patch.dict("os.environ", {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            en_r2 = self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-cat-r2:research",
+                    "kind": "catalog_mcp",
+                    "target_id": "notion",
+                    "action": "enable",
+                    "expected_revision": 0,
+                    "connection_id": conn_r2,
+                    "connection_revision": 2,
+                },
+                cat_trusted,
+            )
+            self.assertEqual(en_r2["revision"], 1)
+            with (
+                patch(
+                    "xnobrain.integrations.managed_mcp.reconnect_profile_mcp",
+                    return_value="reconnected",
+                ),
+                patch.object(extension_engine, "mcp_status", return_value=[]),
+            ):
+                self.ext_service.reconnect_plugin_mcp(
+                    "research",
+                    cat_trusted,
+                    {
+                        "catalog_id": "notion",
+                        "connection_id": conn_r3,
+                        "connection_revision": 3,
+                    },
+                )
+        after_reconnect = extension_policy.load_state(self.profile)["mcp"]["notion"]
+        self.assertEqual(after_reconnect["revision"], 2)
+        self.assertEqual(after_reconnect["connection_id"], conn_r3)
+        self.assertEqual(after_reconnect["connection_revision"], 3)
+
+        # Offline-style stale remove (expected_revision -1 or stale revision 2 with r2 binding) fails 409!
+        with self.assertRaises(ServiceError) as cat_stale_bind:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-cat-rm-r2:research",
+                    "kind": "catalog_mcp",
+                    "target_id": "notion",
+                    "action": "remove",
+                    "expected_revision": 2,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                cat_trusted,
+            )
+        self.assertEqual(cat_stale_bind.exception.status, 409)
+        self.assertEqual(cat_stale_bind.exception.code, "runtime_binding_conflict")
+        self.assertEqual(
+            extension_policy.load_state(self.profile)["mcp"]["notion"]["connection_id"],
+            conn_r3,
+        )
 
 
 if __name__ == "__main__":

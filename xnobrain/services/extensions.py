@@ -665,6 +665,7 @@ class ExtensionsService:
                 "Extension runtime is unavailable", status=503, code="extension_engine_unavailable"
             ) from error
         records = state["plugins"]
+        provider_connections = state.get("provider_connections") or {}
         result = []
         for item in plugins:
             plugin_id = str(item.get("id") or "")
@@ -696,47 +697,53 @@ class ExtensionsService:
                     "coverage": {"files_scanned": 0, "unsupported_files": []},
                     "findings": [],
                 }
-            result.append(
-                {
-                    "id": plugin_id,
-                    "kind": "native",
-                    "name": item.get("name", plugin_id),
-                    "version": item.get("version", ""),
-                    "source": item.get("source", "unknown"),
-                    "enabled": bool(item.get("enabled")),
-                    "hidden": bool(record.get("hidden", False)),
-                    "required": required,
-                    "system_managed": required,
-                    "artifact_digest": digest,
-                    "status": item.get("status", "enabled" if item.get("enabled") else "disabled"),
-                    "revision": int(record.get("revision", 1)),
-                    "provides_hooks": self._safe_names(item.get("provides_hooks")),
-                    "provides_skills": self._safe_names(item.get("provides_skills")),
-                    "format": str(item.get("format") or "native"),
-                    "commit": str(record.get("commit") or "")[:72],
-                    "pinned": bool(record.get("pinned")),
-                    "path": str(record.get("path") or "")[:512],
-                    "dropped_components": self._safe_names(item.get("dropped_components")),
-                    "mcp_servers": self._plugin_mcp_rows(
-                        profile,
-                        plugin_id,
-                        item.get("mcp_servers"),
-                        bool(item.get("enabled")),
-                        record,
+            plugin_row: dict[str, Any] = {
+                "id": plugin_id,
+                "kind": "native",
+                "name": item.get("name", plugin_id),
+                "version": item.get("version", ""),
+                "source": item.get("source", "unknown"),
+                "enabled": bool(item.get("enabled")),
+                "hidden": bool(record.get("hidden", False)),
+                "required": required,
+                "system_managed": required,
+                "artifact_digest": digest,
+                "status": item.get("status", "enabled" if item.get("enabled") else "disabled"),
+                "revision": int(record.get("revision", 1)),
+                "provides_hooks": self._safe_names(item.get("provides_hooks")),
+                "provides_skills": self._safe_names(item.get("provides_skills")),
+                "format": str(item.get("format") or "native"),
+                "commit": str(record.get("commit") or "")[:72],
+                "pinned": bool(record.get("pinned")),
+                "path": str(record.get("path") or "")[:512],
+                "dropped_components": self._safe_names(item.get("dropped_components")),
+                "mcp_servers": self._plugin_mcp_rows(
+                    profile,
+                    plugin_id,
+                    item.get("mcp_servers"),
+                    bool(item.get("enabled")),
+                    record,
+                ),
+                "scan": self._public_scan(scan),
+                "approval": {
+                    "required": not required,
+                    "approved": required
+                    or (
+                        bool(approval.get("approved")) and approval.get("artifact_digest") == digest
                     ),
-                    "scan": self._public_scan(scan),
-                    "approval": {
-                        "required": not required,
-                        "approved": required
-                        or (
-                            bool(approval.get("approved"))
-                            and approval.get("artifact_digest") == digest
-                        ),
-                        "artifact_digest": digest if required else approval.get("artifact_digest"),
-                    },
-                    "native_package": self._public_native_package(record.get("native_package")),
-                }
-            )
+                    "artifact_digest": digest if required else approval.get("artifact_digest"),
+                },
+                "native_package": self._public_native_package(record.get("native_package")),
+            }
+            bound = provider_connections.get(plugin_id)
+            if isinstance(bound, dict) and isinstance(bound.get("connection_id"), str):
+                prov_conn: dict[str, Any] = {"connection_id": bound["connection_id"]}
+                if isinstance(bound.get("connection_revision"), int) and not isinstance(
+                    bound.get("connection_revision"), bool
+                ):
+                    prov_conn["connection_revision"] = bound["connection_revision"]
+                plugin_row["provider_connection"] = prov_conn
+            result.append(plugin_row)
         mcp_rows = []
         by_id = {str(item.get("catalog_id")): item for item in mcp_status if isinstance(item, dict)}
         for catalog_id, record in state["mcp"].items():
@@ -744,20 +751,25 @@ class ExtensionsService:
                 continue
             server_name = record.get("server_name", "")
             status = by_id.get(catalog_id, {})
-            mcp_rows.append(
-                {
-                    "catalog_id": catalog_id,
-                    "kind": "mcp",
-                    "server_name": server_name,
-                    "enabled": bool(status.get("enabled", False)),
-                    "auth_configured": bool(record.get("auth_configured", False)),
-                    "connected": bool(status.get("connected", False)),
-                    "status": status.get("status", "configured"),
-                    "revision": int(record.get("revision", 1)),
-                    "recipe_revision": int(record.get("recipe_revision", 0)),
-                    "connection_generation": int(status.get("connection_generation", 0)),
-                }
-            )
+            mcp_row: dict[str, Any] = {
+                "catalog_id": catalog_id,
+                "kind": "mcp",
+                "server_name": server_name,
+                "enabled": bool(status.get("enabled", False)),
+                "auth_configured": bool(record.get("auth_configured", False)),
+                "connected": bool(status.get("connected", False)),
+                "status": status.get("status", "configured"),
+                "revision": int(record.get("revision", 1)),
+                "recipe_revision": int(record.get("recipe_revision", 0)),
+                "connection_generation": int(status.get("connection_generation", 0)),
+            }
+            if isinstance(record.get("connection_id"), str) and record.get("connection_id"):
+                mcp_row["connection_id"] = record["connection_id"]
+            if isinstance(record.get("connection_revision"), int) and not isinstance(
+                record.get("connection_revision"), bool
+            ):
+                mcp_row["connection_revision"] = record["connection_revision"]
+            mcp_rows.append(mcp_row)
         config = self._read_profile_config(profile)
         custom_servers = extension_engine._custom_mcp_servers(profile, config, state)
         stored_custom_revs = state.get("custom_mcp_revisions") or {}
@@ -782,7 +794,7 @@ class ExtensionsService:
             "custom_mcp_servers": custom_mcp_rows,
             "custom_mcp_revisions": custom_mcp_revisions,
             "mcp_detach_version": 2,
-            "integration_ops_version": 2,
+            "integration_ops_version": 3,
         }
 
     @staticmethod
@@ -846,12 +858,27 @@ class ExtensionsService:
             )
         return rows
 
+    @staticmethod
+    def _parse_optional_positive_int(raw: Any, *, message: str, code: str) -> int | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ServiceError(message, status=422, code=code)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as error:
+            raise ServiceError(message, status=422, code=code) from error
+        if value < 1:
+            raise ServiceError(message, status=422, code=code)
+        return value
+
     def set_provider_connection(self, agent_id, plugin_id, body, trusted):
         from uuid import UUID
 
         profile, _ = self._profile(agent_id, trusted)
         if not _PLUGIN_ID.fullmatch(str(plugin_id or "")):
             raise ServiceError("Unknown provider", status=422, code="invalid_provider")
+        entry: dict[str, Any] | None = None
         with self._lifecycle(agent_id):
             state = self._state(profile)
             record = state["plugins"].get(plugin_id)
@@ -860,13 +887,54 @@ class ExtensionsService:
             if self._installed_native_definition(profile, plugin_id, record) is None:
                 raise ServiceError("Unknown provider", status=422, code="invalid_provider")
             mappings = state.setdefault("provider_connections", {})
+            previous = mappings.get(plugin_id)
             if body is None:
-                mappings.pop(plugin_id, None)
+                if plugin_id in mappings:
+                    mappings.pop(plugin_id, None)
+                    if isinstance(record, dict):
+                        record["revision"] = int(record.get("revision", 1)) + 1
+                    state["revision"] = int(state.get("revision", 1)) + 1
+                self._save(profile, state)
             else:
-                mappings[plugin_id] = {"connection_id": str(UUID(str(body["connection_id"])))}
-            self._save(profile, state)
+                conn_id = str(UUID(str(body["connection_id"])))
+                conn_rev = self._parse_optional_positive_int(
+                    body.get("connection_revision"),
+                    message="Invalid connection revision",
+                    code="invalid_connection_revision",
+                )
+                if (
+                    isinstance(previous, dict)
+                    and previous.get("connection_id") == conn_id
+                    and conn_rev is not None
+                    and isinstance(previous.get("connection_revision"), int)
+                    and not isinstance(previous.get("connection_revision"), bool)
+                    and previous["connection_revision"] > conn_rev
+                ):
+                    raise ServiceError(
+                        "Provider connection revision is stale",
+                        status=409,
+                        code="runtime_binding_conflict",
+                    )
+                entry = {"connection_id": conn_id}
+                if conn_rev is not None:
+                    entry["connection_revision"] = conn_rev
+                if conn_rev is None or previous != entry:
+                    mappings[plugin_id] = entry
+                    if isinstance(record, dict):
+                        record["revision"] = int(record.get("revision", 1)) + 1
+                    state["revision"] = int(state.get("revision", 1)) + 1
+                self._save(profile, state)
         self._set_mcp_grant(profile, trusted)
-        return {"plugin_id": plugin_id, "configured": body is not None}
+        result: dict[str, Any] = {
+            "plugin_id": plugin_id,
+            "configured": body is not None,
+            "revision": int(record.get("revision", 1)) if isinstance(record, dict) else 0,
+        }
+        if entry is not None:
+            result["connection_id"] = entry["connection_id"]
+            if "connection_revision" in entry:
+                result["connection_revision"] = entry["connection_revision"]
+        return result
 
     def _installed_native_definition(
         self, profile: Path, plugin_id: str, record: Any
@@ -942,8 +1010,55 @@ class ExtensionsService:
         profile, _ = self._profile(agent_id, trusted)
         self._set_mcp_grant(profile, trusted)
         catalog_id = ""
+        conn_id: str | None = None
+        conn_rev: int | None = None
         if isinstance(body, dict):
             catalog_id = str(body.get("catalog_id") or "").strip()
+            raw_conn_id = body.get("connection_id")
+            if raw_conn_id is not None and str(raw_conn_id).strip():
+                try:
+                    conn_id = str(uuid.UUID(str(raw_conn_id).strip()))
+                except (TypeError, ValueError, AttributeError) as error:
+                    raise ServiceError(
+                        "Invalid connection id", status=422, code="invalid_request"
+                    ) from error
+            conn_rev = self._parse_optional_positive_int(
+                body.get("connection_revision"),
+                message="Invalid connection revision",
+                code="invalid_request",
+            )
+        if catalog_id and (conn_id is not None or conn_rev is not None):
+            with self._lifecycle(agent_id):
+                state = self._state(profile)
+                record = state["mcp"].get(catalog_id)
+                if isinstance(record, dict) and record.get("state") != "removed":
+                    existing_cid = record.get("connection_id")
+                    existing_rev = record.get("connection_revision")
+                    if (
+                        conn_id is not None
+                        and isinstance(existing_cid, str)
+                        and existing_cid == conn_id
+                        and conn_rev is not None
+                        and isinstance(existing_rev, int)
+                        and not isinstance(existing_rev, bool)
+                        and existing_rev > conn_rev
+                    ):
+                        raise ServiceError(
+                            "Integration binding revision is stale",
+                            status=409,
+                            code="runtime_binding_conflict",
+                        )
+                    changed = False
+                    if conn_id is not None and record.get("connection_id") != conn_id:
+                        record["connection_id"] = conn_id
+                        changed = True
+                    if conn_rev is not None and record.get("connection_revision") != conn_rev:
+                        record["connection_revision"] = conn_rev
+                        changed = True
+                    if changed:
+                        record["revision"] = int(record.get("revision", 1)) + 1
+                        state["revision"] = int(state.get("revision", 1)) + 1
+                        self._save(profile, state)
         from ..integrations.managed_mcp import reconnect_profile_mcp
 
         status = reconnect_profile_mcp(profile, catalog_id or None)
@@ -1053,6 +1168,7 @@ class ExtensionsService:
         entry: dict[str, Any],
         fields: Any,
         connection_id: Any,
+        connection_revision: int | None = None,
     ) -> dict[str, Any]:
         server_config, endpoint_mode, auth_configured = self._catalog_server_config(
             entry, fields, connection_id
@@ -1101,7 +1217,7 @@ class ExtensionsService:
         self._profile_generation(profile, initialize=True)
         state = self._state(profile)
         old = state["mcp"].get(entry["id"], {})
-        state["mcp"][entry["id"]] = {
+        mcp_record: dict[str, Any] = {
             "server_name": server_name,
             "config_digest": self._mcp_config_digest(server_config),
             "state": "enabled",
@@ -1111,6 +1227,11 @@ class ExtensionsService:
             "recipe_revision": entry["recipe_revision"],
             "revision": int(old.get("revision", 0)) + 1,
         }
+        if isinstance(connection_id, str) and connection_id.strip():
+            mcp_record["connection_id"] = connection_id.strip()
+        if connection_revision is not None:
+            mcp_record["connection_revision"] = int(connection_revision)
+        state["mcp"][entry["id"]] = mcp_record
         marker = extension_policy.state_root(profile) / "mcp-recovery.json"
         extension_policy.atomic_json(
             marker,
@@ -2490,11 +2611,93 @@ class ExtensionsService:
             "expected_revision": payload["expected_revision"],
             "connection_id": payload.get("connection_id"),
         }
+        for key in (
+            "connection_revision",
+            "expected_connection_id",
+            "expected_connection_revision",
+        ):
+            if payload.get(key) is not None:
+                canonical[key] = payload[key]
         if payload.get("server") is not None:
             canonical["server"] = payload["server"]
         return hashlib.sha256(
             json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+
+    def _current_target_binding(
+        self, profile: Path, state: Mapping[str, Any], kind: str, target_id: str
+    ) -> tuple[str | None, int | None]:
+        if kind == "plugin":
+            bound = (state.get("provider_connections") or {}).get(target_id)
+            if not isinstance(bound, Mapping):
+                return None, None
+            raw_id = bound.get("connection_id")
+            conn_id = str(raw_id) if isinstance(raw_id, str) and raw_id else None
+            raw_rev = bound.get("connection_revision")
+            conn_rev = (
+                raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+            )
+            return conn_id, conn_rev
+        if kind == "catalog_mcp":
+            record = (state.get("mcp") or {}).get(target_id)
+            if not isinstance(record, Mapping) or record.get("state") == "removed":
+                return None, None
+            raw_id = record.get("connection_id")
+            conn_id = str(raw_id) if isinstance(raw_id, str) and raw_id else None
+            raw_rev = record.get("connection_revision")
+            conn_rev = (
+                raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+            )
+            if conn_id is None:
+                _path, _config, servers = self._read_managed_mcp_config(profile)
+                server_name = extension_engine.catalog_server_name(target_id, record, servers)
+                server = servers.get(server_name)
+                if isinstance(server, Mapping):
+                    raw_server_id = server.get("xnobrain_connection_id")
+                    if isinstance(raw_server_id, str) and raw_server_id:
+                        conn_id = raw_server_id
+            return conn_id, conn_rev
+        config = self._read_profile_config(profile)
+        custom = extension_engine._custom_mcp_servers(profile, config, state)
+        entry = custom.get(target_id)
+        if not isinstance(entry, Mapping):
+            return None, None
+        raw_id = entry.get("xnobrain_connection_id")
+        conn_id = str(raw_id) if isinstance(raw_id, str) and raw_id else None
+        raw_rev = (state.get("custom_mcp_connection_revisions") or {}).get(target_id)
+        conn_rev = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
+        return conn_id, conn_rev
+
+    @staticmethod
+    def _check_expected_binding(
+        action: str,
+        expected_connection_id: str | None,
+        expected_connection_revision: int | None,
+        current_connection_id: str | None,
+        current_connection_revision: int | None,
+    ) -> None:
+        if action not in {"detach", "remove"}:
+            return
+        if expected_connection_id is None and expected_connection_revision is None:
+            return
+        if current_connection_id is None:
+            return
+        if expected_connection_id is not None and current_connection_id != expected_connection_id:
+            raise ServiceError(
+                "Integration binding changed",
+                status=409,
+                code="runtime_binding_conflict",
+            )
+        if (
+            expected_connection_revision is not None
+            and current_connection_revision is not None
+            and current_connection_revision != expected_connection_revision
+        ):
+            raise ServiceError(
+                "Integration binding changed",
+                status=409,
+                code="runtime_binding_conflict",
+            )
 
     def _integration_target_snapshot(
         self, profile: Path, kind: str, target_id: str
@@ -2619,6 +2822,20 @@ class ExtensionsService:
         action = str(body.get("action") or "")
         expected_revision = int(body["expected_revision"])
         connection_id = body.get("connection_id")
+        connection_revision = self._parse_optional_positive_int(
+            body.get("connection_revision"),
+            message="Invalid integration operation",
+            code="invalid_integration_operation",
+        )
+        raw_expected_conn_id = body.get("expected_connection_id")
+        expected_connection_id = (
+            str(raw_expected_conn_id) if raw_expected_conn_id is not None else None
+        )
+        expected_connection_revision = self._parse_optional_positive_int(
+            body.get("expected_connection_revision"),
+            message="Invalid integration operation",
+            code="invalid_integration_operation",
+        )
         server = body.get("server")
         if kind in {"catalog_mcp", "plugin"}:
             if not _PLUGIN_ID.fullmatch(target_id):
@@ -2638,6 +2855,8 @@ class ExtensionsService:
                 code="invalid_integration_operation",
             )
         server_payload: dict[str, Any] | None = None
+        server_digest_payload: dict[str, Any] | None = None
+        server_connection_revision: int | None = None
         if action == "create":
             if (
                 kind != "custom_mcp"
@@ -2653,6 +2872,14 @@ class ExtensionsService:
             server_payload = {"url": str(server["url"])}
             if server.get("xnobrain_connection_id") is not None:
                 server_payload["xnobrain_connection_id"] = str(server["xnobrain_connection_id"])
+            server_digest_payload = dict(server_payload)
+            if server.get("xnobrain_connection_revision") is not None:
+                server_connection_revision = self._parse_optional_positive_int(
+                    server.get("xnobrain_connection_revision"),
+                    message="Invalid integration operation",
+                    code="invalid_integration_operation",
+                )
+                server_digest_payload["xnobrain_connection_revision"] = server_connection_revision
         elif server is not None:
             raise ServiceError(
                 "Invalid integration operation",
@@ -2668,7 +2895,10 @@ class ExtensionsService:
                 "action": action,
                 "expected_revision": expected_revision,
                 "connection_id": connection_id,
-                "server": server_payload,
+                "connection_revision": connection_revision,
+                "expected_connection_id": expected_connection_id,
+                "expected_connection_revision": expected_connection_revision,
+                "server": server_digest_payload,
             }
         )
         with self._lifecycle(agent_id):
@@ -2699,7 +2929,9 @@ class ExtensionsService:
                 if isinstance(existing.get("result"), dict):
                     return dict(existing["result"])
 
-            if expected_revision == -1 and action not in {"disable", "detach"}:
+            if expected_revision == -1 and (
+                action not in {"disable", "detach"} or (kind == "plugin" and action == "detach")
+            ):
                 raise ServiceError(
                     "Integration revision conflict",
                     status=409,
@@ -2709,6 +2941,17 @@ class ExtensionsService:
                 profile, kind, target_id
             )
             self._check_expected_revision(expected_revision, exists, before_revision)
+            state = self._state(profile)
+            curr_conn_id, curr_conn_rev = self._current_target_binding(
+                profile, state, kind, target_id
+            )
+            self._check_expected_binding(
+                action,
+                expected_connection_id,
+                expected_connection_revision,
+                curr_conn_id,
+                curr_conn_rev,
+            )
 
             applying_entry: dict[str, Any] = {
                 "op_id": op_id,
@@ -2733,6 +2976,10 @@ class ExtensionsService:
                 action=action,
                 expected_revision=expected_revision,
                 connection_id=connection_id,
+                connection_revision=connection_revision,
+                expected_connection_id=expected_connection_id,
+                expected_connection_revision=expected_connection_revision,
+                server_connection_revision=server_connection_revision,
                 server=server_payload,
                 trusted=trusted,
             )
@@ -2767,11 +3014,17 @@ class ExtensionsService:
         action: str,
         expected_revision: int,
         connection_id: Any,
+        connection_revision: int | None = None,
+        expected_connection_id: str | None = None,
+        expected_connection_revision: int | None = None,
+        server_connection_revision: int | None = None,
         server: Mapping[str, Any] | None = None,
         trusted: Any,
     ) -> tuple[str, int]:
         state = self._state(profile)
-        if expected_revision == -1 and action not in {"disable", "detach"}:
+        if expected_revision == -1 and (
+            action not in {"disable", "detach"} or (kind == "plugin" and action == "detach")
+        ):
             raise ServiceError(
                 "Integration revision conflict",
                 status=409,
@@ -2783,6 +3036,16 @@ class ExtensionsService:
             exists = isinstance(record, dict) and record.get("state") != "removed"
             current_rev = int(record.get("revision", 1)) if exists else 0
             self._check_expected_revision(expected_revision, exists, current_rev)
+            curr_conn_id, curr_conn_rev = self._current_target_binding(
+                profile, state, kind, target_id
+            )
+            self._check_expected_binding(
+                action,
+                expected_connection_id,
+                expected_connection_revision,
+                curr_conn_id,
+                curr_conn_rev,
+            )
             if action == "enable":
                 self._set_mcp_grant(profile, trusted)
                 recipe = getattr(trusted, "catalog_recipe", None)
@@ -2793,7 +3056,12 @@ class ExtensionsService:
                     agent_id,
                 )
                 installed = self._install_catalog_under_lifecycle(
-                    agent_id, profile, entry, {}, connection_id
+                    agent_id,
+                    profile,
+                    entry,
+                    {},
+                    connection_id,
+                    connection_revision=connection_revision,
                 )
                 return "applied", int(installed["revision"])
             remove_flag = action == "remove"
@@ -2824,6 +3092,16 @@ class ExtensionsService:
                 int(record.get("revision", 1)) if isinstance(record, dict) else (1 if exists else 0)
             )
             self._check_expected_revision(expected_revision, exists, current_rev)
+            curr_conn_id, curr_conn_rev = self._current_target_binding(
+                profile, state, kind, target_id
+            )
+            self._check_expected_binding(
+                action,
+                expected_connection_id,
+                expected_connection_revision,
+                curr_conn_id,
+                curr_conn_rev,
+            )
             if action == "enable":
                 was_enabled = self._plugin_enabled(profile, target_id)
                 self._set_plugin_enabled_under_lifecycle(agent_id, profile, target_id, True)
@@ -2852,6 +3130,14 @@ class ExtensionsService:
         revs = state.setdefault("custom_mcp_revisions", {})
         current_rev = int(revs.get(target_id, 1)) if exists else 0
         self._check_expected_revision(expected_revision, exists, current_rev)
+        curr_conn_id, curr_conn_rev = self._current_target_binding(profile, state, kind, target_id)
+        self._check_expected_binding(
+            action,
+            expected_connection_id,
+            expected_connection_revision,
+            curr_conn_id,
+            curr_conn_rev,
+        )
         if action == "create":
             self._snapshot_config(agent_id, profile)
             try:
@@ -2865,7 +3151,12 @@ class ExtensionsService:
                 )
             except AgentAPIError as exc:
                 raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
-            updated_revs = self._state(profile).get("custom_mcp_revisions") or {}
+            updated_state = self._state(profile)
+            if server_connection_revision is not None:
+                conn_revs = updated_state.setdefault("custom_mcp_connection_revisions", {})
+                conn_revs[target_id] = server_connection_revision
+                self._save(profile, updated_state)
+            updated_revs = updated_state.get("custom_mcp_revisions") or {}
             return "applied", int(updated_revs.get(target_id, 1))
         if action == "enable":
             if not exists:
@@ -2921,6 +3212,9 @@ class ExtensionsService:
         approvals = state.get(APPROVAL_KEY)
         if isinstance(approvals, dict):
             approvals.pop(target_id, None)
+        conn_revs = state.get("custom_mcp_connection_revisions")
+        if isinstance(conn_revs, dict):
+            conn_revs.pop(target_id, None)
         revs[target_id] = current_rev + 1
         state["revision"] = int(state.get("revision", 1)) + 1
         self._save(profile, state)
