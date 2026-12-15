@@ -1526,6 +1526,55 @@ class FT0016ContractTests(unittest.TestCase):
                 (2, new_cid, 1),
             )
 
+    def test_list_plugins_degrades_corrupt_custom_binding_and_reads_legacy_catalog_id(self):
+        self._apply(self._custom_request())
+        state = extension_policy.load_state(self.profile)
+        state["custom_mcp_connection_revisions"]["reports"] = None
+        extension_policy.save_state(self.profile, state)
+
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = TrustedRequestContext(
+            subject=self.trusted.subject,
+            tenant_id=self.trusted.tenant_id,
+            organization_id=self.trusted.organization_id,
+            channel_manage_agent_id=self.trusted.channel_manage_agent_id,
+            catalog_recipe=recipe,
+        )
+        legacy_cid = "11111111-2222-3333-4444-555555555555"
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            self.ext_service.install_catalog(
+                "research",
+                {"catalog_id": "notion", "recipe_revision": 1, "connection_id": legacy_cid},
+                trusted,
+            )
+        state = extension_policy.load_state(self.profile)
+        state["mcp"]["notion"].pop("connection_id", None)
+        extension_policy.save_state(self.profile, state)
+
+        listing = self.ext_service.list_plugins("research", self.trusted)
+        custom_rows = {row["name"]: row for row in listing["custom_mcp_servers"]}
+        self.assertTrue(custom_rows["reports"]["binding_invalid"])
+        self.assertEqual(custom_rows["reports"]["connection_id"], "")
+        mcp_rows = {row["catalog_id"]: row for row in listing["mcp_servers"]}
+        self.assertEqual(mcp_rows["notion"]["connection_id"], legacy_cid)
+        # Disabling the corrupted custom server still works even with invalid pin.
+        disabled = self._apply(self._custom_request("disable", 1))
+        self.assertEqual((disabled["outcome"], disabled["revision"]), ("applied", 2))
+
+    def test_custom_disable_fences_already_disabled_server(self):
+        self._apply(self._custom_request(server={"url": "https://reports.example.com/mcp"}))
+        self.assertEqual(self._apply(self._custom_request("disable", 1))["revision"], 2)
+        fenced = self._apply(self._custom_request("disable", 2))
+        self.assertEqual((fenced["outcome"], fenced["revision"]), ("applied", 3))
+        with self.assertRaises(ServiceError) as stale:
+            self._apply(self._custom_request("enable", 2, expected_connection_id=""))
+        self.assertEqual(stale.exception.code, "runtime_revision_conflict")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -744,6 +744,8 @@ class ExtensionsService:
                     prov_conn["connection_revision"] = bound["connection_revision"]
                 plugin_row["provider_connection"] = prov_conn
             result.append(plugin_row)
+        config = self._read_profile_config(profile)
+        _managed_path, _managed_cfg, managed_servers = self._read_managed_mcp_config(profile)
         mcp_rows = []
         by_id = {str(item.get("catalog_id")): item for item in mcp_status if isinstance(item, dict)}
         for catalog_id, record in state["mcp"].items():
@@ -763,14 +765,19 @@ class ExtensionsService:
                 "recipe_revision": int(record.get("recipe_revision", 0)),
                 "connection_generation": int(status.get("connection_generation", 0)),
             }
-            if isinstance(record.get("connection_id"), str) and record.get("connection_id"):
-                mcp_row["connection_id"] = record["connection_id"]
+            conn_id = record.get("connection_id")
+            if not (isinstance(conn_id, str) and conn_id):
+                cfg_name = extension_engine.catalog_server_name(catalog_id, record, managed_servers)
+                cfg_entry = managed_servers.get(cfg_name)
+                if isinstance(cfg_entry, Mapping):
+                    conn_id = cfg_entry.get("xnobrain_connection_id")
+            if isinstance(conn_id, str) and conn_id:
+                mcp_row["connection_id"] = conn_id
             if isinstance(record.get("connection_revision"), int) and not isinstance(
                 record.get("connection_revision"), bool
             ):
                 mcp_row["connection_revision"] = record["connection_revision"]
             mcp_rows.append(mcp_row)
-        config = self._read_profile_config(profile)
         custom_servers = extension_engine._custom_mcp_servers(profile, config, state)
         stored_custom_revs = state.get("custom_mcp_revisions") or {}
         custom_mcp_revisions = {
@@ -783,7 +790,7 @@ class ExtensionsService:
                 "name": name,
                 "enabled": extension_engine._is_mcp_enabled(entry),
                 "revision": custom_mcp_revisions[name],
-                **self._custom_binding_projection(entry, state, name),
+                **self._safe_custom_binding_projection(entry, state, name),
             }
             for name, entry in custom_servers.items()
             if isinstance(name, str) and isinstance(entry, dict)
@@ -2757,6 +2764,15 @@ class ExtensionsService:
         )
         return {"connection_id": conn_id or "", "connection_revision": revision}
 
+    @classmethod
+    def _safe_custom_binding_projection(
+        cls, entry: Mapping[str, Any], state: Mapping[str, Any], name: str
+    ) -> dict[str, Any]:
+        try:
+            return cls._custom_binding_projection(entry, state, name)
+        except ServiceError:
+            return {"connection_id": "", "connection_revision": None, "binding_invalid": True}
+
     def _current_target_binding(
         self, profile: Path, state: Mapping[str, Any], kind: str, target_id: str
     ) -> tuple[str | None, int | None]:
@@ -3390,7 +3406,14 @@ class ExtensionsService:
             self._save(profile, state)
             return "applied", revs[target_id]
         if action in {"disable", "detach"}:
-            if not exists or not extension_engine._is_mcp_enabled(custom[target_id]):
+            if not exists:
+                return "noop", current_rev
+            if not extension_engine._is_mcp_enabled(custom[target_id]):
+                if action == "disable" and expected_revision > 0:
+                    revs[target_id] = current_rev + 1
+                    state["revision"] = int(state.get("revision", 1)) + 1
+                    self._save(profile, state)
+                    return "applied", revs[target_id]
                 return "noop", current_rev
 
             def _disable_custom(current: dict[str, Any]) -> None:
