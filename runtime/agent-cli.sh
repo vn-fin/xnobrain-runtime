@@ -22,6 +22,21 @@ if [[ -n "${HERMES_SESSION_ID:-}" ]]; then
       mcp_seen=false
     fi
   done
+  # Agent profiles must come from Agent Maker so Runtime records their owner.
+  profile_seen=false
+  for argument in "$@"; do
+    if [[ "$profile_seen" == true ]]; then
+      case "$argument" in
+        create|clone|import)
+          echo "Refusing to create an agent profile from an agent run; use Agent Maker (agent_maker_inspect, agent_maker_prepare, agent_maker_build)." >&2
+          exit 2
+          ;;
+      esac
+      profile_seen=false
+    elif [[ "$argument" == "profile" || "$argument" == "profiles" ]]; then
+      profile_seen=true
+    fi
+  done
 fi
 
 # Native profile commands run in a separate process. Resolve the workspace's
@@ -35,6 +50,9 @@ if [[ -f "$script_dir/link-native-profiles.sh" ]]; then
   hermes="$script_dir/../.tools/hermes-agent/venv/bin/hermes"
   project_root="$(cd -- "$script_dir/.." && pwd)"
   export PYTHONPATH="$project_root${PYTHONPATH:+:$PYTHONPATH}"
+elif [[ -d /opt/xnobrain-app/xnobrain ]]; then
+  # Container image: the application payload is not installed in the venv.
+  export PYTHONPATH="/opt/xnobrain-app${PYTHONPATH:+:$PYTHONPATH}"
 fi
 # Import entry points instead of `python -m` so compiled packages also work.
 rebalance_cli='from xnobrain.integrations.rebalance_cli import run; run()'
