@@ -47,7 +47,10 @@ class LLMRouterTransportMixin:
     ) -> dict[str, Any]:
         if not path.startswith(("/models", "/chat/completions")):
             raise LLMRouterAPIError("invalid provider runtime path", status=400)
-        timeout = aiohttp.ClientTimeout(total=30)
+        # Titles and routing must answer fast. Only a request that asks for a long
+        # output gets more time, and those callers already set their own deadline.
+        long_output = int((body or {}).get("max_tokens") or 0) >= 4_096
+        timeout = aiohttp.ClientTimeout(total=180 if long_output else 30)
         try:
             async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
                 for attempt in range(2):
