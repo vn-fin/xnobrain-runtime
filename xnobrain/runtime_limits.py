@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import MutableMapping
 from typing import Any
 
 SESSION_TIMEOUT_ENV = "RUNTIME_SESSION_TIMEOUT_SECONDS"
@@ -21,6 +22,28 @@ DEFAULT_CONCURRENT_WORK_TURNS = 90
 MAX_CONCURRENT_WORK_TURNS = 500
 DEFAULT_CONCURRENT_WORK_DEPTH = 1
 MAX_CONCURRENT_WORK_DEPTH = 4
+
+
+# Hermes' own switches. Long enough for a reasoning model to think silently,
+# short enough to recover when the model stops answering.
+MODEL_SILENCE_DEFAULTS = {
+    "HERMES_LOCAL_STREAM_STALE_TIMEOUT": "300",
+    "HERMES_API_CALL_STALE_TIMEOUT": "600",
+}
+
+
+def limit_model_silence(env: MutableMapping[str, str] | None = None) -> None:
+    """Retry a silent model call in minutes; an operator's own value wins.
+
+    The router has a private address, so Hermes takes it for a local model: it
+    waits 15 minutes on a silent stream and forever on a silent plain call.
+    Profile config is no use here, as existing profiles are not rewritten.
+    Worker processes inherit this from the server.
+    """
+    target = os.environ if env is None else env
+    for name, value in MODEL_SILENCE_DEFAULTS.items():
+        if not str(target.get(name, "")).strip():
+            target[name] = value
 
 
 def _bounded_int(value: Any, *, default: int, maximum: int) -> int:

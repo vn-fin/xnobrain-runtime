@@ -97,10 +97,6 @@ def display_llm_model(model: Any) -> str:
     return str(model or "").strip()
 
 
-# Long enough for a reasoning model to think silently, short enough to recover.
-LLM_ROUTER_STREAM_STALE_SECONDS = 300
-
-
 def normalize_llm_router_config(
     config: dict[str, Any],
     model: str | None = None,
@@ -154,17 +150,6 @@ def normalize_llm_router_config(
         }
     config["providers"] = {LLM_ROUTER_PROVIDER_KEY: provider_config}
     config.pop("fallback_providers", None)
-
-    # The router has a private address, so Hermes treats it as a local model and
-    # waits 900 seconds on a silent stream before retrying. A timeout under
-    # ``providers`` is never read here: Hermes resolves this provider as "custom".
-    agent_config = config.get("agent")
-    if not isinstance(agent_config, dict):
-        agent_config = {}
-        config["agent"] = agent_config
-    agent_config.setdefault(
-        "local_stream_stale_timeout", LLM_ROUTER_STREAM_STALE_SECONDS
-    )
     return selected_model
 
 
