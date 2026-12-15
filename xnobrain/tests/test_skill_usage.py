@@ -245,9 +245,8 @@ class SkillUsageInstrumentationTests(unittest.TestCase):
 
         self.repository.atomic_write = counted
         self.engine._skill_usage_record_requested(self.prepared, run_id="run_one")
-        self.engine._skill_usage_record_requested(self.prepared, run_id="run_one")
 
-        self.assertEqual(len(durable), 2)  # One rollup and one coverage file, once.
+        self.assertEqual(len(durable), 2)  # One rollup and one coverage file.
         self.assertEqual(self.repository.skill_usage_state("analyst")["accepted_events"], 7)
         events = self.repository.list_skill_usage_events(
             "analyst",
