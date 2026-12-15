@@ -1286,14 +1286,16 @@ class ExtensionsService:
             mcp_record["connection_id"] = connection_id.strip()
         if connection_revision is not None:
             mcp_record["connection_revision"] = int(connection_revision)
-        if prior == server_config and all(
-            old.get(key) == value for key, value in mcp_record.items() if key != "revision"
+        if (
+            exists
+            and prior == server_config
+            and all(old.get(key) == value for key, value in mcp_record.items() if key != "revision")
         ):
             return {
                 "agent_id": agent_id,
                 "catalog_id": entry["id"],
                 "configured": True,
-                "revision": old["revision"],
+                "revision": int(old.get("revision", 1)),
                 "server_name": server_name,
                 "enabled": True,
                 "auth_configured": auth_configured,
@@ -2902,7 +2904,12 @@ class ExtensionsService:
                 != entry["request_digest"]
             ):
                 raise self._operation_pending()
-            pin = self._current_target_binding(profile, state, kind, target_id)
+            try:
+                pin = self._current_target_binding(profile, state, kind, target_id)
+            except ServiceError:
+                if action != "disable":
+                    raise
+                pin = (None, None)
             if pin != (entry.get("connection_id"), entry.get("connection_revision")):
                 raise self._operation_pending()
             if action == "remove" and target_id in state.get("custom_mcp_connection_revisions", {}):

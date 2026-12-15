@@ -1439,6 +1439,49 @@ class FT0016ContractTests(unittest.TestCase):
             after = extension_policy.load_state(self.profile)["mcp"]["notion"]
             self.assertEqual((after["revision"], after["connection_revision"]), (4, 7))
 
+    def test_catalog_install_noop_tolerates_legacy_record_without_revision(self):
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = SimpleNamespace(subject="user-1", tenant_id="tenant-1", catalog_recipe=recipe)
+        cid = "11111111-2222-3333-4444-555555555555"
+        body = {"catalog_id": "notion", "recipe_revision": 1, "connection_id": cid}
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            self.ext_service.install_catalog("research", body, trusted)
+            state = extension_policy.load_state(self.profile)
+            state["mcp"]["notion"].pop("revision", None)
+            extension_policy.save_state(self.profile, state)
+            replay = self.ext_service.install_catalog("research", body, trusted)
+            self.assertEqual(replay["revision"], 1)
+            self.assertTrue(replay["configured"])
+
+    def test_custom_disable_receipt_recovery_tolerates_malformed_pin(self):
+        self._apply(self._custom_request())
+        state = extension_policy.load_state(self.profile)
+        state["custom_mcp_connection_revisions"]["reports"] = "corrupt"
+        extension_policy.save_state(self.profile, state)
+
+        original = self.ext_service._save_integration_ops
+
+        def fail_receipt(profile, entries):
+            if entries[-1]["state"] == "done":
+                raise OSError("interrupted")
+            original(profile, entries)
+
+        disable_req = self._custom_request("disable", 1)
+        with patch.object(self.ext_service, "_save_integration_ops", side_effect=fail_receipt):
+            with self.assertRaises(OSError):
+                self._apply(disable_req)
+        self.ext_service = ExtensionsService(self.repository, self.agents)
+        got = self.ext_service.get_integration_operation(
+            "research", disable_req["op_id"], self.trusted
+        )
+        self.assertEqual((got["outcome"], got["revision"]), ("applied", 2))
+        self.assertEqual(self._apply(disable_req), got)
+
 
 if __name__ == "__main__":
     unittest.main()
