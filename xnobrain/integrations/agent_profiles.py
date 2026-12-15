@@ -415,30 +415,14 @@ class AgentProfilesMixin:
     @staticmethod
     def _ensure_required_plugin(profile_dir: Path) -> None:
         """Install and enable only the exact image-owned required plugin."""
-        from .extension_policy import (
-            REQUIRED_PLUGINS,
-            normalize_plugin_bytecode,
-            required_plugin_root,
-            safe_child,
-            tree_digest,
-        )
+        from .extension_policy import REQUIRED_PLUGINS, refresh_required_plugin, safe_child
 
-        source_root = required_plugin_root()
-        plugins = safe_child(profile_dir, "plugins")
-        plugins.mkdir(parents=True, exist_ok=True, mode=0o700)
         config_path = safe_child(profile_dir, "config.yaml")
         ready_plugins: set[str] = set()
         for plugin_id in sorted(REQUIRED_PLUGINS):
-            source = safe_child(source_root, plugin_id)
-            destination = safe_child(profile_dir, "plugins", plugin_id)
-            if source.is_dir() and not destination.exists() and not destination.is_symlink():
-                shutil.copytree(source, destination, symlinks=False)
-            if source.is_dir() and destination.is_dir() and not destination.is_symlink():
-                # Interpreter caches are generated runtime state, not packaged
-                # plugin code; discard them before checking the trusted digest.
-                normalize_plugin_bytecode(destination)
-                if tree_digest(source) == tree_digest(destination):
-                    ready_plugins.add(plugin_id)
+            # Installs a missing copy and replaces one left by an older image.
+            if refresh_required_plugin(profile_dir, plugin_id):
+                ready_plugins.add(plugin_id)
         if ready_plugins:
             from .extension_policy import update_config
 

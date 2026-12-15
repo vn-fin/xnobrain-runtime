@@ -111,6 +111,38 @@ class NativeProfilePathsTests(unittest.TestCase):
         self.assertEqual((self.root / "profiles").resolve(), outside)
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_dangling_legacy_symlink_is_repointed_to_runtime_root(self):
+        native = self.root / "profiles"
+        native.symlink_to(self.base / "srv/xnobrain-data/profiles", target_is_directory=True)
+        linker = self.project / "runtime" / "link-native-profiles.sh"
+        result = subprocess.run(
+            ["bash", str(linker), "--strict"],
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(native.is_symlink())
+        self.assertEqual(native.resolve(), self.profiles)
+
+    def test_wrong_existing_symlink_still_fails_strict_linking(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.root / "profiles").symlink_to(outside, target_is_directory=True)
+        linker = self.project / "runtime" / "link-native-profiles.sh"
+        result = subprocess.run(
+            ["bash", str(linker), "--strict"],
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "profiles").resolve(), outside)
+
     def test_occupied_file_and_nested_destination_fail_without_data_loss(self):
         native = self.root / "profiles"
         native.write_text("existing file", encoding="utf-8")
