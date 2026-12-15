@@ -97,7 +97,7 @@ if [[ ! -e "$HERMES_HOME/bin/uv" ]]; then
 fi
 # Preserve compatibility for deployments that explicitly place named profiles
 # outside the normal ~/.hermes/profiles location.
-if [[ -z "${RUNTIME_AGENT_DATA_ROOT:-}" && "$HERMES_PROFILES_ROOT" != "$HERMES_HOME/profiles" && ! -e "$HERMES_HOME/profiles" ]]; then
+if [[ -z "${RUNTIME_AGENT_DATA_ROOT:-}" && "$HERMES_PROFILES_ROOT" != "$HERMES_HOME/profiles" && ! -e "$HERMES_HOME/profiles" && ! -L "$HERMES_HOME/profiles" ]]; then
   ln -s "$HERMES_PROFILES_ROOT" "$HERMES_HOME/profiles"
 fi
 touch "$HERMES_HOME/.env"

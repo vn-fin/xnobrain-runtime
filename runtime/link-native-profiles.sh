@@ -24,7 +24,11 @@ mkdir -p "$root" "$profiles"
 # Serialize empty-directory replacement across simultaneous CLI invocations.
 exec 8>"$root/.profile-layout.lock"
 flock -w 10 8
-if [[ -L "$native" ]]; then
+if [[ -L "$native" && ! -e "$native" ]]; then
+  # A dangling link (for example one left by the legacy /srv/xnobrain-data
+  # layout) references no data, so repointing it cannot lose user profiles.
+  rm -f -- "$native"
+elif [[ -L "$native" ]]; then
   [[ "$(readlink -f "$native")" == "$(readlink -f "$profiles")" ]] || \
     conflict "CLI profiles link points outside the Runtime profiles root"
   exit 0

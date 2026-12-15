@@ -154,6 +154,31 @@ class CompiledContainerTests(unittest.TestCase):
             self.assertEqual((nested / "state.db").read_text(encoding="utf-8"), "existing data")
             self.assertFalse((profiles / "poem").exists())
 
+    def test_startup_survives_dangling_legacy_profiles_link(self):
+        linker = ROOT / "runtime" / "link-native-profiles.sh"
+        entrypoint = (ROOT / "runtime" / "container-entrypoint.sh").read_text(encoding="utf-8")
+        marker = "# Preserve compatibility for deployments that explicitly place named profiles"
+        guard = entrypoint.split(marker, 1)[1].split("\nfi\n", 1)[0] + "\nfi\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "root"
+            root.mkdir()
+            profiles = Path(directory) / "profiles"
+            profiles.mkdir()
+            native = root / "profiles"
+            native.symlink_to(Path(directory) / "srv/xnobrain-data/profiles")
+            environment = {
+                "PATH": os.environ.get("PATH", ""),
+                "HERMES_HOME": str(root),
+                "HERMES_ROOT_PROFILE": str(root),
+                "HERMES_PROFILES_ROOT": str(profiles),
+            }
+
+            # The legacy guard alone must not abort startup on a dangling link.
+            subprocess.run(["bash", "-euo", "pipefail", "-c", guard], env=environment, check=True)
+            subprocess.run(["bash", str(linker)], env=environment, check=True)
+            self.assertEqual(native.resolve(), profiles.resolve())
+            subprocess.run(["bash", "-euo", "pipefail", "-c", guard], env=environment, check=True)
+
     def test_runtime_uses_only_a_generic_central_router_client(self):
         entrypoint = (ROOT / "runtime" / "container-entrypoint.sh").read_text(encoding="utf-8")
         dockerfile = (ROOT / "Dockerfile.backend").read_text(encoding="utf-8")
