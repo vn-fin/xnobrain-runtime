@@ -23,6 +23,7 @@ from xnobrain.runtime_limits import (
     session_timeout_seconds,
 )
 
+from ..defaults import BRAIN_AGENT_ID
 from ..diagram_attachment import (
     DiagramAttachmentError,
     merge_attachments,
@@ -202,6 +203,7 @@ class ConversationRunService:
                         "attachments",
                         "image_paths",
                         "conversation_attachment_ids",
+                        "target_agent_id",
                     }
                 }
                 | {"input": raw_input}
@@ -229,6 +231,17 @@ class ConversationRunService:
         except DiagramAttachmentError as exc:
             raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
         runner_message = merge_attachments(selection.input, attachments)
+        target_prompt = ""
+        if selection.target_agent_id and selection.target_agent_id != str(agent_id):
+            if str(agent_id) != BRAIN_AGENT_ID or room_isolated:
+                raise ServiceError(
+                    "Only Brain can hand a turn to another agent",
+                    status=422,
+                    code="invalid_target_agent",
+                )
+            from .agent_persona import agent_turn_prompt
+
+            target_prompt = agent_turn_prompt(self.repository, selection.target_agent_id)
         if not room_isolated and (
             selection.conversation_attachment_ids
             or (
@@ -578,6 +591,9 @@ class ConversationRunService:
             payload.pop("_channel_host_authority", None)
             payload.pop("_channel_host_authority_data", None)
             payload.pop("_channel_bot_prompt", None)
+            payload.pop("_target_agent_prompt", None)
+            if target_prompt:
+                payload["_target_agent_prompt"] = target_prompt
             payload.pop("attachment", None)
             payload.pop("attachments", None)
             payload["input"] = runner_message

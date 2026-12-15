@@ -122,6 +122,10 @@ class ChatRequest(BaseModel):
     capabilities: list[Literal["todo", "delegate", "goal", "custom_page"]] | None = Field(
         default=None, max_length=4
     )
+    # Personal agent whose role Brain takes for this turn only.
+    target_agent_id: str | None = Field(
+        default=None, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    )
 
     @model_validator(mode="after")
     def require_input_or_attachment(self):

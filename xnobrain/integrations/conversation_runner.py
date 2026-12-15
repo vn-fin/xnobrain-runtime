@@ -38,6 +38,7 @@ from .hermes_support import (
     time,
 )
 from .kanban_workers import WORKER_CLI_ARGV
+from .llm_router_support import brain_model, inherits_model
 
 # Hermes prints a notice on stdout whenever it repairs a tool name. The router
 # tool codec restores its own xno_ aliases through that hook, so these notices
@@ -363,6 +364,13 @@ class ConversationRunnerMixin:
 
         provider = self._conversation_provider(profile_dir, body)
         model = self._conversation_model(profile_dir, body)
+        # "default"/"auto" only mean "use the Brain model". The router does not
+        # know those names, so every run must carry the concrete model.
+        inherited_model = (
+            brain_model(self.root_profile, required=False) if inherits_model(model) else ""
+        )
+        if inherited_model:
+            model = inherited_model
         profile_config = self._read_config(profile_dir)
         selection_provider = (
             str(self._get_nested(profile_config, ("model", "selection_provider"), "") or "")
@@ -373,13 +381,8 @@ class ConversationRunnerMixin:
         command = [self._hermes_binary()]
         if conversation_id:
             command.extend(["--resume", conversation_id])
-        if body.get("model"):
-            command.extend(
-                [
-                    "--model",
-                    route_llm_model(self._nonempty_string(body["model"], "model")),
-                ]
-            )
+        if body.get("model") or inherited_model:
+            command.extend(["--model", model])
         room_isolated = body.get("_room_isolated") is True
         skills = [] if room_isolated else body.get("skills")
         if skills is None:
@@ -478,6 +481,7 @@ class ConversationRunnerMixin:
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_channel_bot_prompt": body.get("_channel_bot_prompt"),
+            "_target_agent_prompt": body.get("_target_agent_prompt"),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
         }
@@ -1955,12 +1959,16 @@ class ConversationRunnerMixin:
         profile_token = _api_request_profile.set(str(prepared["name"]))
         register_gateway_notify(run_id, approval_notify_callback)
         try:
-            selected_model = str(
-                prepared.get("requested_model")
-                or session.get("model")
-                or prepared.get("model")
-                or ""
-            ).strip()
+            # A model chosen for this chat wins; "default"/"auto" fall through to
+            # prepared["model"], which already holds the concrete Brain model.
+            selected_model = next(
+                (
+                    str(choice).strip()
+                    for choice in (prepared.get("requested_model"), session.get("model"))
+                    if not inherits_model(choice)
+                ),
+                str(prepared.get("model") or "").strip(),
+            )
             from hermes_cli.goals import GoalManager
 
             from .conversation_goals import _goal_payload, ensure_composer_goal
@@ -2015,6 +2023,9 @@ class ConversationRunnerMixin:
                 feature_prompt = "\n\n".join(
                     filter(None, (channel_bot_prompt, feature_prompt))
                 )
+            target_agent_prompt = str(prepared.get("_target_agent_prompt") or "").strip()
+            if target_agent_prompt:
+                feature_prompt = "\n\n".join(filter(None, (target_agent_prompt, feature_prompt)))
             image_guidance = (
                 "For scanned PDFs, render pages and inspect the resulting images with vision_analyze. "
                 "Rendering a page or failing to extract text does not mean it has been visually inspected. "
