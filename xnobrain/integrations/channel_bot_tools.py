@@ -37,6 +37,8 @@ CHANNEL_BOTS_GUIDANCE = (
     "bot (Bot hỗ trợ kênh), use xnobrain_channel_bots. Look first: action='list' "
     "for the existing bots, then 'get' or 'options' before changing one. Then "
     "create or update exactly what the user asked for and summarise what changed. "
+    "Every bot needs a concrete model (bot.model); ask the user which model to use "
+    "if they did not choose one. "
     "Never ask for or accept tokens, passwords, secrets or QR values in chat: when "
     "a bot is not connected, point the user to Agent → Bot hỗ trợ kênh → <bot name> "
     "→ tab Kênh to finish there. Deleting a bot is not available."
@@ -60,7 +62,8 @@ class ChannelBotsArguments(BaseModel):
         default=None,
         description=(
             "For create/update: name, channel (Telegram, Zalo, ZaloCN or Slack), "
-            "team_id, status, prompt, tone, language, rules, filters{scope,block,"
+            "model (required concrete model id, for example gpt-4o), team_id, "
+            "status, prompt, tone, language, rules, filters{scope,block,"
             "action,forward_to,refuse}, context{members,products,files}, skills, "
             "tools, workflow_ids, approval_workflow_ids, daily_limit. Never a token, "
             "password or secret."

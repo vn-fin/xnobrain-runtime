@@ -91,9 +91,11 @@ class AgentAPIService:
         body: Mapping[str, Any],
         trusted_context: Any,
         title: str = "API request",
+        *,
+        model: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
-        if model != agent_id:
+        endpoint_model = str(body.get("model") or "").strip()
+        if endpoint_model != agent_id:
             raise ServiceError(
                 "model must match the agent ID in the endpoint",
                 status=404,
@@ -111,6 +113,8 @@ class AgentAPIService:
             "input": prompt,
             "run_mode": "interactive",
         }
+        if model:
+            run_body["model"] = str(model).strip()
         from ..integrations.run_admission import immediate_submission
 
         with immediate_submission():
@@ -128,9 +132,11 @@ class AgentAPIService:
         body: Mapping[str, Any],
         trusted_context: Any,
         title: str = "API request",
+        *,
+        model: str | None = None,
     ) -> dict[str, Any]:
         conversation_id, run = await self._start(
-            agent_id, body, trusted_context, title
+            agent_id, body, trusted_context, title, model=model
         )
         output: list[str] = []
         terminal: dict[str, Any] = {}
