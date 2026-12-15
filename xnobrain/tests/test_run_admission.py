@@ -37,9 +37,11 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_other_coordinator_does_not_heal_live_team_as_interrupted(self):
         from xnobrain.services.team_runs import TeamRunService
 
-        repository = SimpleNamespace(put_team_run=Mock())
+        record = {"id": "team-run", "team_id": "team", "status": "running", "steps": []}
+        repository = SimpleNamespace(
+            put_team_run=Mock(), get_team_run=Mock(side_effect=lambda *_ids: dict(record))
+        )
         teams = TeamRunService(repository, None, SimpleNamespace(run_admission=self.capacity))
-        record = {"id": "team-run", "status": "running", "steps": []}
         fence = self.capacity.store.team_fence(record["id"])
         try:
             self.assertEqual(teams._heal_if_stale(record)["status"], "running")
@@ -47,6 +49,25 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release(fence)
         self.assertEqual(teams._heal_if_stale(record)["status"], "failed")
+
+    async def test_stale_read_does_not_overwrite_a_team_run_that_just_completed(self):
+        from xnobrain.services.team_runs import TeamRunService
+
+        finished = {
+            "id": "team-run",
+            "team_id": "team",
+            "status": "completed",
+            "steps": [],
+            "orchestrator_summary": "final answer",
+        }
+        repository = SimpleNamespace(put_team_run=Mock(), get_team_run=Mock(return_value=finished))
+        teams = TeamRunService(repository, None, SimpleNamespace(run_admission=self.capacity))
+        # Read while running; the executor finished before the repair check.
+        stale = {"id": "team-run", "team_id": "team", "status": "running", "steps": []}
+        healed = teams._heal_if_stale(stale)
+        self.assertEqual(healed["status"], "completed")
+        self.assertEqual(healed["orchestrator_summary"], "final answer")
+        repository.put_team_run.assert_not_called()
 
     async def test_local_disable_blocks_existing_offer_but_allows_receipts(self):
         client = AdmissionClient(AsyncMock())

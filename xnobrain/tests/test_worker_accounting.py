@@ -269,6 +269,21 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
             "Answer line\n\U0001f527 Auto-repaired tool name: 'serch' -> 'search_files'\n",
         )
 
+    def test_final_answer_drops_console_output_printed_before_it(self):
+        from xnobrain.integrations.conversation_runner import final_answer
+
+        noise = "\u26a0 scanner not available\r\n\u250a review diff\r\n+import json\r\n"
+        messages = [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "**Answer**\n\nline two"},
+        ]
+        self.assertEqual(
+            final_answer(noise + "**Answer**\n\nline two\n", messages), "**Answer**\n\nline two"
+        )
+        # An unmatched answer is returned as captured, never replaced.
+        self.assertEqual(final_answer("something else\n", messages), "something else")
+        self.assertEqual(final_answer("plain\n", []), "plain")
+
     def test_worker_stdin_input_fills_the_trailing_message_flag(self):
         import io
 

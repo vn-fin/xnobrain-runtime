@@ -99,6 +99,24 @@ def strip_tool_alias_notices(text: str) -> str:
     return _ALIAS_REPAIR_NOTICE.sub("", text)
 
 
+def final_answer(output: str, messages: list[Mapping[str, Any]]) -> str:
+    """Drop the console notices and diffs the CLI prints before its answer.
+
+    The recorded assistant message is used only when the captured output ends
+    with it, so an answer that cannot be matched is returned as captured.
+    """
+    captured = strip_tool_alias_notices(output).strip()
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        answer = content.strip() if isinstance(content, str) else ""
+        if answer and captured.replace("\r\n", "\n").endswith(answer.replace("\r\n", "\n")):
+            return answer
+        break
+    return captured
+
+
 async def _run_goal_call(profile_dir: Path, callback):
     """Run one goal operation under the profile scope off the event loop."""
     from .conversation_credentials import conversation_profile_scope
@@ -298,7 +316,10 @@ class ConversationRunnerMixin:
             "agent": name,
             "conversation_id": session_id,
             "session": session,
-            "response": strip_tool_alias_notices(result["stdout"]).strip(),
+            "response": final_answer(
+                result["stdout"],
+                self._messages(profile_dir, session_id) if session_id else [],
+            ),
             "stderr": result["stderr"].strip(),
             "exit_code": result["exit_code"],
             "duration_seconds": round(time.time() - started, 3),
