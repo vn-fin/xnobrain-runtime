@@ -1519,6 +1519,12 @@ class ConversationRunService:
 
         try:
             with WorkspaceActivity(self.repository.data_dir):
+                # The caller may have read this record before the run finished.
+                latest = self.repository.get_conversation_run(
+                    str(current["agent_id"]), str(current["conversation_id"]), str(current["id"])
+                )
+                if latest.get("status") in TERMINAL_STATUSES:
+                    return latest
                 return self._mark_terminal(current, "failed", "run interrupted by runtime restart")
         except StoreError as error:
             if error.code in {"runtime_update_maintenance", "workspace_rebalance_maintenance"}:
