@@ -4,7 +4,11 @@ import os
 import unittest
 from unittest.mock import patch
 
-from xnobrain.runtime_limits import limit_model_silence, max_parallel_agents, session_timeout_seconds
+from xnobrain.runtime_limits import (
+    limit_model_silence,
+    max_parallel_agents,
+    session_timeout_seconds,
+)
 
 
 class RuntimeLimitTests(unittest.TestCase):
