@@ -227,6 +227,35 @@ class SkillUsageInstrumentationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_requested_skills_share_one_rollup_write(self) -> None:
+        names = ["report-writer"]
+        for index in range(6):
+            skill = self.profile / "skills" / f"skill-{index}"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text(f"---\nname: skill-{index}\n---\n")
+            names.append(f"skill-{index}")
+        self.prepared["requested_skills"] = names
+        durable = []
+        write = self.repository.atomic_write
+
+        def counted(path, payload, **options):
+            if options.get("durable", True):
+                durable.append(path.name)
+            write(path, payload, **options)
+
+        self.repository.atomic_write = counted
+        self.engine._skill_usage_record_requested(self.prepared, run_id="run_one")
+
+        self.assertEqual(len(durable), 2)  # One rollup and one coverage file.
+        self.assertEqual(self.repository.skill_usage_state("analyst")["accepted_events"], 7)
+        events = self.repository.list_skill_usage_events(
+            "analyst",
+            start_epoch=0,
+            end_epoch=4_000_000_000,
+            work_context_id="personal:analyst",
+        )
+        self.assertEqual({event["skill_id"] for event in events}, set(names))
+
     def test_requested_loaded_reference_tool_and_terminal_events_are_safe(self) -> None:
         self.engine._skill_usage_record_requested(self.prepared, run_id="run_one")
         start, complete = self.engine._skill_usage_callbacks(self.prepared, run_id="run_one")

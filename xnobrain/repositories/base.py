@@ -70,7 +70,13 @@ class RepositoryBase:
         self.atomic_write(path, yaml.safe_dump(value, sort_keys=False, allow_unicode=True).encode())
 
     def atomic_write(
-        self, path: Path, payload: bytes, *, mode: int = 0o640, replace: bool = True
+        self,
+        path: Path,
+        payload: bytes,
+        *,
+        mode: int = 0o640,
+        replace: bool = True,
+        durable: bool = True,
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
         with self._lock:
@@ -84,9 +90,11 @@ class RepositoryBase:
                 with os.fdopen(fd, "wb") as file:
                     file.write(payload)
                     file.flush()
-                    os.fsync(file.fileno())
+                    if durable:
+                        os.fsync(file.fileno())
                 os.replace(temporary, path)
-                self._sync_dir(path.parent)
+                if durable:
+                    self._sync_dir(path.parent)
             except Exception:
                 try:
                     os.unlink(temporary)

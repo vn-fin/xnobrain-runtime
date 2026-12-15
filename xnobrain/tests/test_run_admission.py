@@ -23,6 +23,22 @@ from xnobrain.trusted_context import TrustedRequestContext
 class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
     pressure_reason = "pool_memory_pressure"
 
+    async def test_new_message_is_dispatched_without_waiting_for_the_next_poll(self):
+        seen = asyncio.Event()
+
+        async def tick(row):
+            seen.set()
+
+        with (
+            patch.object(self.capacity, "_tick", side_effect=tick),
+            patch("xnobrain.integrations.native_admission.reconcile_native"),
+        ):
+            await self.capacity.start()
+            await asyncio.sleep(0.05)  # The first poll found an empty queue.
+            self.assertFalse(seen.is_set())
+            await self.service.start_run("agent-one", "session-one", {"input": "hello"})
+            await asyncio.wait_for(seen.wait(), timeout=2)
+
     async def test_cancel_reconciles_registration_whose_response_was_lost(self):
         record = await self.service.start_run("agent-one", "session-one", {"input": "hello"})
         self.client.register.side_effect = ServiceError("unavailable", status=503)
