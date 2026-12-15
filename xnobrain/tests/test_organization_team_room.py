@@ -1141,6 +1141,7 @@ class OrganizationRoomWorkerTests(unittest.IsolatedAsyncioTestCase):
                     result["state"], "cancelled" if first_status == "cancelled" else "completed"
                 )
                 self.assertNotIn("conversation_id", result["safe_summary"])
+                self.assertNotIn("runtime_run_id", result["safe_summary"])
 
     async def test_runner_workspace_uses_exact_registration_lease_and_completed_receipt(self):
         command = {

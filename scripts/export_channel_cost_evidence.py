@@ -85,7 +85,7 @@ def evidence(binding: dict, run: dict, agent: str, session: str, run_id: str) ->
         or binding.get("sponsor_grant_id")
         or run.get("id") != run_id
         or run.get("mode") != "background"
-        or run.get("status") not in ("completed", "failed", "cancelled")
+        or run.get("status") not in ("completed", "failed", "timed_out", "cancelled")
     ):
         return None
     for field in (

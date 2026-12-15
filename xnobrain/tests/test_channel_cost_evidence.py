@@ -68,6 +68,11 @@ class ChannelCostEvidenceTests(unittest.TestCase):
     def test_exports_only_accounting_fields(self):
         self.assertEqual(self.evidence(), EXPECTED)
 
+    def test_exports_every_finished_status(self):
+        for status in ("completed", "failed", "timed_out", "cancelled"):
+            with self.subTest(status):
+                self.assertEqual(self.evidence(run={"status": status}), EXPECTED)
+
     def test_rejects_unproven_runs(self):
         cases = {
             "personal payer": ({"payer_kind": "personal"}, {}),
@@ -79,6 +84,7 @@ class ChannelCostEvidenceTests(unittest.TestCase):
             "other agent": ({}, {"agent_id": "agent-2"}),
             "other run": ({}, {"id": "run_" + "b" * 32}),
             "still running": ({}, {"status": "running"}),
+            "timed out without end": ({}, {"status": "timed_out", "ended_at": None}),
             "context mismatch": ({}, {"ownership_context": {**OWNERSHIP, "id": "ctx-2"}}),
             "missing end": ({}, {"ended_at": None}),
             "ends before start": ({}, {"ended_at": CREATED + 1}),
