@@ -25,6 +25,7 @@ from .profile_yaml import load_profile_yaml
 PLUGIN_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
 REQUIRED_PLUGINS = frozenset({"xnobrain-runtime-updates"})
 MANAGED_MCP_KEY = "xnobrain_managed_mcp_servers"
+logger = logging.getLogger(__name__)
 
 
 class _HookMetadataFilter(logging.Filter):
@@ -620,6 +621,66 @@ def trusted_required(profile: Path, name: str) -> bool:
     return tree_digest(actual) == tree_digest(expected, ignore_bytecode=True)
 
 
+def refresh_required_plugin(profile: Path, name: str) -> bool:
+    """Install the packaged copy of an image-owned required plugin.
+
+    A profile keeps the copy installed by the image that created it, so an
+    image upgrade leaves an older artifact behind. The image owns this plugin,
+    so a copy that differs from the packaged artifact is replaced instead of
+    being admitted as user code. The replaced tree is kept under the profile's
+    extension state, keyed by its digest. Returns whether the profile copy now
+    matches the packaged artifact.
+    """
+    if name not in REQUIRED_PLUGINS:
+        return False
+    source = safe_child(required_plugin_root(), name)
+    if not source.is_dir():
+        return False
+    plugins = safe_child(profile, "plugins")
+    plugins.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = safe_child(profile, "plugins", name)
+    expected = tree_digest(source, ignore_bytecode=True)
+    current = None
+    if destination.is_dir():
+        normalize_plugin_bytecode(destination)
+        current = tree_digest(destination)
+        if current == expected:
+            return True
+    elif destination.exists():
+        fail("Unsafe extension storage", "invalid_path")
+    staged = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=plugins))
+    try:
+        replacement = staged / name
+        shutil.copytree(
+            source,
+            replacement,
+            symlinks=False,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        if tree_digest(replacement) != expected:
+            fail("Required plugin could not be installed", "required_plugin_invalid", 503)
+        try:
+            if current is not None:
+                backups = safe_child(state_root(profile), "replaced-required-plugins", name)
+                backups.mkdir(parents=True, exist_ok=True, mode=0o700)
+                backup = backups / current
+                if backup.exists():
+                    # The same bytes were already preserved by an earlier refresh.
+                    shutil.rmtree(destination)
+                else:
+                    os.replace(destination, backup)
+            os.replace(replacement, destination)
+        except OSError:
+            # A concurrent execution may have installed the same artifact.
+            if destination.is_dir() and tree_digest(destination) == expected:
+                return True
+            fail("Required plugin could not be installed", "required_plugin_invalid", 503)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+    logger.info("Refreshed required plugin %s from the packaged artifact", name)
+    return True
+
+
 def read_config(profile: Path) -> dict[str, Any]:
     path = safe_child(profile, "config.yaml")
     try:
@@ -822,7 +883,9 @@ def validate_profile_extensions(profile: Path) -> None:
                 continue
             fail("Enabled plugin artifact is unavailable", "plugin_not_found")
         normalize_plugin_bytecode(artifact)
-        if trusted_required(profile, name):
+        # An image upgrade leaves the previous image's copy in the profile;
+        # replace it with the packaged artifact instead of scanning it as user code.
+        if trusted_required(profile, name) or refresh_required_plugin(profile, name):
             continue
         admit_user_plugin(profile, name, artifact=artifact, state=state, config=config)
     # Only approved managed shell hooks are written into config. Guard them

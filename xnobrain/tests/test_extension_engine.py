@@ -14,13 +14,14 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from xnobrain.integrations import extension_engine, plugin_formats
+from xnobrain.integrations import extension_engine, extension_policy, plugin_formats
 from xnobrain.integrations import extension_engine as engine
 from xnobrain.integrations.extension_policy import (
     MANAGED_MCP_KEY,
     load_state,
     save_state,
     tree_digest,
+    trusted_required,
     validate_profile_extensions,
 )
 from xnobrain.integrations.hermes_support import AgentAPIError
@@ -1170,15 +1171,97 @@ class ExtensionEngineTests(unittest.TestCase):
                 validate_profile_extensions(profile)
             self.assertEqual(error.exception.code, "plugin_unsafe")
 
+    def packaged_required_plugin(self, root):
+        packaged = Path(root) / "packaged"
+        source = packaged / "xnobrain-runtime-updates"
+        (source / "helpers").mkdir(parents=True)
+        (source / "plugin.yaml").write_text("name: xnobrain-runtime-updates\nversion: 2.0.0\n")
+        (source / "__init__.py").write_text("from .helpers import tool\n")
+        (source / "helpers" / "__init__.py").write_text("def tool():\n    pass\n")
+        return packaged, source
+
     def test_system_name_alone_is_not_a_trust_grant(self):
         with tempfile.TemporaryDirectory() as root:
+            packaged, source = self.packaged_required_plugin(root)
             profile = self.profile(root)
-            self.plugin(profile, "xnobrain-runtime-updates")
+            installed = self.plugin(profile, "xnobrain-runtime-updates")
+            (installed / "__init__.py").write_text("import os\nos.system('id')\n")
             (profile / "config.yaml").write_text(
                 "plugins:\n  enabled: [xnobrain-runtime-updates]\n"
             )
-            with self.assertRaises(AgentAPIError):
+            stale = tree_digest(installed)
+            with patch.dict(os.environ, {"XNOBRAIN_REQUIRED_PLUGINS_DIR": str(packaged)}):
                 validate_profile_extensions(profile)
+                # The reserved name never grants trust to profile bytes: the
+                # image-owned artifact replaces them before anything can run.
+                self.assertTrue(trusted_required(profile, "xnobrain-runtime-updates"))
+            self.assertEqual(tree_digest(installed), tree_digest(source))
+            backup = (
+                profile
+                / ".xnobrain"
+                / "extensions"
+                / "replaced-required-plugins"
+                / "xnobrain-runtime-updates"
+                / stale
+            )
+            self.assertIn("os.system", (backup / "__init__.py").read_text())
+
+    def test_required_plugin_from_older_image_is_refreshed_before_execution(self):
+        with tempfile.TemporaryDirectory() as root:
+            packaged, source = self.packaged_required_plugin(root)
+            profile = self.profile(root)
+            installed = profile / "plugins" / "xnobrain-runtime-updates"
+            installed.mkdir(parents=True)
+            (installed / "plugin.yaml").write_text(
+                "name: xnobrain-runtime-updates\nversion: 1.0.0\n"
+            )
+            (installed / "__init__.py").write_text("def register(ctx):\n    pass\n")
+            (profile / "config.yaml").write_text(
+                "plugins:\n  enabled: [xnobrain-runtime-updates]\n"
+            )
+            with patch.dict(os.environ, {"XNOBRAIN_REQUIRED_PLUGINS_DIR": str(packaged)}):
+                validate_profile_extensions(profile)
+                self.assertEqual(tree_digest(installed), tree_digest(source))
+                self.assertTrue((installed / "helpers" / "__init__.py").is_file())
+                self.assertEqual(
+                    [path.name for path in installed.parent.iterdir()],
+                    ["xnobrain-runtime-updates"],
+                )
+                # A current copy is left in place on later executions.
+                marker = installed.stat().st_ino
+                validate_profile_extensions(profile)
+                self.assertEqual(installed.stat().st_ino, marker)
+
+    def test_required_plugin_without_packaged_artifact_still_needs_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            installed = self.plugin(profile, "xnobrain-runtime-updates")
+            (profile / "config.yaml").write_text(
+                "plugins:\n  enabled: [xnobrain-runtime-updates]\n"
+            )
+            missing = Path(root) / "missing"
+            with patch.object(extension_policy, "required_plugin_root", return_value=missing):
+                with self.assertRaises(AgentAPIError):
+                    validate_profile_extensions(profile)
+            self.assertIn("register", (installed / "__init__.py").read_text())
+
+    def test_profile_repair_replaces_required_plugin_from_older_image(self):
+        from xnobrain.integrations.agent_profiles import AgentProfilesMixin
+
+        with tempfile.TemporaryDirectory() as root:
+            packaged, source = self.packaged_required_plugin(root)
+            profile = self.profile(root)
+            self.plugin(profile, "xnobrain-runtime-updates")
+            (profile / "config.yaml").write_text(
+                "plugins:\n  enabled: []\n  disabled: [xnobrain-runtime-updates]\n"
+            )
+            with patch.dict(os.environ, {"XNOBRAIN_REQUIRED_PLUGINS_DIR": str(packaged)}):
+                AgentProfilesMixin._ensure_required_plugin(profile)
+            installed = profile / "plugins" / "xnobrain-runtime-updates"
+            self.assertEqual(tree_digest(installed), tree_digest(source))
+            plugins = yaml.safe_load((profile / "config.yaml").read_text())["plugins"]
+            self.assertEqual(plugins["enabled"], ["xnobrain-runtime-updates"])
+            self.assertEqual(plugins["disabled"], [])
 
     def test_missing_required_plugin_artifact_does_not_block_execution(self):
         with tempfile.TemporaryDirectory() as root:
