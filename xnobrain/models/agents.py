@@ -37,6 +37,20 @@ class AgentTestRequest(BaseModel):
     max_turns: int = Field(default=4, ge=1, le=12)
 
 
+class AgentAssistMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=8_000)
+
+
+class AgentAssistRequest(BaseModel):
+    """One chat message that asks for an edit of a personal agent."""
+
+    model_config = ConfigDict(extra="forbid")
+    input: str = Field(min_length=1, max_length=8_000)
+    history: list[AgentAssistMessage] = Field(default_factory=list, max_length=20)
+
+
 class ConfigPatch(BaseModel):
     model_config = ConfigDict(extra="allow")
     provider: str | None = None

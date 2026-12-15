@@ -1,6 +1,7 @@
 """Agents API route declarations."""
 
 from ..models import (
+    AgentAssistRequest,
     AgentCreate,
     AgentMetadataPatch,
     ConfigPatch,
@@ -34,6 +35,13 @@ ROUTES = (
     ),
     route("DELETE", "/agents/{agent_id}/delete", "agents_delete", tags=("Agents",)),
     route("POST", "/agents/{agent_id}/test", "agents_test", tags=("Agents",)),
+    route(
+        "POST",
+        "/agents/{agent_id}/assist",
+        "agents_assist",
+        AgentAssistRequest,
+        tags=("Agents",),
+    ),
     route("GET", "/agents-configs/global", "config_global_get", tags=("Config",)),
     route("PATCH", "/agents-configs/global", "config_global_patch", ConfigPatch, tags=("Config",)),
     route(

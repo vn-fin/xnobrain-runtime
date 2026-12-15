@@ -125,6 +125,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "agent tested successfully",
             200,
         ),
+        "agents_assist": (
+            lambda: s.assist_agent(p["agent_id"], body),
+            "agent change proposed successfully",
+            200,
+        ),
         "config_global_get": (s.global_config, "global config retrieved successfully", 200),
         "config_global_patch": (
             lambda: s.update_global_config(body),
