@@ -232,6 +232,8 @@ class ConversationRunService:
             raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
         runner_message = merge_attachments(selection.input, attachments)
         target_prompt = ""
+        target_agent_id = ""
+        target_agent_name = ""
         if selection.target_agent_id and selection.target_agent_id != str(agent_id):
             if str(agent_id) != BRAIN_AGENT_ID or room_isolated:
                 raise ServiceError(
@@ -241,7 +243,18 @@ class ConversationRunService:
                 )
             from .agent_persona import agent_turn_prompt
 
-            target_prompt = agent_turn_prompt(self.repository, selection.target_agent_id)
+            clean_target = selection.target_agent_id.strip()
+            target_prompt = agent_turn_prompt(self.repository, clean_target)
+            target_agent_id = clean_target
+            try:
+                target_info = self.agents.describe_agent(clean_target)
+                target_agent_name = str(
+                    (target_info.get("config") or {}).get("name")
+                    or target_info.get("name")
+                    or target_agent_id
+                ).strip()
+            except Exception:
+                target_agent_name = target_agent_id
         if not room_isolated and (
             selection.conversation_attachment_ids
             or (
@@ -522,6 +535,8 @@ class ConversationRunService:
                     trusted_context.tenant_id if signed else getattr(host, "tenant_id", None)
                 ),
                 "agent_id": str(agent_id),
+                "target_agent_id": target_agent_id or None,
+                "target_agent_name": target_agent_name or None,
                 "conversation_id": str(conversation_id),
                 "status": "queued",
                 "mode": mode,
@@ -592,8 +607,13 @@ class ConversationRunService:
             payload.pop("_channel_host_authority_data", None)
             payload.pop("_channel_bot_prompt", None)
             payload.pop("_target_agent_prompt", None)
+            payload.pop("target_agent_id", None)
+            payload.pop("target_agent_name", None)
             if target_prompt:
                 payload["_target_agent_prompt"] = target_prompt
+            if target_agent_id:
+                payload["target_agent_id"] = target_agent_id
+                payload["target_agent_name"] = target_agent_name or target_agent_id
             payload.pop("attachment", None)
             payload.pop("attachments", None)
             payload["input"] = runner_message
