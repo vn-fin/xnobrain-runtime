@@ -331,6 +331,42 @@ class LLMRouterConfigTests(unittest.TestCase):
         self.assertNotIn("--toolsets", ordinary["command"])
         self.assertEqual(ordinary["toolsets"], [])
 
+    def test_prepare_chat_command_runs_inherited_models_on_the_brain_model(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            root_profile = root / "root"
+            root_profile.mkdir()
+            (root_profile / "config.yaml").write_text(
+                "model:\n  default: cx/brain-model\n", encoding="utf-8"
+            )
+            manager = AgentManager(
+                root_profile=root_profile,
+                profiles_root=root / "profiles",
+                legacy_agents_root=root / "legacy",
+            )
+            created, _ = manager.create_agent({"display_name": "Inherited model"})
+            name = created["name"]
+            profile = manager._require_profile(name)
+
+            def prepare(configured, **body):
+                config = manager._read_config(profile)
+                config["model"] = {"default": configured}
+                (profile / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+                prepared = manager._prepare_chat_command(
+                    name, {"message": "run", **body}, require_conversation=False
+                )
+                command = prepared["command"]
+                flag = command[command.index("--model") + 1] if "--model" in command else ""
+                return prepared["model"], prepared["requested_model"], flag
+
+            for alias in ("default", "auto"):
+                with self.subTest(alias=alias):
+                    self.assertEqual(prepare(alias), ("cx/brain-model", "", "cx/brain-model"))
+                    # The agent keeps following Brain instead of pinning its model.
+                    self.assertEqual(manager._read_config(profile)["model"]["default"], "default")
+            self.assertEqual(prepare("cc/own-model"), ("cc/own-model", "", ""))
+            self.assertEqual(prepare("default", model="cc/step-model"), ("cc/step-model",) * 3)
+
     def test_global_config_accepts_model_derived_auto_reasoning(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
