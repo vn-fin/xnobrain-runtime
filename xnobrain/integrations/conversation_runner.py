@@ -3,7 +3,9 @@
 import asyncio
 import copy
 import hashlib
+import logging
 import re
+import sqlite3
 import sys
 import threading
 import uuid
@@ -51,6 +53,164 @@ _ALIAS_REPAIR_NOTICE = re.compile(
 
 def strip_tool_alias_notices(text: str) -> str:
     return _ALIAS_REPAIR_NOTICE.sub("", text)
+
+
+def _latest_session_message_id(db_path: Path, session_id: str) -> int:
+    """Return the highest persisted message id for ``session_id`` (0 if empty)."""
+    if not db_path.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return 0
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
+def _stamp_turn_speaker_metadata(
+    db_path: Path,
+    session_id: str,
+    after_id: int,
+    agent_id: str,
+    agent_name: str,
+) -> None:
+    """Record the responding agent on newly persisted assistant rows in a shared thread."""
+    if not agent_id or not db_path.is_file():
+        return
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+    except sqlite3.Error:
+        return
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "display_metadata" not in cols:
+            return
+        rows = conn.execute(
+            "SELECT id, display_metadata FROM messages WHERE session_id = ? AND id > ? AND role = 'assistant'",
+            (session_id, after_id),
+        ).fetchall()
+        if not rows:
+            return
+        for row_id, raw_meta in rows:
+            meta: dict[str, Any] = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    pass
+            meta["agent_id"] = agent_id
+            meta["agent_name"] = agent_name or agent_id
+            conn.execute(
+                "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), row_id),
+            )
+        conn.commit()
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning(
+            "Failed to stamp speaker metadata for session %s (%s): %s",
+            session_id,
+            agent_id,
+            exc,
+        )
+        return
+    finally:
+        conn.close()
+
+
+def _annotate_shared_history(
+    db_path: Path,
+    session_id: str,
+    history: list[dict[str, Any]],
+    current_agent_id: str,
+) -> list[dict[str, Any]]:
+    """Prefix assistant turns written by other agents so the active speaker sees who said what."""
+    if not history or not db_path.is_file():
+        return history
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return history
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        where = "session_id = ? AND role = 'assistant'"
+        if "compacted" in cols:
+            where += " AND COALESCE(compacted, 0) = 0"
+        has_display_metadata = "display_metadata" in cols
+        select_cols = "content, display_metadata" if has_display_metadata else "content, NULL"
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM messages WHERE {where} ORDER BY id ASC",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return history
+    finally:
+        conn.close()
+
+    attributed: list[tuple[str, str, str]] = []
+    for raw_content, raw_meta in rows:
+        if not isinstance(raw_content, str) or not raw_content:
+            continue
+        speaker_id = ""
+        speaker_name = ""
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                meta = json.loads(raw_meta)
+            except ValueError:
+                meta = None
+            if isinstance(meta, dict):
+                speaker_id = str(meta.get("agent_id") or "").strip()
+                speaker_name = str(meta.get("agent_name") or speaker_id).strip()
+        if not speaker_id:
+            speaker_id = BRAIN_AGENT_ID
+            speaker_name = "Brain"
+        elif not speaker_name:
+            speaker_name = "Brain" if speaker_id == BRAIN_AGENT_ID else speaker_id
+        attributed.append((raw_content, speaker_id, speaker_name))
+
+    if not attributed:
+        return history
+
+    out: list[dict[str, Any]] = []
+    q_idx = 0
+    for msg in history:
+        if (
+            q_idx < len(attributed)
+            and isinstance(msg, Mapping)
+            and msg.get("role") == "assistant"
+            and isinstance(msg.get("content"), str)
+            and msg["content"]
+        ):
+            content = msg["content"]
+            match_idx = -1
+            for k in range(q_idx, len(attributed)):
+                if attributed[k][0] == content:
+                    match_idx = k
+                    break
+            if match_idx >= 0:
+                _, speaker_id, speaker_name = attributed[match_idx]
+                q_idx = match_idx + 1
+                if speaker_id != current_agent_id:
+                    copied = dict(msg)
+                    if speaker_id == BRAIN_AGENT_ID:
+                        copied["content"] = f"[Phản hồi từ Brain]\n{content}"
+                    else:
+                        copied["content"] = (
+                            f'[Phản hồi từ agent "{speaker_name}" ({speaker_id})]\n{content}'
+                        )
+                    out.append(copied)
+                    continue
+        out.append(msg)
+    return out
 
 
 async def _run_goal_call(profile_dir: Path, callback):
@@ -435,6 +595,8 @@ class ConversationRunnerMixin:
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_target_agent_prompt": body.get("_target_agent_prompt"),
+            "target_agent_id": str(body.get("target_agent_id") or "").strip(),
+            "target_agent_name": str(body.get("target_agent_name") or "").strip(),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
         }
@@ -1997,12 +2159,25 @@ class ConversationRunnerMixin:
                     session_team_id,
                     str(prepared["name"]),
                 )
+            target_agent_id = str(prepared.get("target_agent_id") or "").strip()
+            target_agent_name = str(prepared.get("target_agent_name") or target_agent_id).strip()
+            current_speaker_id = target_agent_id or str(prepared["name"])
             if not room_isolated:
+                shared_thread_agent_guidance = None
+                if target_agent_id:
+                    shared_thread_agent_guidance = (
+                        f'You are currently responding as the specialist agent "{target_agent_name}" '
+                        f"(profile ID: `{target_agent_id}`) inside a shared conversation thread hosted by Brain. "
+                        f'When asked who you are or what your name is, answer as "{target_agent_name}", never as Brain. '
+                        "Prior assistant messages prefixed with `[Phản hồi từ Brain]` or `[Phản hồi từ agent ...]` "
+                        "were spoken by other participants in this shared thread, not by you."
+                    )
                 feature_prompt = "\n\n".join(
                     filter(
                         None,
                         (
                             feature_prompt,
+                            shared_thread_agent_guidance,
                             image_guidance,
                             connect_guidance,
                             brain_workspace_guidance,
@@ -2020,12 +2195,24 @@ class ConversationRunnerMixin:
             tool_callbacks = ConversationToolCallbacks(
                 tool_progress_callback, skill_tool_start, skill_tool_complete
             )
+            before_msg_id = (
+                _latest_session_message_id(profile_dir / "state.db", conversation_id)
+                if (not room_isolated and target_agent_id)
+                else 0
+            )
             while prompt:
                 history = (
                     []
                     if room_isolated
                     else await adapter._conversation_history_for_session(conversation_id)
                 )
+                if not room_isolated and history:
+                    history = _annotate_shared_history(
+                        profile_dir / "state.db",
+                        conversation_id,
+                        list(history),
+                        current_speaker_id,
+                    )
                 if smart_route_name and not first_turn:
                     try:
                         decision = await self.llm_router.resolve_smart_route(
@@ -2126,5 +2313,13 @@ class ConversationRunnerMixin:
                 close = getattr(session_db, "close", None)
                 if callable(close):
                     close()
+                if not room_isolated and target_agent_id:
+                    _stamp_turn_speaker_metadata(
+                        profile_dir / "state.db",
+                        conversation_id,
+                        before_msg_id,
+                        target_agent_id,
+                        target_agent_name,
+                    )
                 if room_db is not None:
                     room_db.cleanup()
