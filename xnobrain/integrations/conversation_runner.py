@@ -898,9 +898,11 @@ class ConversationRunnerMixin:
         """
         from .code_tools import code_tool_schema, install_code_tools
         from .router_error_policy import install_router_error_policy
+        from .run_tool_policy import install_profile_creation_guard
 
         install_code_tools()
         install_router_error_policy()
+        install_profile_creation_guard()
         if getattr(agent, "_xnobrain_router_tool_codec", False):
             return
         original_build_api_kwargs = getattr(agent, "_build_api_kwargs", None)
@@ -1451,6 +1453,9 @@ class ConversationRunnerMixin:
                             return native_run(*run_args, **run_kwargs)
 
                     agent.run_conversation = run_room
+                    from .run_tool_policy import keep_run_tool_surface
+
+                    keep_run_tool_surface(agent)
                     return agent
                 # Hermes' API-server surface normally dispatches top-level
                 # delegations in the background and relies on GatewayRunner to
@@ -1920,6 +1925,9 @@ class ConversationRunnerMixin:
                     )
 
                     install_layout_tools(agent, conversation_id)
+                from .run_tool_policy import keep_run_tool_surface
+
+                keep_run_tool_surface(agent)
                 return agent
 
         adapter = RunScopedAPIServerAdapter(PlatformConfig(enabled=True))
