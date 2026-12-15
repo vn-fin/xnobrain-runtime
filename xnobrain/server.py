@@ -20,6 +20,9 @@ def create_app():
     from .agent_layout import configure_layout
 
     configure_layout()
+    from .runtime_limits import limit_model_silence
+
+    limit_model_silence()
     from .integrations.code_tools import install_code_tools
 
     install_code_tools()
