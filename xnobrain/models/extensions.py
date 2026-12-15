@@ -20,7 +20,16 @@ class ExtensionOperationCreate(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
-class CatalogInstall(BaseModel):
+class BindingWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    connection_revision: int | None = Field(default=None, ge=1, strict=True)
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
+    expected_connection_id: str | None = Field(default=None, max_length=36)
+    expected_connection_revision: int | None = Field(default=None, ge=1, strict=True)
+
+
+class CatalogInstall(BindingWrite):
     model_config = ConfigDict(extra="forbid")
 
     catalog_id: str = Field(min_length=1, max_length=128)
@@ -44,10 +53,8 @@ class PluginMcpConnection(BaseModel):
             raise ValueError("connection_id must be a UUID") from error
 
 
-class ProviderConnection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class ProviderConnection(BindingWrite):
     connection_id: UUID
-    connection_revision: int | None = Field(default=None, ge=1)
 
 
 class PluginMcpReconnect(BaseModel):
@@ -55,7 +62,7 @@ class PluginMcpReconnect(BaseModel):
 
     catalog_id: str | None = Field(default=None, min_length=1, max_length=128)
     connection_id: UUID | None = None
-    connection_revision: int | None = Field(default=None, ge=1)
+    connection_revision: int | None = Field(default=None, ge=1, strict=True)
 
 
 class ExtensionApproval(BaseModel):
@@ -108,7 +115,7 @@ class IntegrationOperationServer(BaseModel):
 
     url: str
     xnobrain_connection_id: str | None = Field(default=None, max_length=128)
-    xnobrain_connection_revision: int | None = Field(default=None, ge=1)
+    xnobrain_connection_revision: int | None = Field(default=None, ge=1, strict=True)
 
 
 class IntegrationOperationRequest(BaseModel):
@@ -118,11 +125,12 @@ class IntegrationOperationRequest(BaseModel):
     kind: Literal["catalog_mcp", "plugin", "custom_mcp"]
     target_id: str = Field(min_length=1, max_length=128)
     action: Literal["enable", "disable", "detach", "remove", "create"]
-    expected_revision: int = Field(ge=-1)
+    expected_revision: int = Field(ge=-1, strict=True)
+    custom_mcp_binding_version: int | None = Field(default=None, ge=1, le=1, strict=True)
     connection_id: str | None = Field(default=None, max_length=128)
-    connection_revision: int | None = Field(default=None, ge=1)
+    connection_revision: int | None = Field(default=None, ge=1, strict=True)
     expected_connection_id: str | None = Field(default=None, max_length=128)
-    expected_connection_revision: int | None = Field(default=None, ge=1)
+    expected_connection_revision: int | None = Field(default=None, ge=1, strict=True)
     server: IntegrationOperationServer | None = None
 
     @model_validator(mode="after")
