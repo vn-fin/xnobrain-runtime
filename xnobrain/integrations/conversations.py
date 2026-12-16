@@ -47,40 +47,156 @@ def _has_tool_calls(value: Any) -> bool:
     return bool(value)
 
 
-_COMPACTION_SUMMARY_PREFIXES = (
-    "[CONTEXT COMPACTION",
-    "[CONTEXT SUMMARY]:",
-    "[PRIOR CONTEXT —",
-    "[PRIOR CONTEXT -",
-    "[PRIOR CONTEXT]",
+# Text the engine (agent.context_compressor) writes around a compaction summary.
+_SUMMARY_STARTS = ("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")
+_SUMMARY_END = (
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
 )
+_MERGED_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+_MERGED_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_ENCODED_LIST = "\x00json:"
+_COPY_METADATA = ("display_kind", "display_metadata")
 
 
-def _is_compaction_summary_message(row: Mapping[str, Any]) -> bool:
-    role = str(row.get("role") or "").strip().lower()
-    if role not in {"user", "assistant", "system"}:
-        return False
-    content = str(row.get("content") or "").lstrip()
-    return content.startswith(_COMPACTION_SUMMARY_PREFIXES)
+def _without_compaction_summary(content: str) -> str:
+    """Drop the engine's summary from a message and keep the real text merged with it."""
+    if content.startswith(_ENCODED_LIST):
+        try:
+            parts = json.loads(content[len(_ENCODED_LIST) :])
+        except ValueError:
+            return content
+        if not isinstance(parts, list):
+            return content
+        kept = []
+        for part in parts:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                part = {**part, "text": _without_compaction_summary(part["text"])}
+                if not part["text"].strip():
+                    continue
+            kept.append(part)
+        return _ENCODED_LIST + json.dumps(kept) if kept else ""
+    before, delimiter, _ = content.partition(_MERGED_DELIMITER)
+    before = before.strip()
+    if delimiter or before.startswith(_MERGED_HEADER):
+        return before.removeprefix(_MERGED_HEADER).strip()
+    if before.startswith(_SUMMARY_STARTS):
+        return content.partition(_SUMMARY_END)[2].strip()
+    return content
 
 
-def _active_message_where_clauses(conn: sqlite3.Connection) -> list[str]:
-    try:
-        info = conn.execute("PRAGMA table_info(messages)").fetchall()
-    except sqlite3.Error:
-        return []
-    columns = {row["name"] for row in info}
-    clauses: list[str] = []
-    if "active" in columns:
-        clauses.append("COALESCE(active, 1) = 1")
-    if "compacted" in columns:
-        clauses.append("COALESCE(compacted, 0) = 0")
-    return clauses
+def _compaction_display_plan(
+    conn: sqlite3.Connection, session_id: str
+) -> tuple[set[Any], dict[Any, dict[str, Any]]]:
+    """Return the message ids to hide and the field patches for a readable history.
+
+    Compaction archives the live rows (active=0, compacted=1) and inserts copies of
+    some of them next to a summary. History shows every real message once, under its
+    original id and text. Rows with active=0, compacted=0 were undone by the user.
+    """
+    hidden: set[Any] = set()
+    patches: dict[Any, dict[str, Any]] = {}
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+    if not {"id", "role", "content", "timestamp"} <= columns:
+        return hidden, patches
+    active = "COALESCE(active, 1)" if "active" in columns else "1"
+    compacted = "COALESCE(compacted, 0)" if "compacted" in columns else "0"
+    # instr, not LIKE: LIKE stops at the NUL that starts encoded list content.
+    marks = (*_SUMMARY_STARTS, _MERGED_HEADER.partition(" —")[0])
+    touched = conn.execute(
+        f"SELECT 1 FROM messages WHERE session_id = ? AND ({active} = 0"
+        f"{' OR instr(content, ?) > 0' * len(marks)}) LIMIT 1",
+        (session_id, *marks),
+    ).fetchone()
+    if touched is None:
+        return hidden, patches
+
+    optional = ("tool_call_id", "tool_calls", "tool_name", *_COPY_METADATA)
+    selected = ["id", "role", "content", "timestamp", *(c for c in optional if c in columns)]
+    rows = [
+        dict(row)
+        for row in conn.execute(
+            f"SELECT {', '.join(selected)}, {active} AS active, {compacted} AS compacted "
+            "FROM messages WHERE session_id = ? ORDER BY rowid",
+            (session_id,),
+        )
+    ]
+    # New messages only move forward in time, so a row followed by an older one was
+    # written by a compaction, not by the user or the model.
+    reinserted = [False] * len(rows)
+    earliest_later = math.inf
+    for index in range(len(rows) - 1, -1, -1):
+        stamp = rows[index]["timestamp"]
+        if isinstance(stamp, (int, float)):
+            reinserted[index] = stamp > earliest_later
+            earliest_later = min(earliest_later, stamp)
+
+    groups: list[list[dict[str, Any]]] = []
+    archived_times: set[Any] = set()
+    archived_by_time: dict[Any, list[dict[str, Any]]] = {}
+    archived_by_text: dict[Any, list[dict[str, Any]]] = {}
+    follows_archive = False
+    for index, row in enumerate(rows):
+        starts_generation = follows_archive and not row["compacted"]
+        follows_archive = bool(row["compacted"])
+        time_key = (row["role"], row["timestamp"], row.get("tool_call_id"))
+        content = row["content"]
+        # Only a compaction writes summaries; the same text pasted by a user stays.
+        if isinstance(content, str) and (
+            reinserted[index] or starts_generation or time_key in archived_times
+        ):
+            content = _without_compaction_summary(content)
+            if (
+                content != row["content"]
+                and not content
+                and row["role"] != "tool"
+                and not _has_tool_calls(row.get("tool_calls"))
+            ):
+                hidden.add(row["id"])
+                continue
+        text_key = (
+            row["role"],
+            content,
+            row.get("tool_call_id"),
+            row.get("tool_calls"),
+            row.get("tool_name"),
+        )
+        # Copies keep the original timestamp even when their text was rewritten. Chat
+        # platforms only give whole seconds, which two real messages can share.
+        # shortcut: a rewritten copy with a whole-second timestamp is shown again.
+        if isinstance(row["timestamp"], float) and not row["timestamp"].is_integer():
+            group_key: Any = time_key
+        else:
+            group_key = (*time_key, text_key)
+        group = archived_by_time.get(group_key) if row["timestamp"] is not None else None
+        if group is None and reinserted[index]:
+            # Some copies are stamped with the compaction time instead.
+            group = archived_by_text.get(text_key)
+        if group is None:
+            group = []
+            groups.append(group)
+            if content != row["content"]:
+                patches[row["id"]] = {"content": content}
+        else:
+            hidden.add(row["id"])
+        group.append(row)
+        if row["compacted"]:
+            archived_times.add(time_key)
+            archived_by_time[group_key] = group
+            archived_by_text[text_key] = group
+
+    for group in groups:
+        original, newest = group[0], group[-1]
+        if not newest["active"] and not newest["compacted"]:
+            hidden.update(row["id"] for row in group)
+            continue
+        for key in _COPY_METADATA:
+            value = next((row[key] for row in reversed(group) if row.get(key)), None)
+            if value and not original.get(key):
+                patches.setdefault(original["id"], {})[key] = value
+    return hidden, patches
 
 
 def _is_visible_message(row: Mapping[str, Any]) -> bool:
-    if _is_compaction_summary_message(row):
-        return False
     role = str(row.get("role") or "").strip().lower()
     if role == "user":
         return True
@@ -97,8 +213,6 @@ def _is_visible_message(row: Mapping[str, Any]) -> bool:
 
 
 def _is_turn_activity_row(row: Mapping[str, Any]) -> bool:
-    if _is_compaction_summary_message(row):
-        return False
     role = str(row.get("role") or "").strip().lower()
     if role == "tool":
         return True
@@ -1008,8 +1122,8 @@ class ConversationsMixin:
         conn = self._open_readonly_db(db_path)
         try:
             order_by = self._preferred_order_column(conn, "messages", descending=False)
-            where_parts = ["session_id = ?", *_active_message_where_clauses(conn)]
-            sql = f"SELECT * FROM messages WHERE {' AND '.join(where_parts)}"
+            hidden, patches = _compaction_display_plan(conn, session_id)
+            sql = "SELECT * FROM messages WHERE session_id = ?"
             if order_by:
                 sql += f" ORDER BY {order_by} ASC"
             rows = conn.execute(sql, (session_id,)).fetchall()
@@ -1018,8 +1132,9 @@ class ConversationsMixin:
             result: list[dict[str, Any]] = []
             for row in rows:
                 row_dict = self._row_dict(row)
-                if _is_compaction_summary_message(row_dict):
+                if row_dict.get("id") in hidden:
                     continue
+                row_dict.update(patches.get(row_dict.get("id"), {}))
                 result.append(display_message(row_dict))
             return result
         except sqlite3.Error:
@@ -1102,9 +1217,9 @@ class ConversationsMixin:
             has_older_visible = False
             done = False
 
-            active_clauses = _active_message_where_clauses(conn)
+            hidden, patches = _compaction_display_plan(conn, session_id)
             while not done:
-                where_parts = ["session_id = ?", *active_clauses]
+                where_parts = ["session_id = ?"]
                 params: list[Any] = [session_id]
                 if scan_boundary is not None:
                     b_primary, b_tie = scan_boundary
@@ -1141,8 +1256,9 @@ class ConversationsMixin:
                     row_key = (primary_value, tie_value)
                     last_key = row_key
 
-                    if _is_compaction_summary_message(row_dict):
+                    if row_dict.get("id") in hidden:
                         continue
+                    row_dict.update(patches.get(row_dict.get("id"), {}))
 
                     is_visible = _is_visible_message(row_dict)
                     if visible_count < limit:

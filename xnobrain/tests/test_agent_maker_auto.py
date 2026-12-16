@@ -363,6 +363,32 @@ class AgentMakerAutoTests(unittest.IsolatedAsyncioTestCase):
         validated = MakerPrepare.model_validate(payload)
         self.assertEqual(validated.blueprint.persona.agents_instructions[:12], "Step-by-step")
 
+    async def test_brain_control_skill_build_example_maps_the_prepare_receipt(self):
+        import re
+        from pathlib import Path
+
+        skill_path = Path(__file__).resolve().parents[1] / "assets/skills/brain-control/SKILL.md"
+        blocks = re.findall(r"```json\s*(\{.*?\})\s*```", skill_path.read_text("utf-8"), re.DOTALL)
+        example = next(block for block in map(json.loads, blocks) if "blueprint_id" in block)
+        trusted, session, run = self.scope()
+        with bind_run(self.service.agent_maker, "big-brother", session, run["id"], trusted):
+            prepared = await self.dispatch(
+                "agent_maker_prepare",
+                {"intent": "Create", "blueprint": self.spec(), "idempotency_key": "prepare-1"},
+                session,
+            )
+            receipt = prepared["data"]
+            arguments = {
+                key: receipt[value.split("data.")[1].split(",")[0].rstrip(">")]
+                if "data." in value
+                else value
+                for key, value in example.items()
+            }
+            built = await self.dispatch("agent_maker_build", arguments, session)
+            retried = await self.dispatch("agent_maker_build", arguments, session)
+        self.assertTrue(built["success"], built)
+        self.assertEqual(retried["data"]["id"], receipt["id"])
+
     async def test_stopping_chat_after_scaffolding_never_activates(self):
         trusted, session, run = self.scope()
         scaffold = self.service.scaffold_agent_blueprint

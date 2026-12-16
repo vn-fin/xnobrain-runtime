@@ -135,8 +135,21 @@ and `agents_instructions` MUST be nested inside `blueprint.persona`):
 }
 ```
 
-Then immediately call `agent_maker_build` with `blueprint_id`, `idempotency_key`,
-`expected_revision`, and `canonical_digest` returned by `agent_maker_prepare`.
+Then immediately call `agent_maker_build`. Map the `agent_maker_prepare` receipt
+(`data` in its result) like this; the receipt has no `blueprint_id`,
+`expected_revision` or `idempotency_key` field:
+
+```json
+{
+  "blueprint_id": "<data.id>",
+  "expected_revision": "<data.revision, as a number>",
+  "canonical_digest": "<data.canonical_digest>",
+  "idempotency_key": "build-meeting-summarizer-v1"
+}
+```
+
+Choose a new `idempotency_key` for the build step, different from the prepare key.
+When retrying the same build, send exactly the same build key again.
 Leave `skills` as `[]` unless embedding custom inline skill content with an exact
 `sha256:` digest; existing built-in skills can be enabled afterward via
 `brain_agent_update`.
