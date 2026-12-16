@@ -46,7 +46,7 @@ _TOKEN_COLS = (
     "reasoning_tokens",
 )
 _BUDGET_KEY = "xnobrain_budget"
-DEFAULT_WEEKLY_BUDGET_USD = 20.0
+DEFAULT_WEEKLY_BUDGET_USD: float | None = None
 _MERGED_TTL = 20.0
 _CACHE_CAP = 512
 
@@ -347,7 +347,7 @@ class AnalyticsService:
                 "enforcement": "soft_admission",
                 "status": "unavailable",
                 "accounting_status": "unavailable",
-                "accepting_chats": False,
+                "accepting_chats": preference["weekly_usd"] is None,
                 "spend_usd": None,
                 "remaining_usd": None,
                 "percent_used": None,
@@ -410,6 +410,8 @@ class AnalyticsService:
             # Owner funding spends the owner's own money under this agent's
             # personal weekly budget.
         status = await self.get_budget(agent_id)
+        if status.get("weekly_usd") is None:
+            return status
         if status.get("status") == "unavailable":
             raise ServiceError(
                 "Authoritative budget check unavailable. New work is paused; accepted work may finish.",
@@ -677,7 +679,7 @@ class AnalyticsService:
                 return {
                     **common,
                     "status": "unavailable",
-                    "accepting_chats": False,
+                    "accepting_chats": weekly is None,
                     "spend_usd": None,
                     "remaining_usd": None,
                     "percent_used": None,
@@ -707,17 +709,25 @@ class AnalyticsService:
                 items=attribution_items,
             )
             spend = spends.get(agent_id, 0.0)
-        percent = max(0.0, spend / weekly * 100)
-        accepting = spend < weekly
-        severity = (
-            "red"
-            if percent >= 90
-            else "orange"
-            if percent >= 80
-            else "yellow"
-            if percent >= 70
-            else "normal"
-        )
+        if weekly is None:
+            percent = None
+            remaining = None
+            accepting = True
+            severity = "normal"
+        else:
+            raw_percent = max(0.0, spend / weekly * 100)
+            percent = round(raw_percent, 2)
+            remaining = round(max(0.0, weekly - spend), 6)
+            accepting = spend < weekly
+            severity = (
+                "red"
+                if raw_percent >= 90
+                else "orange"
+                if raw_percent >= 80
+                else "yellow"
+                if raw_percent >= 70
+                else "normal"
+            )
         return {
             "source": "legacy_local",
             "enforcement": "soft_admission",
@@ -731,8 +741,8 @@ class AnalyticsService:
             "period_end": _iso(week_end),
             "week_starts_on": "sunday",
             "spend_usd": round(spend, 6),
-            "remaining_usd": round(max(0.0, weekly - spend), 6),
-            "percent_used": round(percent, 2),
+            "remaining_usd": remaining,
+            "percent_used": percent,
             "status": "ok" if accepting else "exceeded",
             "severity": severity,
             "accepting_chats": accepting,

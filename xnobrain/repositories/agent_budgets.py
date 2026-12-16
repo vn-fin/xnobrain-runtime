@@ -95,7 +95,6 @@ class AgentBudgetStore:
     def _public(row):
         value = dict(row)
         value["configured"] = value["weekly_usd"] is not None
-        value["weekly_usd"] = value["weekly_usd"] if value["configured"] else 20.0
         return value
 
     def get(self, workspace, context, agent, config_path):

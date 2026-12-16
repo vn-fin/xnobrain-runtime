@@ -28,13 +28,17 @@ class ManagedBudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             service.accounting.weekly = AsyncMock(side_effect=AccountingUnavailable())
             with patch.dict(os.environ, {"RUNTIME_ACCOUNTING_MODE": "router"}):
                 status = await service.get_budget("agent")
+                self.assertIsNone(status["weekly_usd"])
                 self.assertIsNone(status["spend_usd"])
-                self.assertFalse(status["accepting_chats"])
-                with self.assertRaises(ServiceError) as raised:
-                    await service.require_execution_budget("agent")
-                self.assertEqual(raised.exception.code, "budget_check_unavailable")
+                self.assertTrue(status["accepting_chats"])
+                admitted = await service.require_execution_budget("agent")
+                self.assertTrue(admitted["accepting_chats"])
                 updated = await service.set_budget(
                     "agent", {"weekly_usd": 30, "revision": status["revision"]}
                 )
                 self.assertEqual(updated["weekly_usd"], 30)
+                self.assertFalse(updated["accepting_chats"])
+                with self.assertRaises(ServiceError) as raised:
+                    await service.require_execution_budget("agent")
+                self.assertEqual(raised.exception.code, "budget_check_unavailable")
                 self.assertEqual((profile / "config.yaml").read_text(), "model: {}\n")

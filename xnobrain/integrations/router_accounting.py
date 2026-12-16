@@ -18,7 +18,7 @@ def weekly_budget_decision(
     environment: str,
     workspace_id: str,
     agent_id: str,
-    weekly_usd: float,
+    weekly_usd: float | None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
@@ -47,7 +47,11 @@ def weekly_budget_decision(
         if isinstance(payload["summary"]["cost_usd"], bool):
             raise ValueError
         cost = float(payload["summary"]["cost_usd"])
-        if not math.isfinite(cost) or cost < 0 or not math.isfinite(weekly_usd) or weekly_usd < 1:
+        if not math.isfinite(cost) or cost < 0:
+            raise ValueError
+        if weekly_usd is not None and (
+            isinstance(weekly_usd, bool) or not math.isfinite(weekly_usd) or weekly_usd < 1
+        ):
             raise ValueError
         if start.hour or start.minute or start.second or end.hour or end.minute or end.second:
             raise ValueError
@@ -55,7 +59,24 @@ def weekly_budget_decision(
             raise ValueError
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise AccountingUnavailable("Authoritative budget check unavailable") from error
-    percent = cost / weekly_usd * 100
+    if weekly_usd is None:
+        percent = None
+        remaining = None
+        accepting = True
+        severity = "normal"
+    else:
+        percent = cost / weekly_usd * 100
+        remaining = max(0, weekly_usd - cost)
+        accepting = cost < weekly_usd
+        severity = (
+            "red"
+            if percent >= 90
+            else "orange"
+            if percent >= 80
+            else "yellow"
+            if percent >= 70
+            else "normal"
+        )
     return {
         "source": "xnorouter",
         "capability_version": CAPABILITY,
@@ -64,20 +85,14 @@ def weekly_budget_decision(
         "currency": "USD",
         "weekly_usd": weekly_usd,
         "spend_usd": cost,
-        "remaining_usd": max(0, weekly_usd - cost),
+        "remaining_usd": remaining,
         "percent_used": percent,
         "period_start": payload["period_start"],
         "period_end": payload["period_end"],
         "week_starts_on": payload["week_starts_on"],
         "as_of": payload["as_of"],
         "accounting_status": "settled",
-        "accepting_chats": cost < weekly_usd,
-        "status": "ok" if cost < weekly_usd else "exceeded",
-        "severity": "red"
-        if percent >= 90
-        else "orange"
-        if percent >= 80
-        else "yellow"
-        if percent >= 70
-        else "normal",
+        "accepting_chats": accepting,
+        "status": "ok" if accepting else "exceeded",
+        "severity": severity,
     }
