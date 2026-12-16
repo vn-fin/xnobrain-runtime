@@ -218,5 +218,6 @@ class AgentMakerService:
                     "idempotency_key": f"auto-activate:{current['id']}:{data['expected_revision']}",
                 },
                 verified.subject,
+                trusted_context=verified,
             )
         return current

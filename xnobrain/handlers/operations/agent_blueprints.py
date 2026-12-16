@@ -66,7 +66,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     def activate_blueprint_or_draft():
         if has_explicit_owner():
             return service.activate_agent_blueprint(
-                owner(), path["blueprint_id"], body, trusted.subject
+                owner(), path["blueprint_id"], body, trusted.subject, trusted_context=trusted
             )
         return service.activate_personal_agent_draft(
             draft_owner(), path["blueprint_id"], with_idempotency(body), trusted

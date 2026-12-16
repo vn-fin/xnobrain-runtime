@@ -1543,6 +1543,19 @@ class AgentBlueprintsServiceMixin:
             )
         return _digest(entries)
 
+    def _write_profile_owner_marker(
+        self, profile: Path, subject: str, trusted_context: Any
+    ) -> None:
+        context_subject = str(getattr(trusted_context, "subject", "") or "").strip()
+        if not subject or context_subject != subject:
+            return
+        from .portability import PortabilityService
+
+        self.repository.atomic_json(
+            profile / ".community-profile-owner.json",
+            PortabilityService.owner_record(trusted_context),
+        )
+
     def activate_agent_blueprint(
         self,
         owner_agent_id: str,
@@ -1550,6 +1563,7 @@ class AgentBlueprintsServiceMixin:
         body: Mapping[str, Any],
         trusted_subject: str,
         *,
+        trusted_context: Any = None,
         _allow_personal_draft: bool = False,
     ) -> dict[str, Any]:
         subject = self._trusted_subject(trusted_subject)
@@ -1567,6 +1581,7 @@ class AgentBlueprintsServiceMixin:
             if current.get("status") == "activating":
                 profile = self.repository.profile_path(current["target_profile_id"])
                 self._complete_activating_profile_files(profile)
+                self._write_profile_owner_marker(profile, subject, trusted_context)
                 completed_at = iso()
                 completed_operation = {
                     **existing_activation,
@@ -1721,6 +1736,7 @@ class AgentBlueprintsServiceMixin:
             config["mcp"] = {**mcp, "enabled": False}
             self.repository.atomic_json(metadata_path, metadata)
             self.repository.atomic_yaml(config_path, config)
+            self._write_profile_owner_marker(profile, subject, trusted_context)
         except Exception:
             for name, encoded in checkpoint["files"].items():
                 self.repository.atomic_write(profile / name, base64.b64decode(encoded))
@@ -4065,6 +4081,7 @@ class AgentBlueprintsServiceMixin:
                         "idempotency_key": f"draft-activate:{draft_id}:{expected_revision}",
                     },
                     subject,
+                    trusted_context=trusted_context,
                     _allow_personal_draft=True,
                 )
                 current = self._normalize_stored_record(
