@@ -107,7 +107,9 @@ not be bypassed with CLI creation, file copying, or aliases.
 
 Do not read `.xnobrain/agent-blueprints/*.json` files to guess the schema; use
 this exact minimal `agent_maker_prepare` shape (`extra="forbid"` on every object,
-and `agents_instructions` MUST be nested inside `blueprint.persona`):
+and `agents_instructions` MUST be nested inside `blueprint.persona`, which accepts
+only `soul` and `agents_instructions`; put extra notes inside `agents_instructions`).
+Call it only once every required field is filled in, never as a probe:
 
 ```json
 {
