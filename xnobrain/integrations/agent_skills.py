@@ -544,6 +544,7 @@ class AgentSkillsMixin:
                 {
                     "skill_id": skill_id,
                     "name": skill_id,
+                    "title": str(frontmatter.get("title") or "").strip(),
                     "path": str(rel_parent),
                     "description": str(frontmatter.get("description") or ""),
                     "category": str(

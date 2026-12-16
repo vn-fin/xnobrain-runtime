@@ -259,6 +259,7 @@ class CommonSkillsMixin:
                 {
                     "skill_id": skill_id,
                     "name": skill_id,
+                    "title": str(frontmatter.get("title") or "").strip(),
                     "path": str(skill_file.parent),
                     "relative_path": str(relative_parent),
                     "description": str(frontmatter.get("description") or ""),

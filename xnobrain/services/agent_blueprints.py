@@ -2023,6 +2023,19 @@ class AgentBlueprintsServiceMixin:
             body.get("history") or (),
         )
 
+    async def assist_team(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Propose an edit of one personal workflow from a chat message."""
+        from .team_assist import propose_team_changes
+
+        return await propose_team_changes(
+            self._resolve_agent_maker_generator(),
+            self.get_team(team_id),
+            self._team_agents_index(),
+            str(body["input"]),
+            body.get("history") or (),
+            body.get("agent_ids"),
+        )
+
     def _resolve_agent_test_executor(self) -> Any:
         override = getattr(self, "agent_test_executor", None)
         if override is not None:

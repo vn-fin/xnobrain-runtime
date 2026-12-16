@@ -32,6 +32,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "teams_delete": (lambda: s.delete_team(p["team_id"]), "team deleted successfully", 200),
+        "teams_assist": (
+            lambda: s.assist_team(p["team_id"], body),
+            "team change proposed successfully",
+            200,
+        ),
         "teams_run": (
             lambda: s.run_team(p["team_id"], body),
             "team run completed successfully",

@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
+from .agents import AgentAssistRequest
 from .personal_resource_definitions import ExternalAgentReference
 
 StageModel = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
@@ -18,6 +19,13 @@ class TeamWorkflowStep(BaseModel):
     needs: list[str] = Field(default_factory=list)
     allowed_tools: list[str] | None = None
     skills: list[str] | None = None
+
+
+class TeamAssistRequest(AgentAssistRequest):
+    """One chat message that asks for an edit of a personal workflow."""
+
+    # Agents a step may use. Control sends the ones the caller can see.
+    agent_ids: list[str] | None = Field(default=None, max_length=500)
 
 
 class TeamRun(BaseModel):

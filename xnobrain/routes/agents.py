@@ -69,6 +69,7 @@ ROUTES = (
         SkillPatch,
         tags=("Skills",),
     ),
+    route("GET", "/agents-skills/{agent_id}/{skill_id}", "skills_get", tags=("Skills",)),
     route("DELETE", "/agents-skills/{agent_id}/{skill_id}", "skills_delete", tags=("Skills",)),
     route("GET", "/agents/{agent_id}/memory", "memory_get", tags=("Memory",)),
     route("PATCH", "/agents/{agent_id}/memory", "memory_patch", MemoryPatch, tags=("Memory",)),

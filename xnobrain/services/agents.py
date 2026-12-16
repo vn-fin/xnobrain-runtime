@@ -803,6 +803,33 @@ class AgentsServiceMixin:
             return self.config.list_skills()["skills"]
         return self.agents.list_skills(agent_id)["skills"]
 
+    def read_skill(self, agent_id: str, skill_id: str) -> dict[str, Any]:
+        """Return one installed skill with its SKILL.md text."""
+        self._reject_control_skill(skill_id)
+        item = next(
+            (row for row in self.list_skills(agent_id) if row.get("skill_id") == skill_id), None
+        )
+        if item is None:
+            raise ServiceError("skill not found", status=404, code="skill_not_found")
+        # Brain lists absolute skill folders; agents list them below their profile.
+        folder = Path(str(item.get("path") or ""))
+        if not self._is_brain(agent_id):
+            folder = self.agents.profile_path(agent_id) / "skills" / folder
+        skill_file = folder / "SKILL.md"
+        try:
+            if skill_file.is_symlink():
+                raise OSError("symlinked skill")
+            content = skill_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ServiceError("skill is unreadable", status=500, code="invalid_skill") from exc
+        return {
+            **{
+                key: item.get(key)
+                for key in ("skill_id", "title", "description", "category", "bundled", "enabled")
+            },
+            "content": content,
+        }
+
     def list_default_skills(self) -> list[dict[str, Any]]:
         """List only the skills installed in the default Hermes profile."""
         return self._default_skills(self.config.list_skills()["skills"])
