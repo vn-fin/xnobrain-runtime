@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+_AGENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}")
 _RUN = re.compile(r"run_[0-9a-f]{32}")
 _MAX_BYTES = 16 * 1024 * 1024
 
@@ -150,7 +151,7 @@ def session_records(runs: int, bindings: int, agent: str, session: str) -> Itera
 
 def records(root: int) -> Iterator[dict]:
     for agent in os.listdir(root):
-        if not _ID.fullmatch(agent):
+        if not _AGENT_ID.fullmatch(agent) or ".." in agent:
             continue
         try:
             with (

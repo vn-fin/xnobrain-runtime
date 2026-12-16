@@ -112,6 +112,25 @@ class ChannelCostEvidenceTests(unittest.TestCase):
             with exporter.directory(None, *root.parts) as folder:
                 self.assertEqual(list(exporter.records(folder)), [EXPECTED])
 
+    def test_reads_dotted_agent_profile_and_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            digest = hashlib.sha256(b"session-1").hexdigest()
+            for agent in ("sales.v2", "bad..agent"):
+                profile = root / agent
+                runs = profile / "conversation-runs" / "session-1"
+                bindings = profile / ".xnobrain" / "conversation-contexts"
+                runs.mkdir(parents=True)
+                bindings.mkdir(parents=True)
+                (bindings / f"{digest}.json").write_text(json.dumps({**BINDING, "agent_id": agent}))
+                (runs / f"{RUN_ID}.json").write_text(json.dumps({**RUN, "agent_id": agent}))
+
+            with exporter.directory(None, *root.parts) as folder:
+                self.assertEqual(
+                    list(exporter.records(folder)),
+                    [{**EXPECTED, "agent_id": "sales.v2"}],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
