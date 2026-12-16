@@ -765,6 +765,28 @@ class ConversationMessagesPaginationTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_history_keeps_repeated_answers_before_a_compaction(self) -> None:
+        session_id = self._create_session("Repeated answers")
+        pasted = f"{SUMMARY}\n{SUMMARY_END}"
+        ids = self._insert_history(
+            session_id,
+            [
+                ("user", "install", 100.1, 0, 1),
+                ("user", "ok", 101.1, 0, 1),
+                ("user", "ok", 102.1, 0, 1),
+                ("user", pasted, 103.1, 0, 1),
+                ("user", "ok", 104.1, 0, 1),
+                ("user", f"{SUMMARY}\n{SUMMARY_END}", 105.1, 0, 1),
+                ("user", "ok", 102.1, 0, 1),
+                ("user", pasted, 103.1, 0, 1),
+                ("user", "ok", 104.1, 0, 1),
+                ("user", "ok", 106.1, 0, 1),
+                ("user", f"{SUMMARY}\n{SUMMARY_END}\n\nok", 104.1, 1, 0),
+                ("user", "ok", 106.1, 1, 0),
+            ],
+        )
+        self.assertEqual([m[0] for m in await self._history(session_id)], [*ids[:5], ids[9]])
+
     async def test_history_hides_a_turn_undone_after_compaction(self) -> None:
         session_id = self._create_session("Undo")
         self._insert_history(

@@ -120,15 +120,40 @@ def _compaction_display_plan(
             (session_id,),
         )
     ]
-    # New messages only move forward in time, so a row followed by an older one was
-    # written by a compaction, not by the user or the model.
+    # A compaction rewrites the live rows as a new generation. A repeated timestamp
+    # shows that one began; within a generation, new messages only move forward in
+    # time, so a row followed by an older one was written by the compaction itself.
+    keys = [(row["role"], row["timestamp"], row.get("tool_call_id")) for row in rows]
+    last_index = {key: index for index, key in enumerate(keys)}
+    generation_of: list[int] = []
+    generation = 0
+    in_generation: set[Any] = set()
+    for index, row in enumerate(rows):
+        starts_live = index > 0 and rows[index - 1]["compacted"] and not row["compacted"]
+        if starts_live or (row["timestamp"] is not None and keys[index] in in_generation):
+            generation += 1
+            in_generation = set()
+        in_generation.add(keys[index])
+        generation_of.append(generation)
     reinserted = [False] * len(rows)
     earliest_later = math.inf
     for index in range(len(rows) - 1, -1, -1):
+        if index + 1 < len(rows) and generation_of[index] != generation_of[index + 1]:
+            earliest_later = math.inf
         stamp = rows[index]["timestamp"]
         if isinstance(stamp, (int, float)):
             reinserted[index] = stamp > earliest_later
             earliest_later = min(earliest_later, stamp)
+
+    def opens_generation(index: int) -> bool:
+        """Tell a summary at the head of a generation from a message before it."""
+        if index + 1 == len(rows) or last_index[keys[index]] != index:
+            return False
+        stamp, following = rows[index]["timestamp"], rows[index + 1]["timestamp"]
+        if not isinstance(stamp, (int, float)) or not isinstance(following, (int, float)):
+            return False
+        # The engine stamps rows that have no time one microsecond apart.
+        return following - stamp < 2e-6
 
     groups: list[list[dict[str, Any]]] = []
     archived_times: set[Any] = set()
@@ -138,11 +163,14 @@ def _compaction_display_plan(
     for index, row in enumerate(rows):
         starts_generation = follows_archive and not row["compacted"]
         follows_archive = bool(row["compacted"])
-        time_key = (row["role"], row["timestamp"], row.get("tool_call_id"))
+        time_key = keys[index]
         content = row["content"]
         # Only a compaction writes summaries; the same text pasted by a user stays.
         if isinstance(content, str) and (
-            reinserted[index] or starts_generation or time_key in archived_times
+            reinserted[index]
+            or starts_generation
+            or time_key in archived_times
+            or opens_generation(index)
         ):
             content = _without_compaction_summary(content)
             if (
