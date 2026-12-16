@@ -140,10 +140,11 @@ immediately. Existing terminal events report exhaustion, completion or cancellat
 
 Agent budgets use `weekly_usd` at
 `GET|PUT /xnobrain/api/runtime/v1/analytics/agents/{agent_id}/budget`. The
-minimum configured limit is USD 1; clearing the value restores the USD 20
-default. Weeks run Sunday 00:00 through the following Sunday 00:00 UTC, and
-the response returns both boundaries as RFC3339 timestamps. A new conversation
-run or team task is accepted only while every participating agent has
+default is unlimited (`weekly_usd: null`); the minimum configured limit is USD 1,
+and clearing the value (`null`) restores unlimited. Weeks run Sunday 00:00
+through the following Sunday 00:00 UTC, and the response returns both boundaries
+as RFC3339 timestamps. When a limit is configured, a new conversation run or
+team task is accepted only while every participating agent has
 `spend_usd < weekly_usd`. The check happens once at top-level execution
 acceptance; event streams, ordinary API routes, and internal team/sub-agent
 calls do not repeat it. Rejection uses HTTP `429` with code
