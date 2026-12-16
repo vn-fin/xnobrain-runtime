@@ -319,6 +319,10 @@ class AgentMakerAutoTests(unittest.IsolatedAsyncioTestCase):
                 session,
             )
             self.assertEqual(injected["error"]["code"], "invalid_agent_maker_request")
+            self.assertEqual(
+                injected["error"]["issues"],
+                [{"field": ["trusted_subject"], "type": "extra_forbidden"}],
+            )
             self.service.repository.put_conversation_run(
                 {**run, "cancellation": {"requested": True}}
             )
@@ -343,6 +347,21 @@ class AgentMakerAutoTests(unittest.IsolatedAsyncioTestCase):
             ):
                 pass
         self.assertEqual(caught.exception.code, "conversation_owner_forbidden")
+
+    def test_brain_control_skill_prepare_example_matches_maker_prepare_schema(self):
+        import re
+        from pathlib import Path
+
+        from xnobrain.models.agent_maker import MakerPrepare
+
+        skill_path = Path(__file__).resolve().parents[1] / "assets/skills/brain-control/SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+        match = re.search(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL)
+        self.assertIsNotNone(match, "expected JSON example in brain-control/SKILL.md")
+        payload = json.loads(match.group(1))
+        payload["blueprint"]["model_slot"]["alias"] = "ocg/deepseek-v4.1-flash"
+        validated = MakerPrepare.model_validate(payload)
+        self.assertEqual(validated.blueprint.persona.agents_instructions[:12], "Step-by-step")
 
     async def test_stopping_chat_after_scaffolding_never_activates(self):
         trusted, session, run = self.scope()

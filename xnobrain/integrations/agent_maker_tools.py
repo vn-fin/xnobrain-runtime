@@ -51,6 +51,10 @@ def call(name, args, **kwargs):
                 "error": {
                     "code": "invalid_agent_maker_request",
                     "fields": [list(item["loc"]) for item in error.errors()],
+                    "issues": [
+                        {"field": list(item["loc"]), "type": item["type"]}
+                        for item in error.errors()
+                    ],
                 },
             }
         )

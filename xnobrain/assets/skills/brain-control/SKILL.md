@@ -105,6 +105,42 @@ For an Agent Maker blueprint, preserve its approved revision, server-reserved
 target and scaffold/activation workflow. A lifecycle authorization failure must
 not be bypassed with CLI creation, file copying, or aliases.
 
+Do not read `.xnobrain/agent-blueprints/*.json` files to guess the schema; use
+this exact minimal `agent_maker_prepare` shape (`extra="forbid"` on every object,
+and `agents_instructions` MUST be nested inside `blueprint.persona`):
+
+```json
+{
+  "intent": "Short summary of what the user requested",
+  "idempotency_key": "create-meeting-summarizer-v1",
+  "blueprint": {
+    "schema_version": 1,
+    "name": "Meeting Summarizer",
+    "purpose": "Concise specialist role description",
+    "ownership": "personal",
+    "persona": {
+      "soul": "Tone, voice, and domain standards",
+      "agents_instructions": "Step-by-step operating rules and output format"
+    },
+    "model_slot": {
+      "alias": "<exact model id from agent_maker_inspect model_catalog.data>",
+      "reasoning_effort": "medium"
+    },
+    "memory": { "policy": "context_isolated", "seed_sources": [] },
+    "skills": [],
+    "workspace": { "directories": [] },
+    "tools": { "requested": ["read_file", "write_file"], "mcp_servers": [] },
+    "acceptance": ["Produces concise structured summary in Vietnamese"]
+  }
+}
+```
+
+Then immediately call `agent_maker_build` with `blueprint_id`, `idempotency_key`,
+`expected_revision`, and `canonical_digest` returned by `agent_maker_prepare`.
+Leave `skills` as `[]` unless embedding custom inline skill content with an exact
+`sha256:` digest; existing built-in skills can be enabled afterward via
+`brain_agent_update`.
+
 To inspect or edit an already-created active agent (name, description, model,
 reasoning effort, `SOUL.md`, `workspace/AGENTS.md`, or enabled skills), use
 `brain_agent_inspect` and `brain_agent_update` directly rather than creating a
