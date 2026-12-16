@@ -3,7 +3,9 @@
 import asyncio
 import copy
 import hashlib
+import logging
 import re
+import sqlite3
 import sys
 import threading
 import uuid
@@ -38,6 +40,7 @@ from .hermes_support import (
     time,
 )
 from .kanban_workers import WORKER_CLI_ARGV
+from .llm_router_support import brain_model, inherits_model
 
 # Hermes prints a notice on stdout whenever it repairs a tool name. The router
 # tool codec restores its own xno_ aliases through that hook, so these notices
@@ -46,10 +49,235 @@ _ALIAS_REPAIR_NOTICE = re.compile(
     r"^[^\n]*\U0001f527 Auto-repaired tool name: 'xno_[0-9a-f]{24}' -> '[^'\n]+'[ \t]*$\n?",
     re.MULTILINE,
 )
+_CHANNEL_BOT_TURN_CONTEXT_HEADER = (
+    "[Hướng dẫn bắt buộc của bot — áp dụng cho câu trả lời này, "
+    "kể cả khi các câu trả lời trước chưa làm đúng]"
+)
+_CHANNEL_BOT_TURN_CONTEXT_MARKER = f"\n\n{_CHANNEL_BOT_TURN_CONTEXT_HEADER}"
+
+
+def _strip_channel_bot_turn_context(messages: Any) -> Any:
+    """Remove historical channel-bot user-message injections before replay."""
+    if not isinstance(messages, list):
+        return messages
+    cleaned: list[Any] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            cleaned.append(message)
+            continue
+        api_content = message.get("api_content")
+        if not isinstance(api_content, str) or _CHANNEL_BOT_TURN_CONTEXT_MARKER not in api_content:
+            cleaned.append(message)
+            continue
+        prefix = api_content.split(_CHANNEL_BOT_TURN_CONTEXT_MARKER, 1)[0]
+        updated = dict(message)
+        if updated.get("content") == prefix:
+            updated.pop("api_content", None)
+        else:
+            updated["api_content"] = prefix
+        cleaned.append(updated)
+    return cleaned
+
+
+def _install_channel_bot_history_filter(session_db: Any) -> None:
+    """Ensure every session-DB history reload drops historical bot notes."""
+    if session_db is None:
+        return
+    cls = type(session_db)
+    original = getattr(cls, "get_messages_as_conversation", None)
+    if not callable(original) or getattr(original, "_xnobrain_channel_bot_filter", False):
+        return
+
+    def get_messages_as_conversation(self, *args: Any, **kwargs: Any) -> Any:
+        return _strip_channel_bot_turn_context(original(self, *args, **kwargs))
+
+    get_messages_as_conversation._xnobrain_channel_bot_filter = True
+    cls.get_messages_as_conversation = get_messages_as_conversation
 
 
 def strip_tool_alias_notices(text: str) -> str:
     return _ALIAS_REPAIR_NOTICE.sub("", text)
+
+
+def final_answer(output: str, messages: list[Mapping[str, Any]]) -> str:
+    """Drop the console notices and diffs the CLI prints before its answer.
+
+    The recorded assistant message is used only when the captured output ends
+    with it, so an answer that cannot be matched is returned as captured.
+    """
+    captured = strip_tool_alias_notices(output).strip()
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        answer = content.strip() if isinstance(content, str) else ""
+        if answer and captured.replace("\r\n", "\n").endswith(answer.replace("\r\n", "\n")):
+            return answer
+        break
+    return captured
+
+
+def _latest_session_message_id(db_path: Path, session_id: str) -> int:
+    """Return the highest persisted message id for ``session_id`` (0 if empty)."""
+    if not db_path.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return 0
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
+def _stamp_turn_speaker_metadata(
+    db_path: Path,
+    session_id: str,
+    after_id: int,
+    agent_id: str,
+    agent_name: str,
+) -> None:
+    """Record the responding agent on newly persisted assistant rows in a shared thread."""
+    if not agent_id or not db_path.is_file():
+        return
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+    except sqlite3.Error:
+        return
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "display_metadata" not in cols:
+            return
+        rows = conn.execute(
+            "SELECT id, display_metadata FROM messages WHERE session_id = ? AND id > ? AND role = 'assistant'",
+            (session_id, after_id),
+        ).fetchall()
+        if not rows:
+            return
+        for row_id, raw_meta in rows:
+            meta: dict[str, Any] = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    pass
+            meta["agent_id"] = agent_id
+            meta["agent_name"] = agent_name or agent_id
+            conn.execute(
+                "UPDATE messages SET display_metadata = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), row_id),
+            )
+        conn.commit()
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning(
+            "Failed to stamp speaker metadata for session %s (%s): %s",
+            session_id,
+            agent_id,
+            exc,
+        )
+        return
+    finally:
+        conn.close()
+
+
+def _annotate_shared_history(
+    db_path: Path,
+    session_id: str,
+    history: list[dict[str, Any]],
+    current_agent_id: str,
+    host_agent_id: str = BRAIN_AGENT_ID,
+) -> list[dict[str, Any]]:
+    """Prefix assistant turns written by other agents so the active speaker sees who said what.
+
+    Turns without a recorded speaker belong to the agent hosting the thread.
+    That is Brain in a shared thread, and the agent itself in its own thread.
+    """
+    if not history or not db_path.is_file():
+        return history
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return history
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        where = "session_id = ? AND role = 'assistant'"
+        if "compacted" in cols:
+            where += " AND COALESCE(compacted, 0) = 0"
+        has_display_metadata = "display_metadata" in cols
+        select_cols = "content, display_metadata" if has_display_metadata else "content, NULL"
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM messages WHERE {where} ORDER BY id ASC",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return history
+    finally:
+        conn.close()
+
+    attributed: list[tuple[str, str, str]] = []
+    for raw_content, raw_meta in rows:
+        if not isinstance(raw_content, str) or not raw_content:
+            continue
+        speaker_id = ""
+        speaker_name = ""
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                meta = json.loads(raw_meta)
+            except ValueError:
+                meta = None
+            if isinstance(meta, dict):
+                speaker_id = str(meta.get("agent_id") or "").strip()
+                speaker_name = str(meta.get("agent_name") or speaker_id).strip()
+        if not speaker_id:
+            speaker_id = host_agent_id
+            speaker_name = "Brain" if host_agent_id == BRAIN_AGENT_ID else host_agent_id
+        elif not speaker_name:
+            speaker_name = "Brain" if speaker_id == BRAIN_AGENT_ID else speaker_id
+        attributed.append((raw_content, speaker_id, speaker_name))
+
+    if not attributed:
+        return history
+
+    out: list[dict[str, Any]] = []
+    q_idx = 0
+    for msg in history:
+        if (
+            q_idx < len(attributed)
+            and isinstance(msg, Mapping)
+            and msg.get("role") == "assistant"
+            and isinstance(msg.get("content"), str)
+            and msg["content"]
+        ):
+            content = msg["content"]
+            match_idx = -1
+            for k in range(q_idx, len(attributed)):
+                if attributed[k][0] == content:
+                    match_idx = k
+                    break
+            if match_idx >= 0:
+                _, speaker_id, speaker_name = attributed[match_idx]
+                q_idx = match_idx + 1
+                if speaker_id != current_agent_id:
+                    copied = dict(msg)
+                    if speaker_id == BRAIN_AGENT_ID:
+                        copied["content"] = f"[Phản hồi từ Brain]\n{content}"
+                    else:
+                        copied["content"] = (
+                            f'[Phản hồi từ agent "{speaker_name}" ({speaker_id})]\n{content}'
+                        )
+                    out.append(copied)
+                    continue
+        out.append(msg)
+    return out
 
 
 async def _run_goal_call(profile_dir: Path, callback):
@@ -251,7 +479,10 @@ class ConversationRunnerMixin:
             "agent": name,
             "conversation_id": session_id,
             "session": session,
-            "response": strip_tool_alias_notices(result["stdout"]).strip(),
+            "response": final_answer(
+                result["stdout"],
+                self._messages(profile_dir, session_id) if session_id else [],
+            ),
             "stderr": result["stderr"].strip(),
             "exit_code": result["exit_code"],
             "duration_seconds": round(time.time() - started, 3),
@@ -317,6 +548,13 @@ class ConversationRunnerMixin:
 
         provider = self._conversation_provider(profile_dir, body)
         model = self._conversation_model(profile_dir, body)
+        # "default"/"auto" only mean "use the Brain model". The router does not
+        # know those names, so every run must carry the concrete model.
+        inherited_model = (
+            brain_model(self.root_profile, required=False) if inherits_model(model) else ""
+        )
+        if inherited_model:
+            model = inherited_model
         profile_config = self._read_config(profile_dir)
         selection_provider = (
             str(self._get_nested(profile_config, ("model", "selection_provider"), "") or "")
@@ -327,13 +565,8 @@ class ConversationRunnerMixin:
         command = [self._hermes_binary()]
         if conversation_id:
             command.extend(["--resume", conversation_id])
-        if body.get("model"):
-            command.extend(
-                [
-                    "--model",
-                    route_llm_model(self._nonempty_string(body["model"], "model")),
-                ]
-            )
+        if body.get("model") or inherited_model:
+            command.extend(["--model", model])
         room_isolated = body.get("_room_isolated") is True
         skills = [] if room_isolated else body.get("skills")
         if skills is None:
@@ -428,9 +661,12 @@ class ConversationRunnerMixin:
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
             "_brain_workspace_principal": body.get("_brain_workspace_principal"),
-
             "_channel_connect_principal": body.get("_channel_connect_principal"),
             "_channel_host_authority": body.get("_channel_host_authority"),
+            "_channel_bot_prompt": body.get("_channel_bot_prompt"),
+            "_target_agent_prompt": body.get("_target_agent_prompt"),
+            "target_agent_id": str(body.get("target_agent_id") or "").strip(),
+            "target_agent_name": str(body.get("target_agent_name") or "").strip(),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
         }
@@ -659,9 +895,11 @@ class ConversationRunnerMixin:
         """
         from .code_tools import code_tool_schema, install_code_tools
         from .router_error_policy import install_router_error_policy
+        from .run_tool_policy import install_profile_creation_guard
 
         install_code_tools()
         install_router_error_policy()
+        install_profile_creation_guard()
         if getattr(agent, "_xnobrain_router_tool_codec", False):
             return
         original_build_api_kwargs = getattr(agent, "_build_api_kwargs", None)
@@ -1043,6 +1281,12 @@ class ConversationRunnerMixin:
             "reasoning": str(prepared.get("route_reasoning") or ""),
             "tier": str(prepared.get("smart_route_tier") or ""),
         }
+        channel_bot_prompt = str(prepared.get("_channel_bot_prompt") or "").strip()
+        channel_bot_turn_notes = (
+            f"{_CHANNEL_BOT_TURN_CONTEXT_HEADER}\n\n{channel_bot_prompt}"
+            if channel_bot_prompt
+            else ""
+        )
         configured_reasoning = (
             str(
                 self._get_nested(
@@ -1090,6 +1334,10 @@ class ConversationRunnerMixin:
                         agent = super()._create_agent(*args, **kwargs)
                 else:
                     agent = super()._create_agent(*args, **kwargs)
+                # Stage per-run channel bot instructions on the current user
+                # message; Hermes consumes and clears this one-shot note.
+                agent._gateway_turn_context_notes = channel_bot_turn_notes
+                _install_channel_bot_history_filter(getattr(agent, "_session_db", None))
                 if max_iterations is not None:
                     agent.max_iterations = max(1, int(max_iterations))
                     try:
@@ -1200,6 +1448,9 @@ class ConversationRunnerMixin:
                             return native_run(*run_args, **run_kwargs)
 
                     agent.run_conversation = run_room
+                    from .run_tool_policy import keep_run_tool_surface
+
+                    keep_run_tool_surface(agent)
                     return agent
                 # Hermes' API-server surface normally dispatches top-level
                 # delegations in the background and relies on GatewayRunner to
@@ -1669,6 +1920,13 @@ class ConversationRunnerMixin:
                     )
 
                     install_layout_tools(agent, conversation_id)
+                from .run_tool_policy import keep_run_tool_surface
+
+                keep_run_tool_surface(agent)
+                # Hermes adds its board-worker protocol whenever the kanban tools
+                # are present. A chat has no assigned card, so it only made the
+                # model spend its first call on kanban_show without a task.
+                agent._kanban_worker_guidance = ""
                 return agent
 
         adapter = RunScopedAPIServerAdapter(PlatformConfig(enabled=True))
@@ -1896,12 +2154,16 @@ class ConversationRunnerMixin:
         profile_token = _api_request_profile.set(str(prepared["name"]))
         register_gateway_notify(run_id, approval_notify_callback)
         try:
-            selected_model = str(
-                prepared.get("requested_model")
-                or session.get("model")
-                or prepared.get("model")
-                or ""
-            ).strip()
+            # A model chosen for this chat wins; "default"/"auto" fall through to
+            # prepared["model"], which already holds the concrete Brain model.
+            selected_model = next(
+                (
+                    str(choice).strip()
+                    for choice in (prepared.get("requested_model"), session.get("model"))
+                    if not inherits_model(choice)
+                ),
+                str(prepared.get("model") or "").strip(),
+            )
             from hermes_cli.goals import GoalManager
 
             from .conversation_goals import _goal_payload, ensure_composer_goal
@@ -1952,6 +2214,11 @@ class ConversationRunnerMixin:
                 )
                 or None
             )
+            if channel_bot_prompt:
+                feature_prompt = "\n\n".join(filter(None, (channel_bot_prompt, feature_prompt)))
+            target_agent_prompt = str(prepared.get("_target_agent_prompt") or "").strip()
+            if target_agent_prompt:
+                feature_prompt = "\n\n".join(filter(None, (target_agent_prompt, feature_prompt)))
             image_guidance = (
                 "For scanned PDFs, render pages and inspect the resulting images with vision_analyze. "
                 "Rendering a page or failing to extract text does not mean it has been visually inspected. "
@@ -1986,12 +2253,25 @@ class ConversationRunnerMixin:
                     session_team_id,
                     str(prepared["name"]),
                 )
+            target_agent_id = str(prepared.get("target_agent_id") or "").strip()
+            target_agent_name = str(prepared.get("target_agent_name") or target_agent_id).strip()
+            current_speaker_id = target_agent_id or str(prepared["name"])
             if not room_isolated:
+                shared_thread_agent_guidance = None
+                if target_agent_id:
+                    shared_thread_agent_guidance = (
+                        f'You are currently responding as the specialist agent "{target_agent_name}" '
+                        f"(profile ID: `{target_agent_id}`) inside a shared conversation thread hosted by Brain. "
+                        f'When asked who you are or what your name is, answer as "{target_agent_name}", never as Brain. '
+                        "Prior assistant messages prefixed with `[Phản hồi từ Brain]` or `[Phản hồi từ agent ...]` "
+                        "were spoken by other participants in this shared thread, not by you."
+                    )
                 feature_prompt = "\n\n".join(
                     filter(
                         None,
                         (
                             feature_prompt,
+                            shared_thread_agent_guidance,
                             image_guidance,
                             connect_guidance,
                             brain_workspace_guidance,
@@ -2009,12 +2289,27 @@ class ConversationRunnerMixin:
             tool_callbacks = ConversationToolCallbacks(
                 tool_progress_callback, skill_tool_start, skill_tool_complete
             )
+            before_msg_id = (
+                _latest_session_message_id(profile_dir / "state.db", conversation_id)
+                if (not room_isolated and target_agent_id)
+                else 0
+            )
             while prompt:
                 history = (
                     []
                     if room_isolated
-                    else await adapter._conversation_history_for_session(conversation_id)
+                    else _strip_channel_bot_turn_context(
+                        await adapter._conversation_history_for_session(conversation_id)
+                    )
                 )
+                if not room_isolated and history:
+                    history = _annotate_shared_history(
+                        profile_dir / "state.db",
+                        conversation_id,
+                        list(history),
+                        current_speaker_id,
+                        str(prepared["name"]),
+                    )
                 if smart_route_name and not first_turn:
                     try:
                         decision = await self.llm_router.resolve_smart_route(
@@ -2115,5 +2410,13 @@ class ConversationRunnerMixin:
                 close = getattr(session_db, "close", None)
                 if callable(close):
                     close()
+                if not room_isolated and target_agent_id:
+                    _stamp_turn_speaker_metadata(
+                        profile_dir / "state.db",
+                        conversation_id,
+                        before_msg_id,
+                        target_agent_id,
+                        target_agent_name,
+                    )
                 if room_db is not None:
                     room_db.cleanup()

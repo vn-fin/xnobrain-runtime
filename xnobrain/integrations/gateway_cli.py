@@ -1795,6 +1795,9 @@ def install_runtime_channel_delegation() -> None:
 
 
 def main():
+    from ..runtime_limits import limit_model_silence
+
+    limit_model_silence()
     # Must run before Hermes imports config or creates platform adapters: the
     # root profile's tokens are read from the process environment at that time.
     try:

@@ -20,6 +20,7 @@ import httpx
 from ..integrations import control_channel_credentials, zalo_channels
 from ..integrations.channel_platforms import get_platform
 from ..repositories.channels import DEFAULT_GROUP_DAILY_LIMIT, MAX_GROUP_DAILY_LIMIT
+from ..trusted_context import TrustedRequestContext
 from .base import ServiceError, iso
 from .constants import SAFE_TOOLSETS
 
@@ -525,17 +526,21 @@ class ChannelBotsService:
         )
 
     def _apply_access(
-        self, bot_id: str, channel: str, record: Mapping[str, Any], *, enabled: bool
+        self,
+        bot_id: str,
+        channel: str,
+        record: Mapping[str, Any],
+        *,
+        enabled: bool,
+        trusted: TrustedRequestContext | None = None,
     ) -> None:
         """Enable/disable the bot channel with open DM and group access."""
         if enabled:
             # Same channel config path the channel settings API uses.
-            self.channels.patch_platform_channel(
-                bot_id, {"dm_policy": "open"}, None, channel
-            )
-            self.channels.set_platform_channel_enabled(bot_id, True, None, channel)
+            self.channels.patch_platform_channel(bot_id, {"dm_policy": "open"}, trusted, channel)
+            self.channels.set_platform_channel_enabled(bot_id, True, trusted, channel)
         else:
-            self.channels.set_platform_channel_enabled(bot_id, False, None, channel)
+            self.channels.set_platform_channel_enabled(bot_id, False, trusted, channel)
         config = _normalized_config(record.get("config"))
         if config.get("daily_limit") is not None:
             self.channels.update_group_control(
@@ -672,6 +677,12 @@ class ChannelBotsService:
             ),
         }
         groups = self._groups(profile, channel)
+        try:
+            model = self.channels._channel_model(
+                self.channels.repository.config(profile), channel
+            )
+        except Exception:
+            model = None
         return {
             "id": bot_id,
             "name": str(record.get("name") or bot_id),
@@ -696,6 +707,7 @@ class ChannelBotsService:
             "tools": list(config.get("tools") or []),
             "context": _context(config.get("context")),
             "daily_limit": int(config.get("daily_limit") or DEFAULT_GROUP_DAILY_LIMIT),
+            "model": model,
             "ready": ready,
             "connection": connection,
             "created_at": _timestamp(record.get("created_at")),
@@ -720,11 +732,27 @@ class ChannelBotsService:
                     continue
         return {"items": items}
 
-    def create_bot(self, body: Mapping[str, Any]) -> dict[str, Any]:
+    def create_bot(
+        self,
+        body: Mapping[str, Any],
+        *,
+        trusted: TrustedRequestContext | None = None,
+    ) -> dict[str, Any]:
         channel = _internal_channel(body.get("channel"))
         if channel is None:
             raise ServiceError(
                 "unsupported channel", status=422, code="unsupported_channel"
+            )
+        model = None
+        if "model" in body:
+            model_config: dict[str, Any] = {}
+            self.channels._apply_model_patch(model_config, channel, body)
+            model = self.channels._channel_model(model_config, channel)
+        if not model:
+            raise ServiceError(
+                "channel bot model is required",
+                status=422,
+                code="channel_bot_model_required",
             )
         name = " ".join(str(body.get("name") or "").split())
         if not name:
@@ -768,6 +796,10 @@ class ChannelBotsService:
         # Give a new bot its explicit platform tool list right away, so the
         # gateway never falls back to the platform default toolset.
         self._write_toolsets(bot_id, record)
+        if model:
+            self.channels.patch_platform_channel(
+                bot_id, {"model": model}, trusted, channel
+            )
         return self._bot_dto(profile, record)
 
     def get_bot(self, bot_id: str) -> dict[str, Any]:
@@ -802,9 +834,26 @@ class ChannelBotsService:
         ]
         return {"skills": skills, "tools": tools}
 
-    def patch_bot(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    def patch_bot(
+        self,
+        bot_id: str,
+        body: Mapping[str, Any],
+        *,
+        trusted: TrustedRequestContext | None = None,
+    ) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
+        model_value = None
+        if "model" in body:
+            model_config: dict[str, Any] = {}
+            self.channels._apply_model_patch(model_config, channel, body)
+            model_value = self.channels._channel_model(model_config, channel)
+            if not model_value:
+                raise ServiceError(
+                    "channel bot model is required",
+                    status=422,
+                    code="channel_bot_model_required",
+                )
         changed_config = False
         if "channel" in body and body.get("channel") is not None:
             requested = _internal_channel(body.get("channel"))
@@ -879,6 +928,20 @@ class ChannelBotsService:
                     code="invalid_channel_bot_status",
                 )
             if status == "active":
+                stored_model = model_value
+                if stored_model is None:
+                    try:
+                        stored_model = self.channels._channel_model(
+                            self.channels.repository.config(profile), channel
+                        )
+                    except Exception:
+                        stored_model = None
+                if not stored_model:
+                    raise ServiceError(
+                        "channel bot model is required",
+                        status=422,
+                        code="channel_bot_model_required",
+                    )
                 ready = self._readiness(profile, record, channel)
                 # Filters live in the prompt and groups are open, so a bot
                 # only needs a connected channel and instructions to run.
@@ -892,7 +955,17 @@ class ChannelBotsService:
                 # tool list the next time they are activated.
                 self._write_toolsets(bot_id, record)
             record["status"] = status
-            self._apply_access(bot_id, channel, record, enabled=status == "active")
+            self._apply_access(
+                bot_id,
+                channel,
+                record,
+                enabled=status == "active",
+                trusted=trusted,
+            )
+        if "model" in body:
+            self.channels.patch_platform_channel(
+                bot_id, {"model": body.get("model")}, trusted, channel
+            )
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -911,7 +984,12 @@ class ChannelBotsService:
             ),
         }
 
-    def delete_bot(self, bot_id: str) -> dict[str, Any]:
+    def delete_bot(
+        self,
+        bot_id: str,
+        *,
+        trusted: TrustedRequestContext | None = None,
+    ) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         if channel == "zalo":
@@ -921,11 +999,17 @@ class ChannelBotsService:
             except Exception:
                 pass
         self.channels.delete_platform_credentials(bot_id, channel)
-        self._apply_access(bot_id, channel, record, enabled=False)
+        self._apply_access(bot_id, channel, record, enabled=False, trusted=trusted)
         self.platform.delete_agent(bot_id)
         return {"deleted": True, "id": bot_id}
 
-    async def put_credential(self, bot_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def put_credential(
+        self,
+        bot_id: str,
+        body: Mapping[str, Any],
+        *,
+        trusted: TrustedRequestContext | None = None,
+    ) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         if channel == "zalo":
@@ -976,12 +1060,17 @@ class ChannelBotsService:
             "get_me": {"ok": ok, "error": reason},
         }
         if self._status_of(record) == "active":
-            self._apply_access(bot_id, channel, record, enabled=True)
+            self._apply_access(bot_id, channel, record, enabled=True, trusted=trusted)
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
 
-    def delete_credential(self, bot_id: str) -> dict[str, Any]:
+    def delete_credential(
+        self,
+        bot_id: str,
+        *,
+        trusted: TrustedRequestContext | None = None,
+    ) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
         if channel == "zalo":
@@ -993,7 +1082,7 @@ class ChannelBotsService:
         self.channels.delete_platform_credentials(bot_id, channel)
         if self._status_of(record) == "active":
             record["status"] = "paused"
-        self._apply_access(bot_id, channel, record, enabled=False)
+        self._apply_access(bot_id, channel, record, enabled=False, trusted=trusted)
         record["updated_at"] = time.time()
         self._write_bot(profile, record)
         return self._bot_dto(profile, record)
@@ -1141,9 +1230,15 @@ class ChannelBotsService:
         return [item[1] for item in events[:_MAX_ACTIVITY_ITEMS]]
 
     async def chat(
-        self, bot_id: str, body: Mapping[str, Any], user_id: str = ""
+        self,
+        bot_id: str,
+        body: Mapping[str, Any],
+        user_id: str = "",
+        *,
+        trusted: TrustedRequestContext | None = None,
     ) -> dict[str, Any]:
         profile, record = self._require_bot(bot_id)
+        channel = self._channel_of(record)
         config = _normalized_config(record.get("config"))
         if not str(config.get("prompt") or "").strip():
             raise ServiceError(
@@ -1151,22 +1246,34 @@ class ChannelBotsService:
                 status=409,
                 code="channel_bot_not_ready",
             )
+        try:
+            channel_model = self.channels._channel_model(
+                self.channels.repository.config(profile), channel
+            )
+        except Exception:
+            channel_model = None
+        if not channel_model:
+            raise ServiceError(
+                "channel bot model is required",
+                status=422,
+                code="channel_bot_model_required",
+            )
         self._write_prompt(bot_id, record)
-        from ..trusted_context import TrustedRequestContext
 
         # The admitted conversation-run path, like the agent API, so a managed
         # workspace does not reject the test turn for missing admission.
-        trusted = TrustedRequestContext(
-            subject=user_id,
-            tenant_id=os.getenv("RUNTIME_WORKSPACE_OWNER_TENANT_ID", "").strip(),
-            organization_id=os.getenv("RUNTIME_WORKSPACE_ORGANIZATION_ID", "").strip(),
-        )
+        if trusted is None:
+            trusted = TrustedRequestContext(
+                subject=user_id,
+                tenant_id=os.getenv("RUNTIME_WORKSPACE_OWNER_TENANT_ID", "").strip(),
+                organization_id=os.getenv("RUNTIME_WORKSPACE_ORGANIZATION_ID", "").strip(),
+            )
         result = await self.platform.agent_api.completion(
             bot_id,
             {
                 "model": bot_id,
-                # Conversation runs read SOUL.md, not agent.system_prompt, so
-                # the test turn carries the composed prompt the channel uses.
+                # Channel runs receive agent.system_prompt as an ephemeral
+                # prompt; the test turn carries the composed prompt directly.
                 "messages": [
                     {"role": "system", "content": self._compose_prompt(record)},
                     {"role": "user", "content": str(body.get("content") or "")},
@@ -1174,6 +1281,7 @@ class ChannelBotsService:
             },
             trusted,
             title=f"Thử hỏi bot {uuid.uuid4().hex[:8]}",
+            model=channel_model,
         )
         choices = result.get("choices") or [{}]
         message = choices[0].get("message") or {}
@@ -1402,7 +1510,12 @@ class ChannelBotsService:
             if session and self._zalo_qr_active.get(session["bot_id"]) == session_id:
                 self._zalo_qr_active.pop(session["bot_id"], None)
 
-    async def start_zalo_qr(self, bot_id: str) -> dict[str, Any]:
+    async def start_zalo_qr(
+        self,
+        bot_id: str,
+        *,
+        trusted: TrustedRequestContext | None = None,
+    ) -> dict[str, Any]:
         """Start the bridge QR login and return the image the dashboard shows."""
         profile, record = self._require_bot(bot_id)
         channel = self._channel_of(record)
@@ -1415,7 +1528,7 @@ class ChannelBotsService:
         config = self.channels.repository.config(profile)
         if not bool(self.channels._zalo_config(config).get("enabled")):
             # The gateway only runs the personal bridge for an enabled channel.
-            self.channels.set_platform_channel_enabled(bot_id, True, None, "zalo")
+            self.channels.set_platform_channel_enabled(bot_id, True, trusted, "zalo")
         deadline = time.monotonic() + _ZALO_QR_START_SECONDS
         result: dict[str, Any] = {}
         while True:

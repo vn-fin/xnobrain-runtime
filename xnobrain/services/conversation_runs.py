@@ -23,6 +23,7 @@ from xnobrain.runtime_limits import (
     session_timeout_seconds,
 )
 
+from ..defaults import BRAIN_AGENT_ID
 from ..diagram_attachment import (
     DiagramAttachmentError,
     merge_attachments,
@@ -202,6 +203,7 @@ class ConversationRunService:
                         "attachments",
                         "image_paths",
                         "conversation_attachment_ids",
+                        "target_agent_id",
                     }
                 }
                 | {"input": raw_input}
@@ -229,6 +231,30 @@ class ConversationRunService:
         except DiagramAttachmentError as exc:
             raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
         runner_message = merge_attachments(selection.input, attachments)
+        target_prompt = ""
+        target_agent_id = ""
+        target_agent_name = ""
+        if selection.target_agent_id and selection.target_agent_id != str(agent_id):
+            if str(agent_id) != BRAIN_AGENT_ID or room_isolated:
+                raise ServiceError(
+                    "Only Brain can hand a turn to another agent",
+                    status=422,
+                    code="invalid_target_agent",
+                )
+            from .agent_persona import agent_turn_prompt
+
+            clean_target = selection.target_agent_id.strip()
+            target_prompt = agent_turn_prompt(self.repository, clean_target)
+            target_agent_id = clean_target
+            try:
+                target_info = self.agents.describe_agent(clean_target)
+                target_agent_name = str(
+                    (target_info.get("config") or {}).get("name")
+                    or target_info.get("name")
+                    or target_agent_id
+                ).strip()
+            except Exception:
+                target_agent_name = target_agent_id
         if not room_isolated and (
             selection.conversation_attachment_ids
             or (
@@ -509,6 +535,8 @@ class ConversationRunService:
                     trusted_context.tenant_id if signed else getattr(host, "tenant_id", None)
                 ),
                 "agent_id": str(agent_id),
+                "target_agent_id": target_agent_id or None,
+                "target_agent_name": target_agent_name or None,
                 "conversation_id": str(conversation_id),
                 "status": "queued",
                 "mode": mode,
@@ -577,6 +605,15 @@ class ConversationRunService:
             # Host authority is never accepted from the request body.
             payload.pop("_channel_host_authority", None)
             payload.pop("_channel_host_authority_data", None)
+            payload.pop("_channel_bot_prompt", None)
+            payload.pop("_target_agent_prompt", None)
+            payload.pop("target_agent_id", None)
+            payload.pop("target_agent_name", None)
+            if target_prompt:
+                payload["_target_agent_prompt"] = target_prompt
+            if target_agent_id:
+                payload["target_agent_id"] = target_agent_id
+                payload["target_agent_name"] = target_agent_name or target_agent_id
             payload.pop("attachment", None)
             payload.pop("attachments", None)
             payload["input"] = runner_message
@@ -602,6 +639,9 @@ class ConversationRunService:
                 payload["_mcp_grant"] = mcp_grant
             if host is not None:
                 payload["_channel_host_authority"] = host
+                channel_bot_prompt = str(body.get("_channel_bot_prompt") or "").strip()
+                if channel_bot_prompt:
+                    payload["_channel_bot_prompt"] = channel_bot_prompt
 
             if (
                 context.get("owner_kind") == "personal"
@@ -1499,6 +1539,12 @@ class ConversationRunService:
 
         try:
             with WorkspaceActivity(self.repository.data_dir):
+                # The caller may have read this record before the run finished.
+                latest = self.repository.get_conversation_run(
+                    str(current["agent_id"]), str(current["conversation_id"]), str(current["id"])
+                )
+                if latest.get("status") in TERMINAL_STATUSES:
+                    return latest
                 return self._mark_terminal(current, "failed", "run interrupted by runtime restart")
         except StoreError as error:
             if error.code in {"runtime_update_maintenance", "workspace_rebalance_maintenance"}:

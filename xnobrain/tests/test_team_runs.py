@@ -474,7 +474,10 @@ class TeamRunLifecycleTests(_TeamRunBase):
                 return {"response": "review draft", "conversation_id": "c-review"}
 
             self.composition.service.agents.chat = AsyncMock(side_effect=capable_chat)
-            response = await client.post(f"/xnobrain/api/runtime/v1/teams/{team_id}/run", json={})
+            response = await client.post(
+                f"/xnobrain/api/runtime/v1/teams/{team_id}/run",
+                json={"task": "Prepare the brief as a Word file"},
+            )
 
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()["data"]
@@ -518,6 +521,9 @@ class TeamRunLifecycleTests(_TeamRunBase):
         self.assertEqual(synthesis_call["skills"], ["final-writing"])
         self.assertEqual(synthesis_call["toolsets"], ["file"])
         self.assertIn("re-read their current contents", synthesis_call["message"])
+        self.assertIn(
+            "Original request:\nPrepare the brief as a Word file", synthesis_call["message"]
+        )
 
     async def test_completed_run_can_be_deleted(self):
         async with self.client() as client:

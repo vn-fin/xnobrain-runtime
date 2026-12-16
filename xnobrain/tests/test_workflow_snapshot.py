@@ -107,7 +107,9 @@ def _seed_private_state(profile: Path) -> None:
     )
     # Nested private files inside allowed workspace/skills roots must also be excluded.
     (profile / "workspace" / "memories").mkdir(parents=True, exist_ok=True)
-    (profile / "workspace" / "memories" / "nested.md").write_text("Nested memory\n", encoding="utf-8")
+    (profile / "workspace" / "memories" / "nested.md").write_text(
+        "Nested memory\n", encoding="utf-8"
+    )
     (profile / "workspace" / "sessions").mkdir(parents=True, exist_ok=True)
     (profile / "workspace" / "sessions" / "nested.json").write_text("{}\n", encoding="utf-8")
     (profile / "workspace" / "cache.sqlite").write_bytes(b"SQLite format 3\x00")
@@ -119,6 +121,53 @@ def _seed_private_state(profile: Path) -> None:
 
 
 class WorkflowSnapshotTests(unittest.TestCase):
+    def test_unmarked_personal_agent_is_exported_only_for_the_sole_owner(self):
+        marker_name = ".community-profile-owner.json"
+        stranger = TrustedRequestContext(subject="stranger", tenant_id="tenant", organization_id="")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(
+                "os.environ",
+                {"RUNTIME_CUSTOM_PAGE_STORAGE_MOUNT": "", "RUNTIME_WORKSPACE_OWNER_KIND": "user"},
+            ),
+        ):
+            root = Path(directory)
+            repository = FileRepository(root / "data", root / "profiles")
+            profile = repository.profile_path("research")
+            _seed_workflow_profile(repository, profile)
+            marker = profile / marker_name
+            marker.unlink()
+            portability = PortabilityService(repository, root / "hermes")
+            target = root / "agent.zip"
+
+            def denied(owner, organization=True):
+                with self.assertRaises(StoreError) as error:
+                    portability.export_shareable(
+                        "research", target, owner=owner, organization=organization
+                    )
+                self.assertEqual(error.exception.status, 403)
+
+            metadata = portability.export_shareable(
+                "research", target, owner=PUBLISHER, organization=True
+            )
+            self.assertEqual(metadata["sha256"], portability._hash_file(target))
+            self.assertFalse(marker.exists())
+
+            # Community publishing still needs the recorded owner.
+            denied(PUBLISHER, organization=False)
+            with patch.dict("os.environ", {"RUNTIME_WORKSPACE_OWNER_KIND": "organization"}):
+                denied(PUBLISHER)
+            # An unreadable marker is not a missing one.
+            marker.write_text("{broken", encoding="utf-8")
+            denied(PUBLISHER)
+            marker.unlink()
+            # Another agent on this machine already names its owner.
+            other = repository.profile_path("other")
+            other.mkdir(parents=True)
+            repository.atomic_json(other / marker_name, PortabilityService.owner_record(PUBLISHER))
+            denied(stranger)
+            portability.export_shareable("research", target, owner=PUBLISHER, organization=True)
+
     def test_workflow_export_includes_approved_assets_and_excludes_all_private_state(self):
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -179,7 +228,9 @@ class WorkflowSnapshotTests(unittest.TestCase):
                     self.assertNotIn(private_name, manifest_raw)
                 self.assertNotIn("profiles/research/state.db", names)
                 self.assertFalse(any("memories" in name or "memory/" in name for name in names))
-                self.assertFalse(any("sessions" in name or "conversations" in name for name in names))
+                self.assertFalse(
+                    any("sessions" in name or "conversations" in name for name in names)
+                )
                 self.assertFalse(
                     any(
                         ".env" in name
@@ -252,7 +303,9 @@ class WorkflowSnapshotTests(unittest.TestCase):
                 self.assertFalse((wf_imported / "memories").exists())
                 self.assertTrue((wf_imported / "skills" / "analysis" / "SKILL.md").is_file())
                 self.assertTrue((wf_imported / "workspace" / "AGENTS.md").is_file())
-                wf_config = yaml.safe_load((wf_imported / "config.yaml").read_text(encoding="utf-8"))
+                wf_config = yaml.safe_load(
+                    (wf_imported / "config.yaml").read_text(encoding="utf-8")
+                )
                 self.assertEqual(wf_config["model"]["base_url"], "https://receiver.invalid/v1")
 
                 # Legacy full-profile snapshot remains importable for continuity.
@@ -373,7 +426,9 @@ class WorkflowSnapshotTests(unittest.TestCase):
             "format_version": WORKFLOW_SNAPSHOT_KIND,
             "file_count": 150,
             "included_files": [f"workspace/asset-{'a' * 60}-{index}.md" for index in range(150)],
-            "excluded_paths": [f"profiles/research/logs/run-{'b' * 60}-{index}.log" for index in range(150)],
+            "excluded_paths": [
+                f"profiles/research/logs/run-{'b' * 60}-{index}.log" for index in range(150)
+            ],
         }
         encoded = _snapshot_inventory_header(inventory)
         self.assertLessEqual(len(encoded.encode("ascii")), 8000)

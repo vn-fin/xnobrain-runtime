@@ -64,6 +64,21 @@ class AgentAPIServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(platform.created[0], "research-agent")
         self.assertIn("SYSTEM:\nBe concise.", platform.started[2]["input"])
         self.assertIn("USER:\nHello", platform.started[2]["input"])
+        self.assertNotIn("model", platform.started[2])
+
+    async def test_completion_passes_run_model_override_when_set(self):
+        platform = FakePlatform()
+        service = AgentAPIService(platform)
+        await service.completion(
+            "research-agent",
+            {
+                "model": "research-agent",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+            SimpleNamespace(subject="user-1"),
+            model="gpt-4o",
+        )
+        self.assertEqual(platform.started[2]["model"], "gpt-4o")
 
     async def test_stream_returns_openai_chunks_and_done(self):
         platform = FakePlatform()

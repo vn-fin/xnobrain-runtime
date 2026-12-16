@@ -6,7 +6,7 @@ import json
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .base import StoreError
 
@@ -71,46 +71,63 @@ class SkillUsageRepositoryMixin:
 
     def append_skill_usage_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
         """Persist one allowlisted event and idempotently update its rollup."""
-        item = self._validate_skill_usage_event(event)
-        day = _day(item["occurred_at"])
-        directory = self._skill_usage_events_dir(item["agent_id"]) / day
-        path = directory / f"{item['event_id']}.json"
+        return self.append_skill_usage_events([event])[0]
+
+    def append_skill_usage_events(
+        self, events: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Persist one agent's events with a single rollup, state and prune pass.
+
+        A run requests every enabled skill at once, so paying those synced
+        writes per event held the workspace for seconds before each reply.
+        """
+        items = [self._validate_skill_usage_event(event) for event in events]
+        if not items:
+            return []
+        if len({item["agent_id"] for item in items}) != 1:
+            raise StoreError("skill usage events must belong to one agent")
+        agent_id = items[0]["agent_id"]
+        stored: list[dict[str, Any]] = []
+        accepted: list[dict[str, Any]] = []
+        day_counts: dict[Path, int] = {}
         with self._lock:
-            if path.is_file():
-                existing = self._read_skill_usage_event(path)
-                if existing != item:
-                    raise StoreError(
-                        "skill usage event id conflict",
-                        status=409,
-                        code="skill_usage_event_conflict",
+            for item in items:
+                directory = self._skill_usage_events_dir(agent_id) / _day(item["occurred_at"])
+                path = directory / f"{item['event_id']}.json"
+                legacy = self._skill_usage_events_dir(agent_id) / path.name
+                known = next((entry for entry in (path, legacy) if entry.is_file()), None)
+                if known is not None:
+                    existing = self._read_skill_usage_event(known)
+                    if existing != item:
+                        raise StoreError(
+                            "skill usage event id conflict",
+                            status=409,
+                            code="skill_usage_event_conflict",
+                        )
+                    stored.append(existing)
+                    continue
+                if directory not in day_counts:
+                    day_counts[directory] = (
+                        sum(1 for _ in directory.glob("*.json")) if directory.is_dir() else 0
                     )
-                self._ensure_skill_usage_rollup(item)
-                return existing
-            legacy = self._skill_usage_events_dir(item["agent_id"]) / path.name
-            if legacy.is_file():
-                existing = self._read_skill_usage_event(legacy)
-                if existing != item:
+                if day_counts[directory] >= SKILL_USAGE_MAX_EVENTS_PER_DAY:
                     raise StoreError(
-                        "skill usage event id conflict",
-                        status=409,
-                        code="skill_usage_event_conflict",
+                        "daily skill usage event limit reached",
+                        status=507,
+                        code="skill_usage_daily_limit",
                     )
-                self._ensure_skill_usage_rollup(item)
-                return existing
-            if directory.is_dir() and sum(1 for entry in directory.glob("*.json")) >= (
-                SKILL_USAGE_MAX_EVENTS_PER_DAY
-            ):
-                raise StoreError(
-                    "daily skill usage event limit reached",
-                    status=507,
-                    code="skill_usage_daily_limit",
-                )
-            payload = (json.dumps(item, ensure_ascii=False, indent=2) + "\n").encode()
-            self.atomic_write(path, payload, replace=False)
-            self._ensure_skill_usage_rollup(item)
-            self._update_skill_usage_state(item["agent_id"], accepted=1, item=item)
-            self._prune_skill_usage(item["agent_id"], datetime.now(timezone.utc).timestamp())
-        return item
+                payload = (json.dumps(item, ensure_ascii=False, indent=2) + "\n").encode()
+                # The synced rollup below is what reports read; losing a raw
+                # event to a power cut is acceptable for best-effort metadata.
+                self.atomic_write(path, payload, replace=False, durable=False)
+                day_counts[directory] += 1
+                stored.append(item)
+                accepted.append(item)
+            self._ensure_skill_usage_rollups(items)
+            if accepted:
+                self._update_skill_usage_state(agent_id, accepted=len(accepted), items=accepted)
+                self._prune_skill_usage(agent_id, datetime.now(timezone.utc).timestamp())
+        return stored
 
     def record_skill_usage_gap(self, agent_id: Any) -> None:
         """Best-effort durable indication that one instrumentation event was lost."""
@@ -146,7 +163,7 @@ class SkillUsageRepositoryMixin:
         *,
         accepted: int = 0,
         dropped: int = 0,
-        item: Mapping[str, Any] | None = None,
+        items: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         root = self._skill_usage_root(agent_id)
         state = self.skill_usage_state(agent_id)
@@ -159,7 +176,7 @@ class SkillUsageRepositoryMixin:
             "coverage_end": state.get("coverage_end"),
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
-        if item is not None:
+        for item in items:
             occurred = str(item["occurred_at"])
             if not state["coverage_start"] or occurred < state["coverage_start"]:
                 state["coverage_start"] = occurred
@@ -167,13 +184,31 @@ class SkillUsageRepositoryMixin:
                 state["coverage_end"] = occurred
         self.atomic_json(root / "coverage.json", state)
 
-    def _ensure_skill_usage_rollup(self, item: Mapping[str, Any]) -> None:
-        day = _day(str(item["occurred_at"]))
-        path = self._skill_usage_rollups_dir(item["agent_id"]) / f"{day}.json"
-        rollup = self._read_rollup(path, day)
+    def _ensure_skill_usage_rollups(self, items: Sequence[Mapping[str, Any]]) -> None:
+        """Add one agent's events to their daily rollups, writing each day once."""
+        days: dict[str, list[Mapping[str, Any]]] = {}
+        for item in items:
+            days.setdefault(_day(str(item["occurred_at"])), []).append(item)
+        for day, day_items in days.items():
+            path = self._skill_usage_rollups_dir(day_items[0]["agent_id"]) / f"{day}.json"
+            rollup = self._read_rollup(path, day)
+            added = [self._add_to_rollup(rollup, item) for item in day_items]
+            if not any(added):
+                continue
+            payload = (json.dumps(rollup, ensure_ascii=False, indent=2) + "\n").encode()
+            if len(payload) > SKILL_USAGE_MAX_ROLLUP_BYTES:
+                raise StoreError(
+                    "daily skill usage rollup limit reached",
+                    status=507,
+                    code="skill_usage_rollup_limit",
+                )
+            self.atomic_write(path, payload)
+
+    @staticmethod
+    def _add_to_rollup(rollup: dict[str, Any], item: Mapping[str, Any]) -> bool:
         event_ids = rollup.setdefault("event_ids", [])
         if item["event_id"] in event_ids:
-            return
+            return False
         event_ids.append(item["event_id"])
         rollup["event_count"] = int(rollup.get("event_count") or 0) + 1
         context_row = rollup.setdefault("contexts", {}).setdefault(
@@ -229,14 +264,7 @@ class SkillUsageRepositoryMixin:
                 context_row["unattributed_tool_invocations"] += 1
             elif item.get("attribution") == "multiple":
                 context_row["multiple_attributed_tool_invocations"] += 1
-        payload = (json.dumps(rollup, ensure_ascii=False, indent=2) + "\n").encode()
-        if len(payload) > SKILL_USAGE_MAX_ROLLUP_BYTES:
-            raise StoreError(
-                "daily skill usage rollup limit reached",
-                status=507,
-                code="skill_usage_rollup_limit",
-            )
-        self.atomic_write(path, payload)
+        return True
 
     @staticmethod
     def _read_rollup(path: Path, day: str) -> dict[str, Any]:

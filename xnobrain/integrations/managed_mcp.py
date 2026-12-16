@@ -49,6 +49,13 @@ _CUSTOM_STATUS: dict[tuple[str, str, str], dict[str, Any]] = {}
 _RETRY_BASE_SECONDS = 30.0
 _RETRY_MAX_SECONDS = 600.0
 _MAX_CONNECT_SECONDS = 20.0
+# Hermes retries a failed first connection three times with backoff while the
+# turn waits. This adapter already retries unavailable servers on a cooldown, so
+# one quick retry for a network blip is enough.
+_INITIAL_CONNECT_RETRIES = 1
+# A local command that exits on start fails the same way until its config
+# changes, which resets the cooldown, so do not make every other turn wait.
+_STDIO_RETRY_BASE_SECONDS = 600.0
 # A profile's own stdio server stops after this idle time unless its config
 # sets ``idle_timeout_seconds``; Hermes reconnects it lazily on the next call.
 _DEFAULT_STDIO_IDLE_SECONDS = 600
@@ -780,6 +787,7 @@ def _start_task(task: ManagedMCPServerTask, config: dict[str, Any]) -> None:
     from tools import mcp_tool
 
     mcp_tool._ensure_mcp_loop()
+    mcp_tool._MAX_INITIAL_CONNECT_RETRIES = _INITIAL_CONNECT_RETRIES
     timeout = float(config.get("connect_timeout", 30)) + 30
     try:
         mcp_tool._run_on_mcp_loop(lambda: task.start(config), timeout=timeout)
@@ -995,7 +1003,10 @@ def sync_profile_mcp(
                             if previous.get("digest") == config_digest
                             else 0
                         ) + 1
-                        delay = min(_RETRY_BASE_SECONDS * 2 ** (failures - 1), _RETRY_MAX_SECONDS)
+                        base = (
+                            _STDIO_RETRY_BASE_SECONDS if _is_stdio(config) else _RETRY_BASE_SECONDS
+                        )
+                        delay = min(base * 2 ** (failures - 1), _RETRY_MAX_SECONDS)
                         raw = managed_servers.get(key[2])
                         proxied = is_control_proxy(raw)
                         _CUSTOM_STATUS[key] = {

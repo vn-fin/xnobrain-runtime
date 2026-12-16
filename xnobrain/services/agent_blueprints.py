@@ -2011,6 +2011,18 @@ class AgentBlueprintsServiceMixin:
             return override
         return PersonalAgentMakerGenerator(getattr(self, "router", None))
 
+    async def assist_agent(self, agent_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Propose an edit of one personal agent from a chat message."""
+        from .agent_persona import propose_agent_changes
+
+        return await propose_agent_changes(
+            self._resolve_agent_maker_generator(),
+            self.repository,
+            agent_id,
+            str(body["input"]),
+            body.get("history") or (),
+        )
+
     def _resolve_agent_test_executor(self) -> Any:
         override = getattr(self, "agent_test_executor", None)
         if override is not None:

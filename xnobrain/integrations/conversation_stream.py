@@ -167,7 +167,8 @@ class ConversationStreamMixin:
         chat_id = "chatcmpl-" + (conversation_id or uuid.uuid4().hex)
         run_id = str(prepared.get("run_id") or ("run_" + uuid.uuid4().hex))
 
-        self._skill_usage_record_requested(prepared, run_id=run_id)
+        # Reads every requested skill and writes to disk; never on the event loop.
+        await asyncio.to_thread(self._skill_usage_record_requested, prepared, run_id=run_id)
 
         try:
             await self._resolve_prepared_model_route(prepared)

@@ -4,7 +4,11 @@ import os
 import unittest
 from unittest.mock import patch
 
-from xnobrain.runtime_limits import max_parallel_agents, session_timeout_seconds
+from xnobrain.runtime_limits import (
+    limit_model_silence,
+    max_parallel_agents,
+    session_timeout_seconds,
+)
 
 
 class RuntimeLimitTests(unittest.TestCase):
@@ -25,6 +29,12 @@ class RuntimeLimitTests(unittest.TestCase):
         with patch.dict(os.environ, {"RUNTIME_DELEGATION_MAX_CONCURRENT_CHILDREN": "4"}):
             self.assertEqual(max_parallel_agents(), 4)
         self.assertEqual(max_parallel_agents(12), 5)
+
+    def test_silent_model_calls_are_bounded_unless_the_operator_chose(self) -> None:
+        env = {"HERMES_API_CALL_STALE_TIMEOUT": "900"}
+        limit_model_silence(env)
+        self.assertEqual(env["HERMES_LOCAL_STREAM_STALE_TIMEOUT"], "300")
+        self.assertEqual(env["HERMES_API_CALL_STALE_TIMEOUT"], "900")
 
 
 if __name__ == "__main__":

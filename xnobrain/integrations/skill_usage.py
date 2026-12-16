@@ -38,12 +38,13 @@ class SkillUsageInstrumentationMixin:
         }.get(str(prepared.get("feature") or ""))
         if feature_skill:
             requested_skills.append(feature_skill)
+        events = []
         for requested in dict.fromkeys(requested_skills):
             identity = self._skill_usage_identity(profile_dir, requested)
             if identity is None:
                 continue
             skill_id, skill_digest = identity
-            self._skill_usage_append(
+            events.append(
                 {
                     "schema_version": SKILL_USAGE_SCHEMA_VERSION,
                     "instrumentation_version": SKILL_USAGE_INSTRUMENTATION_VERSION,
@@ -61,6 +62,7 @@ class SkillUsageInstrumentationMixin:
                     "outcome": None,
                 }
             )
+        self._skill_usage_append(*events)
 
     def _skill_usage_callbacks(
         self,
@@ -264,17 +266,17 @@ class SkillUsageInstrumentationMixin:
         digest = "sha256:" + hashlib.sha256(content).hexdigest()
         return canonical_id, digest
 
-    def _skill_usage_append(self, event: Mapping[str, Any]) -> None:
+    def _skill_usage_append(self, *events: Mapping[str, Any]) -> None:
         repository = getattr(self, "skill_usage_repository", None)
-        if repository is None:
+        if repository is None or not events:
             return
         try:
-            repository.append_skill_usage_event(event)
+            repository.append_skill_usage_events(events)
         except Exception:
             # Usage metadata is best effort and must never interrupt a chat,
             # but a durable gap counter makes incomplete coverage visible.
             try:
-                repository.record_skill_usage_gap(event.get("agent_id"))
+                repository.record_skill_usage_gap(events[0].get("agent_id"))
             except Exception:
                 pass
             return

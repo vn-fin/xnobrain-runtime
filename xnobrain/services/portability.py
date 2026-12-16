@@ -267,7 +267,15 @@ WORKFLOW_FORBIDDEN_CONFIG_KEYS = frozenset(
     }
 )
 WORKFLOW_FORBIDDEN_MODEL_KEYS = frozenset(
-    {"base_url", "assignment_id", "api_key", "provider", "selection_provider", "connection_id", "provider_id"}
+    {
+        "base_url",
+        "assignment_id",
+        "api_key",
+        "provider",
+        "selection_provider",
+        "connection_id",
+        "provider_id",
+    }
 )
 
 
@@ -312,6 +320,30 @@ class PortabilityService:
             "organization_id": str(getattr(context, "organization_id", "") or ""),
         }
 
+    def _sole_personal_owner(self, owner_path: Path, expected: Mapping[str, str]) -> bool:
+        """Whether an unmarked agent can only belong to the verified caller.
+
+        Agents built by Brain, imported from a file or cloned from the system
+        library carry no owner marker. In a personal workspace Control routes
+        snapshot requests only to the caller's own machine, so the agent is the
+        caller's unless a marker here names somebody else. A marker that exists
+        but cannot be read is never treated as missing.
+        """
+        if os.getenv("RUNTIME_WORKSPACE_OWNER_KIND", "").strip().lower() == "organization":
+            return False
+        if not expected["subject"] or expected["organization_id"]:
+            return False
+        if os.path.lexists(owner_path):
+            return False
+        for marker in self.repository.profiles_root.glob("*/.community-profile-owner.json"):
+            try:
+                record = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            if not isinstance(record, dict) or record.get("subject") != expected["subject"]:
+                return False
+        return True
+
     def export_shareable(
         self,
         agent_id: str,
@@ -331,6 +363,8 @@ class PortabilityService:
         except (OSError, ValueError):
             stored = None
         expected = self.owner_record(owner)
+        if organization and stored is None and self._sole_personal_owner(owner_path, expected):
+            stored = expected
         if organization and isinstance(stored, dict):
             # Control authorizes an organization pull through the delegation
             # grant and the owner's consent. The caller's identity organization
@@ -420,9 +454,7 @@ class PortabilityService:
                         "snapshot is missing required workflow data", code="invalid_bundle"
                     )
             else:
-                required = (
-                    SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
-                )
+                required = SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
                 if not required <= relative_names:
                     raise StoreError(
                         "snapshot is missing required profile data", code="invalid_bundle"
@@ -1061,7 +1093,9 @@ class PortabilityService:
                 required_files = (
                     SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
                 )
-                if shareable and not all((profile / required).is_file() for required in required_files):
+                if shareable and not all(
+                    (profile / required).is_file() for required in required_files
+                ):
                     raise StoreError(
                         "required agent guidance or history is missing",
                         code="invalid_agent_profile",
@@ -1170,7 +1204,9 @@ class PortabilityService:
         target.parent.mkdir(parents=True, exist_ok=True)
         expanded_written = 0
         checksums: dict[str, dict[str, Any]] = {}
-        redact_secrets = set() if (legacy_full_profile and shareable and not organization) else secrets
+        redact_secrets = (
+            set() if (legacy_full_profile and shareable and not organization) else secrets
+        )
         with ZipFile(target, "w", ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
             if not shareable:
                 manifest_payload = (json.dumps(manifest, indent=2) + "\n").encode()
@@ -1290,8 +1326,7 @@ class PortabilityService:
         if shareable:
             if workflow:
                 included_files = sorted(
-                    name.split("/", 2)[-1]
-                    for name in manifest["file_inventory"]
+                    name.split("/", 2)[-1] for name in manifest["file_inventory"]
                 )
                 inventory = {
                     "format_version": WORKFLOW_SNAPSHOT_KIND,
@@ -1349,11 +1384,7 @@ class PortabilityService:
             "size": size,
             "sha256": self._hash_file(target),
             "created_at": created_at,
-            **(
-                {"format_version": manifest["snapshot_kind"]}
-                if shareable
-                else {}
-            ),
+            **({"format_version": manifest["snapshot_kind"]} if shareable else {}),
             **({"inventory": inventory} if inventory is not None else {}),
         }
 
@@ -1528,9 +1559,7 @@ class PortabilityService:
         lowered = tuple(part.casefold() for part in relative.parts)
         filename = lowered[-1]
         if any(
-            part in WORKFLOW_EXCLUDED_PARTS
-            or part in SECRET_FILES
-            or part.startswith(".env.")
+            part in WORKFLOW_EXCLUDED_PARTS or part in SECRET_FILES or part.startswith(".env.")
             for part in lowered
         ):
             return True

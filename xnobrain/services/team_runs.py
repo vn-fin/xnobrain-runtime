@@ -890,6 +890,14 @@ class TeamRunService:
         record.setdefault("synthesis_conversation_id", None)
         record.setdefault("completed_at", record.get("ended_at"))
         if record.get("status") in {"pending", "running"} and record.get("id") not in self._active:
+            # The caller may have read this record before the executor finished.
+            # An executor persists its terminal record before it stops being
+            # active, so only a fresh read can prove that the run was abandoned.
+            latest = self.repository.get_team_run(record["team_id"], record["id"])
+            if latest["status"] in TERMINAL_STATUSES:
+                record.clear()
+                record.update(latest)
+                return record
             record["status"] = "failed"
             if "active_agent_ids" in record:
                 record["active_agent_ids"] = []
@@ -1244,8 +1252,20 @@ class TeamRunService:
         if record.get("mode") == "test":
             record["phase"] = "synthesizing"
             await self._persist(record)
+        objective = str(record.get("task") or "").strip()
+        objective_guidance = (
+            f"\n\nOriginal request:\n{objective}\n\n"
+            "Deliver the result in the form the original request asks for. If it asks for a file "
+            "(for example Word, Excel, PowerPoint or PDF) and no worker has already produced it, "
+            "create that file in your workspace with your tools, check that it opens, and state "
+            "its file name. If you cannot create it, say so plainly; never mention a file that "
+            "does not exist."
+            if objective
+            else ""
+        )
         synthesis = (
             record["synthesis_instruction"]
+            + objective_guidance
             + artifact_guidance
             + (
                 "\n\nSource citation requirement: preserve and clearly list all data sources "

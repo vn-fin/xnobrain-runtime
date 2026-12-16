@@ -37,9 +37,12 @@ class RunAdmissionService:
         self.xno_data_grants = {}
         self.mcp_grants = {}
         self.room_inputs = {}
+        self._wake = asyncio.Event()
+        self._event_loop = None
 
     async def start(self):
         if self.task is None:
+            self._event_loop = asyncio.get_running_loop()
             self.task = asyncio.create_task(self._loop(), name="agent-capacity-queue")
 
     async def close(self):
@@ -56,7 +59,6 @@ class RunAdmissionService:
         for name in (
             "_agent_maker_principal",
             "_brain_workspace_principal",
-
             "_channel_connect_principal",
             "_custom_page_principal",
         ):
@@ -100,7 +102,11 @@ class RunAdmissionService:
         self.store.update(record["id"], "waiting", {})
         if guard is not None:
             self.guards[record["id"]] = guard
-        return self.waiting(record, "capacity_recovering")
+        record = self.waiting(record, "capacity_recovering")
+        if self._event_loop is not None and not self._event_loop.is_closed():
+            # Start a new message now instead of at the next poll.
+            self._event_loop.call_soon_threadsafe(self._wake.set)
+        return record
 
     def waiting(self, record, reason):
         old = record.get("capacity") or {}
@@ -247,6 +253,7 @@ class RunAdmissionService:
 
     async def _loop(self):
         while True:
+            self._wake.clear()
             descriptor = None
             try:
                 descriptor = acquire(
@@ -288,7 +295,8 @@ class RunAdmissionService:
             finally:
                 if descriptor is not None:
                     release(descriptor)
-            await asyncio.sleep(5)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=5)
 
     def _native_source_exists(self, kind, key):
         """Release deleted/replaced native intents without changing recurrence rules."""
