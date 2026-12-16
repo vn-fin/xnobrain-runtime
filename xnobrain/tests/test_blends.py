@@ -63,26 +63,15 @@ class LocalBlendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.service.list_blends())["blends"], [])
         self.assertFalse(any(path.startswith("/api/") for _, path, _ in self.router.requests))
 
-    async def test_auto_randomizes_all_connected_models(self):
-        with unittest.mock.patch(
-            "xnobrain.integrations.blends.random.SystemRandom.shuffle",
-            side_effect=lambda rows: rows.reverse(),
-        ):
-            candidates = await self.router.auto_model_candidates()
-        self.assertEqual(candidates, ["anthropic/deep", "openai/fast"])
-
-    async def test_provider_auto_stays_on_the_selected_provider(self):
-        candidates = await self.router.auto_model_candidates("openai")
-        self.assertEqual(candidates, ["openai/fast"])
-
-    async def test_auto_route_exposes_remaining_models_as_fallbacks(self):
-        with unittest.mock.patch(
-            "xnobrain.integrations.blends.random.SystemRandom.shuffle",
-            side_effect=lambda rows: rows.reverse(),
-        ):
-            route = await self.router.resolve_blend_route("auto", "hello")
-        self.assertEqual(route["model"], "anthropic/deep")
-        self.assertEqual(route["candidates"], ["anthropic/deep", "openai/fast"])
+    async def test_legacy_auto_uses_only_the_saved_default(self):
+        self.router.root_profile = self.data_dir
+        (self.data_dir / "config.yaml").write_text("model: {default: anthropic/deep}")
+        for alias in ("auto", "openai/auto", "default"):
+            route = await self.router.resolve_blend_route(alias, "hello")
+            self.assertEqual(route["model"], "anthropic/deep")
+            self.assertEqual(route["candidates"], ["anthropic/deep"])
+            self.assertEqual(await self.router.model_route_candidates(alias), ["anthropic/deep"])
+        self.assertEqual(self.router.requests, [])
 
     async def test_round_robin_is_resolved_in_runtime(self):
         created = await self.service.create_blend(

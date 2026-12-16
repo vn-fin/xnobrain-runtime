@@ -430,10 +430,8 @@ class ConversationRunnerMixin:
         # Smart-route classification is inference too: keep it under the same
         # accepted user/agent/run context as the worker it selects a model for.
         with scope:
-            if prepared["model"] == LLM_ROUTER_DEFAULT_MODEL:
-                await self.llm_router.ensure_auto_combo()
-            else:
-                await self._resolve_prepared_smart_route(prepared)
+            await self._resolve_prepared_model_route(prepared)
+            await self._resolve_prepared_smart_route(prepared)
             profile_dir = prepared["profile_dir"]
             before = self._latest_session_ids(profile_dir)
 
@@ -677,17 +675,13 @@ class ConversationRunnerMixin:
         }
 
     async def _resolve_prepared_model_route(self, prepared: dict[str, Any]) -> None:
-        """Leave the virtual Auto route for XNORouter to resolve and retry.
-
-        XNORouter v0.0.19 owns allowlist-aware random selection, route health and
-        quota filtering, retryable failover, and selected-upstream attribution.
-        Resolving Auto in Runtime would duplicate that policy and bypass the
-        router's ``AUTO_MAX_TRIES`` bound.
-        """
-        route_name = str(prepared.get("model") or "").strip()
-        if route_name != LLM_ROUTER_DEFAULT_MODEL:
-            return
-        await self.llm_router.ensure_auto_combo()
+        """Replace a legacy ``auto``/``default`` choice with the Brain model."""
+        if inherits_model(prepared.get("model")):
+            model = brain_model(self.root_profile)
+            prepared["model"] = model
+            command = prepared.get("command", [])
+            if "--model" in command:
+                command[command.index("--model") + 1] = model
 
     async def _resolve_prepared_smart_route(self, prepared: dict[str, Any]) -> None:
         route_name = str(prepared.get("model") or "").strip()
@@ -1306,10 +1300,7 @@ class ConversationRunnerMixin:
         )
         if prepared.get("_reasoning_snapshot") is not None:
             configured_reasoning = prepared["_reasoning_snapshot"]["effective_preference"]
-        system_auto = prepared.get("model") == LLM_ROUTER_DEFAULT_MODEL
-        if system_auto:
-            configured_reasoning = "auto"
-        if configured_reasoning == "auto" and not smart_route_name and not system_auto:
+        if configured_reasoning == "auto" and not smart_route_name:
             try:
                 metadata = await self.llm_router.reasoning_for_model(active_smart_decision["model"])
             except LLMRouterAPIError:
@@ -1375,15 +1366,13 @@ class ConversationRunnerMixin:
                 if not room_isolated:
                     manager._install_model_fallbacks(agent, prepared)
                 reasoning_snapshot = prepared.get("_reasoning_snapshot")
-                if system_auto or (
+                if (
                     reasoning_snapshot is not None
                     and reasoning_snapshot.get("source") == "conversation"
                 ):
                     from .conversation_reasoning import install_reasoning_guard
 
-                    preference = (
-                        "auto" if system_auto else reasoning_snapshot["effective_preference"]
-                    )
+                    preference = reasoning_snapshot["effective_preference"]
 
                     def emit_reasoning(effective):
                         active_smart_decision.update(reasoning=effective)

@@ -11,14 +11,15 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from ..integrations.llm_router import LLM_ROUTER_DEFAULT_MODEL, LLM_ROUTER_PROVIDER_KEY
+from ..integrations.llm_router import LLM_ROUTER_PROVIDER_KEY
+from ..integrations.llm_router_support import inherits_model
 from .base import ServiceError
 
 
 class BlendService:
     """Rules for runtime-owned personal model blends."""
 
-    RESERVED = LLM_ROUTER_DEFAULT_MODEL  # "auto"
+    RESERVED = "auto"  # legacy name, never a selectable model
     NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     MAX_MODELS = 24
     STRATEGIES = ("fallback", "round-robin", "fusion", "smart-route")
@@ -42,7 +43,9 @@ class BlendService:
     async def list_blends(self) -> dict[str, Any]:
         combos = await self.router.list_combos()
         settings = await self.router.combo_settings()
-        blends = [self._dto(combo, settings) for combo in combos]
+        blends = [
+            self._dto(combo, settings) for combo in combos if not inherits_model(combo.get("name"))
+        ]
         blends.sort(key=lambda blend: (0 if blend["system"] else 1, blend["name"].lower()))
         return {"blends": blends}
 
@@ -58,7 +61,7 @@ class BlendService:
             }
             for item in data
             if item.get("provider") not in {"blend", LLM_ROUTER_PROVIDER_KEY}
-            and item.get("id") != LLM_ROUTER_DEFAULT_MODEL
+            and not inherits_model(item.get("id"))
         ]
         return {"data": models}
 
@@ -349,7 +352,7 @@ class BlendService:
             )
 
     def _validate_name(self, name: str) -> None:
-        if name.lower() == self.RESERVED:
+        if inherits_model(name):
             raise ServiceError(
                 "the Auto blend is system-managed", status=403, code="blend_reserved"
             )
@@ -374,7 +377,7 @@ class BlendService:
     def _validate_models(self, models: list[str], available: set[str]) -> None:
         if not 1 <= len(models) <= self.MAX_MODELS:
             raise ServiceError(
-                f"a blend needs 1–{self.MAX_MODELS} models", status=400, code="invalid_blend"
+                f"a blend needs 1-{self.MAX_MODELS} models", status=400, code="invalid_blend"
             )
         if len(set(models)) != len(models):
             raise ServiceError("a blend cannot repeat a model", status=400, code="invalid_blend")

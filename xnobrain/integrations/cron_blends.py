@@ -11,6 +11,7 @@ from typing import Any
 
 from .conversation_credentials import conversation_model_route
 from .conversation_runner import ConversationRunnerMixin
+from .llm_router_support import brain_model, inherits_model
 
 _ROUTER: ContextVar[Any] = ContextVar("cron_blend_router", default=None)
 _JOB: ContextVar[Any] = ContextVar("cron_blend_job", default=None)
@@ -50,7 +51,10 @@ class _CronRouting(ConversationRunnerMixin):
 def _initialize(original, agent, args, kwargs, router, job):
     name = str(kwargs.get("model") or "").strip()
     explicit_blend = job.get("xnobrain_pinned_connector") == "blend"
-    if not name or name == "auto" or "/" in name:
+    if inherits_model(name):
+        name = brain_model(getattr(router, "root_profile", None))
+        kwargs["model"] = name
+    if "/" in name:
         return original(agent, *args, **kwargs)
     message = str(job.get("prompt") or "")
     decision = _resolve(
