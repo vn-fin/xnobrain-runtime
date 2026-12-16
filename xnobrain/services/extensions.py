@@ -2771,7 +2771,7 @@ class ExtensionsService:
         try:
             return cls._custom_binding_projection(entry, state, name)
         except ServiceError:
-            return {"connection_id": "", "connection_revision": None, "binding_invalid": True}
+            return {"connection_id": None, "connection_revision": None, "binding_invalid": True}
 
     def _current_target_binding(
         self, profile: Path, state: Mapping[str, Any], kind: str, target_id: str

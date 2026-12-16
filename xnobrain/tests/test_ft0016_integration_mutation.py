@@ -1559,7 +1559,7 @@ class FT0016ContractTests(unittest.TestCase):
         listing = self.ext_service.list_plugins("research", self.trusted)
         custom_rows = {row["name"]: row for row in listing["custom_mcp_servers"]}
         self.assertTrue(custom_rows["reports"]["binding_invalid"])
-        self.assertEqual(custom_rows["reports"]["connection_id"], "")
+        self.assertIsNone(custom_rows["reports"]["connection_id"])
         mcp_rows = {row["catalog_id"]: row for row in listing["mcp_servers"]}
         self.assertEqual(mcp_rows["notion"]["connection_id"], legacy_cid)
         # Disabling the corrupted custom server still works even with invalid pin.
