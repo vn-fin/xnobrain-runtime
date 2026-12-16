@@ -4,6 +4,7 @@ Runs the pinned engine unchanged. Credentials are supplied only in this child's
 process and scoped to its configured Router, never in argv or a profile file.
 """
 
+import logging
 import os
 import sys
 
@@ -11,7 +12,7 @@ from .accounting_context import accounting_binding, accounting_enabled, inferenc
 from .conversation_runner import ConversationRunnerMixin
 
 
-def install_worker_agent(binding, run_id, parent_run_id=""):
+def install_worker_agent(binding, run_id, parent_run_id="", *, wait_for_mcp=False):
     """Attach correlation to every native agent, including auxiliary clients."""
     from run_agent import AIAgent
 
@@ -26,6 +27,14 @@ def install_worker_agent(binding, run_id, parent_run_id=""):
             base_url=os.environ["RUNTIME_LLM_ROUTER_URL"],
             provider="custom:xnobrain",
         )
+        if wait_for_mcp:
+            # The agent snapshots its tools when built and this child has one
+            # turn, so connected servers must register first.
+            from hermes_cli.mcp_startup import ensure_mcp_discovery_before_agent_build
+
+            ensure_mcp_discovery_before_agent_build(
+                logger=logging.getLogger(__name__), single_query=True
+            )
         original_init(agent, *args, **kwargs)
         from hermes_constants import get_hermes_home
 
@@ -66,7 +75,20 @@ def install_worker_agent(binding, run_id, parent_run_id=""):
     return outcome
 
 
+def _read_grant():
+    """Read the run's MCP grant, the first stdin line when the caller sent one."""
+    if "--xnobrain-grant-stdin" not in sys.argv:
+        return ""
+    sys.argv.remove("--xnobrain-grant-stdin")
+    line = sys.stdin.buffer.readline(8193)
+    grant = line[:-1].decode("ascii")
+    if not line.endswith(b"\n") or not grant or any(c.isspace() for c in grant):
+        raise ValueError("invalid worker input")
+    return grant
+
+
 def main():
+    grant = _read_grant()
     if "--xnobrain-input-stdin" in sys.argv:
         sys.argv.remove("--xnobrain-input-stdin")
         # Keep large Teams prompts out of OS argv (E2BIG) and process listings.
@@ -89,7 +111,7 @@ def main():
 
     manager = get_plugin_manager()
     bootstrap(manager)
-    install_worker_mcp_policy()
+    install_worker_mcp_policy(grant)
     from .code_tools import install_code_tools
 
     install_code_tools()
@@ -107,6 +129,7 @@ def main():
             binding,
             os.environ["RUNTIME_EXECUTION_RUN_ID"],
             os.environ.get("RUNTIME_EXECUTION_PARENT_RUN_ID", ""),
+            wait_for_mcp=bool(grant),
         )
     try:
         enforce(manager)

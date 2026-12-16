@@ -79,12 +79,19 @@ class TeamRunService:
         self._by_team: dict[str, str] = {}
         self._test_runs: dict[str, _TestRunEntry] = {}
         self._test_run_timeout_seconds = TEST_RUN_TIMEOUT_SECONDS
+        # Memory only: a bearer must never reach a run record, queue, or log.
+        self._mcp_grants: dict[str, str] = {}
 
     # ---- public API -----------------------------------------------------
 
     @workspace_activity(lambda self: self.repository.data_dir)
     async def start_run(
-        self, team_id: str, body: Mapping[str, Any], *, run_id: str | None = None
+        self,
+        team_id: str,
+        body: Mapping[str, Any],
+        *,
+        run_id: str | None = None,
+        mcp_grant: str = "",
     ) -> dict[str, Any]:
         self.platform.runtime_updates.require_dispatch()
         team = self.platform.get_team(team_id)
@@ -103,8 +110,14 @@ class TeamRunService:
                 )
         capacity = getattr(self.platform, "run_admission", None)
         if capacity is not None:
-            return capacity.enqueue_team(record, team, workflow)
+            self._keep_mcp_grant(record["id"], mcp_grant)
+            try:
+                return capacity.enqueue_team(record, team, workflow)
+            except BaseException:
+                self._mcp_grants.pop(record["id"], None)
+                raise
         self.repository.put_team_run(record)
+        self._keep_mcp_grant(record["id"], mcp_grant)
         entry = self._register(record, task=None)
         task = asyncio.ensure_future(entry.activity.run(self._drive, record, team, workflow))
         entry.task = task
@@ -121,7 +134,9 @@ class TeamRunService:
         return await self._run_sync(team_id, body)
 
     @workspace_activity(lambda self: self.repository.data_dir)
-    async def start_test_run(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def start_test_run(
+        self, team_id: str, body: Mapping[str, Any], *, mcp_grant: str = ""
+    ) -> dict[str, Any]:
         """Start an observable ephemeral workflow test run and return its initial snapshot."""
         updates = getattr(self.platform, "runtime_updates", None)
         if updates is not None:
@@ -170,6 +185,7 @@ class TeamRunService:
             activity=WorkspaceActivity(self.repository.data_dir),
         )
         self._test_runs[entry.run_id] = entry
+        self._keep_mcp_grant(entry.run_id, mcp_grant)
         self._prune_test_runs()
         task = asyncio.ensure_future(
             entry.activity.run(self._drive_test_run, entry, team, workflow)
@@ -353,6 +369,7 @@ class TeamRunService:
         await self._finalize(record, "completed")
 
     def _finish_test_run_entry(self, run_id: str) -> None:
+        self._mcp_grants.pop(run_id, None)
         entry = self._test_runs.get(run_id)
         if entry is not None and entry.activity is not None:
             entry.activity.close()
@@ -547,6 +564,11 @@ class TeamRunService:
     def _build_workflow(self, team, body):
         return self.platform._build_team_workflow(team, body)
 
+    def _keep_mcp_grant(self, run_id: str, grant: str) -> None:
+        """Let a personal run's steps use the MCP connections of its owner."""
+        if grant and not getattr(self.platform, "organization_id", None):
+            self._mcp_grants[run_id] = grant
+
     def _room_turn(self, record):
         if not record["id"].startswith(ROOM_RUN_PREFIX):
             return None
@@ -563,7 +585,11 @@ class TeamRunService:
 
     async def _chat_stage(self, record, turn, agent_id, request):
         if turn is None:
-            result = await self.agents.chat(agent_id, {**request, "parent_run_id": record["id"]})
+            request = {**request, "parent_run_id": record["id"]}
+            grant = self._mcp_grants.get(record["id"])
+            if grant:
+                request["_mcp_grant"] = grant
+            result = await self.agents.chat(agent_id, request)
             collector = record.get("_test_collector")
             if isinstance(collector, list):
                 collector.append((agent_id, result))
@@ -921,6 +947,7 @@ class TeamRunService:
     async def _finalize(
         self, record: dict[str, Any], status: str, *, error: str | None = None
     ) -> None:
+        self._mcp_grants.pop(record["id"], None)
         record["status"] = status
         if "active_agent_ids" in record:
             record["active_agent_ids"] = []

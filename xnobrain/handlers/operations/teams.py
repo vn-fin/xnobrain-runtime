@@ -43,7 +43,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "team_test_runs_start": (
-            lambda: s.team_runs.start_test_run(p["team_id"], body),
+            lambda: s.team_runs.start_test_run(p["team_id"], body, mcp_grant=principal.mcp_grant),
             "team test run started",
             202,
         ),
@@ -58,7 +58,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "team_runs_start": (
-            lambda: s.team_runs.start_run(p["team_id"], body),
+            lambda: s.team_runs.start_run(p["team_id"], body, mcp_grant=principal.mcp_grant),
             "team run started",
             202,
         ),

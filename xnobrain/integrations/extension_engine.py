@@ -1302,13 +1302,17 @@ def effective_mcp_servers(profile: Path) -> dict[str, dict[str, Any]]:
     return merged
 
 
-def install_worker_mcp_policy() -> None:
+def install_worker_mcp_policy(grant: str = "") -> None:
     """Enforce ``XNOBRAIN_EFFECTIVE_MCP_SERVERS`` in worker subprocesses.
 
     A worker without a valid effective MCP list runs no custom MCP servers
-    (never falling back to raw ``config.yaml`` ``mcp_servers``).
+    (never falling back to raw ``config.yaml`` ``mcp_servers``). With a run
+    ``grant``, Control-proxied servers authenticate with it and their tools
+    join the worker's default tools.
     """
     from tools import mcp_tool
+
+    from .control_mcp import is_control_proxy, proxy_url
 
     def _load_effective_mcp_config() -> dict[str, dict[str, Any]]:
         if os.environ.get("HERMES_SAFE_MODE", "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -1331,11 +1335,37 @@ def install_worker_mcp_policy() -> None:
         safe_servers: dict[str, dict[str, Any]] = {}
         for name, cfg in mcp_tool._filter_suspicious_mcp_servers(parsed).items():
             interpolated = mcp_tool._interpolate_env_vars(cfg)
-            if isinstance(interpolated, dict):
-                safe_servers[name] = interpolated
+            if not isinstance(interpolated, dict):
+                continue
+            if grant and is_control_proxy(interpolated):
+                try:
+                    # Only the rebuilt Control route may ever see the grant.
+                    url = proxy_url(interpolated)
+                except ValueError:
+                    continue
+                interpolated = {
+                    **interpolated,
+                    "url": url,
+                    "headers": {"Authorization": f"Bearer {grant}"},
+                    "strict_redirect_headers": True,
+                }
+            safe_servers[name] = interpolated
         return safe_servers
 
     mcp_tool._load_mcp_config = _load_effective_mcp_config
+    if not grant:
+        return
+
+    # The engine looks for servers in config.yaml only; catalog servers are
+    # declared elsewhere, so name them where it decides to connect and expose.
+    from hermes_cli import mcp_startup, tools_config
+
+    proxied = {n for n, cfg in _load_effective_mcp_config().items() if is_control_proxy(cfg)}
+    if not proxied:
+        return
+    native_names = tools_config.enabled_mcp_server_names
+    tools_config.enabled_mcp_server_names = lambda config: native_names(config) | proxied
+    mcp_startup._has_configured_mcp_servers = lambda: True
 
 
 def refresh_profile_mcp(profile: Path) -> None:
