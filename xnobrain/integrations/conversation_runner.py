@@ -1925,8 +1925,12 @@ class ConversationRunnerMixin:
                     )
 
                     install_layout_tools(agent, conversation_id)
-                from .run_tool_policy import keep_run_tool_surface
+                from .run_tool_policy import (
+                    assemble_run_tool_surface,
+                    keep_run_tool_surface,
+                )
 
+                assemble_run_tool_surface(agent, profile_dir)
                 keep_run_tool_surface(agent)
                 # Hermes adds its board-worker protocol whenever the kanban tools
                 # are present. A chat has no assigned card, so it only made the
