@@ -21,12 +21,7 @@ def snapshot(service, agent_id, conversation_id, *, model=None):
         preference = repository.read()
         config = service.agents.describe_agent(agent_id)["config"]
         inherited = str(config.get("effort") or config.get("reasoning_effort") or "medium")
-        selected_model = model or config.get("model") or "auto"
-        # System Auto is resolved downstream. Keep the saved preference intact
-        # for concrete models, but never pin its effort onto every Auto candidate.
-        effective = (
-            "auto" if selected_model == "auto" else preference["reasoning_effort"] or inherited
-        )
+        effective = preference["reasoning_effort"] or inherited
         return {
             **preference,
             "effective_preference": effective,
@@ -74,7 +69,7 @@ class ConversationReasoningServiceMixin:
         config = self.agents.describe_agent(agent_id)["config"]
         try:
             status = await validate(
-                self.router, config.get("model", "auto"), value["effective_preference"]
+                self.router, config.get("model", ""), value["effective_preference"]
             )
         except ServiceError as error:
             status = "unavailable" if error.status == 503 else "unsupported"
@@ -88,7 +83,7 @@ class ConversationReasoningServiceMixin:
         self._require_reasoning(agent_id, conversation_id)
         update = ConversationReasoningUpdate.model_validate(body)
         config = self.agents.describe_agent(agent_id)["config"]
-        await validate(self.router, config.get("model", "auto"), update.reasoning_effort)
+        await validate(self.router, config.get("model", ""), update.reasoning_effort)
         from ..repositories.conversation_creation import ConversationCreationRepository
 
         repository = store(self, agent_id, conversation_id)

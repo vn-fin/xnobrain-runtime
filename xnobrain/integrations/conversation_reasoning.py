@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+from .llm_router_support import brain_model, inherits_model
+
 
 def install_reasoning_guard(agent, router, loop, preference, emit):
     """Validate after routing and before serialization; never mutate profile files."""
@@ -13,14 +15,8 @@ def install_reasoning_guard(agent, router, loop, preference, emit):
     original = agent._build_api_kwargs
 
     def build(*args, **kwargs):
-        if agent.model == "auto":
-            # Router selects the actual model (including retries). Omitting
-            # effort lets each upstream use its own default; the virtual route
-            # has no concrete capability to validate here.
-            agent.reasoning_config = None
-            request = original(*args, **kwargs)
-            emit("auto")
-            return request
+        if inherits_model(agent.model):
+            agent.model = brain_model(getattr(router, "root_profile", None))
 
         async def resolve():
             return await router.reasoning_for_model(str(agent.model))

@@ -36,6 +36,7 @@ from ..feature_flags import (
 from ..feature_flags import (
     enabled as feature_enabled,
 )
+from ..integrations.llm_router_support import brain_model
 from ..repositories import StoreError
 from ..repositories.team_room_workspace import TeamRoomWorkspace
 from .base import ServiceError, iso
@@ -508,7 +509,12 @@ class ConversationRunService:
                 config = self.agents.describe_agent(agent_id)["config"]
                 await validate(
                     self.agents.llm_router,
-                    str(body.get("model") or config.get("model") or "auto"),
+                    brain_model(
+                        getattr(self.agents, "root_profile", None),
+                        body.get("model"),
+                        config.get("model"),
+                        required=False,
+                    ),
                     reasoning["effective_preference"],
                 )
                 require_current_binding()

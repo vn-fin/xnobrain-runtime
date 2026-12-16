@@ -2,83 +2,36 @@
 
 import json
 import os
-import random
 import re
 import tempfile
 import time
 import uuid
+from typing import ClassVar
 
 from .llm_router_support import (
-    LLM_ROUTER_DEFAULT_MODEL,
     Any,
     LLMRouterAPIError,
     Mapping,
+    brain_model,
     display_llm_model,
-    route_llm_model,
+    inherits_model,
 )
 from .provider_models import default_reasoning_level
 
 
 class BlendsIntegrationMixin:
     _SMART_ROUTE_CONFIG_KEY = "xnobrainSmartRoute"
-    _NATIVE_COMBO_STRATEGIES = {
+    _NATIVE_COMBO_STRATEGIES: ClassVar = {
         "fallback": "priority",
         "round-robin": "round-robin",
         "fusion": "fusion",
         "smart-route": "priority",
     }
 
-    async def ensure_auto_combo(self) -> None:
-        if not await self.auto_model_candidates():
-            raise LLMRouterAPIError(
-                "connect at least one provider before using auto",
-                code="provider_connection_required",
-                status=409,
-            )
-
-    async def auto_model_candidates(self, provider: str = "") -> list[str]:
-        """Return every connected workload model in a fresh random order.
-
-        A provider selection narrows Auto to that provider. The system Auto
-        blend leaves provider empty and therefore spans all connected models.
-        The workload-scoped catalog is authoritative; stale/invalid rows are
-        skipped defensively and can still fail over at execution time.
-        """
-        wanted = str(provider or "").strip().lower()
-        models = (await self.list_models(ensure_auto=False))["data"]
-        selected: list[str] = []
-        seen: set[str] = set()
-        for item in models:
-            if not isinstance(item, Mapping):
-                continue
-            model_id = str(item.get("id") or "").strip()
-            owner = str(item.get("provider") or self._model_owner(model_id)).strip().lower()
-            if (
-                not model_id
-                or model_id == LLM_ROUTER_DEFAULT_MODEL
-                or "/" not in model_id
-                or owner == "blend"
-                or wanted
-                and owner != wanted
-            ):
-                continue
-            routed = route_llm_model(model_id)
-            if routed not in seen:
-                seen.add(routed)
-                selected.append(routed)
-        random.SystemRandom().shuffle(selected)
-        return selected
-
-    async def _ensure_auto_combo(self, models: list[Mapping[str, Any]]) -> bool:
-        # Compatibility for callers that still request materialization. Auto is
-        # resolved per run now, so no persistent system combo is necessary.
-        del models
-        return bool(await self.auto_model_candidates())
-
     async def model_route_candidates(self, name: str, *, provider: str = "") -> list[str]:
         """Resolve Auto or a simple blend to an ordered fallback candidate list."""
-        if name == LLM_ROUTER_DEFAULT_MODEL:
-            return await self.auto_model_candidates(provider)
+        if inherits_model(name):
+            return [brain_model(getattr(self, "root_profile", None))]
         combo = next((row for row in await self.list_combos() if row["name"] == name), None)
         if combo is None:
             return []
@@ -86,7 +39,7 @@ class BlendsIntegrationMixin:
         if isinstance(config.get(self._SMART_ROUTE_CONFIG_KEY), Mapping):
             return []
         models = list(dict.fromkeys(str(model) for model in combo.get("models", []) if str(model)))
-        return [route_llm_model(model) for model in models]
+        return [brain_model(getattr(self, "root_profile", None), model) for model in models]
 
     @staticmethod
     def _normalize_combo(item: Any) -> dict[str, Any]:
@@ -119,7 +72,9 @@ class BlendsIntegrationMixin:
         return [self._normalize_combo(row) for row in rows if isinstance(row, Mapping)]
 
     async def create_combo(self, name: str, models: list[str]) -> dict[str, Any]:
-        return await self._create_local_combo(name, [route_llm_model(model) for model in models])
+        return await self._create_local_combo(
+            name, [brain_model(getattr(self, "root_profile", None), model) for model in models]
+        )
 
     async def _create_local_combo(self, name: str, models: list[str]) -> dict[str, Any]:
         state = self._read_blend_state()
@@ -155,7 +110,9 @@ class BlendsIntegrationMixin:
         if name is not None:
             combo["name"] = name
         if models is not None:
-            combo["models"] = [route_llm_model(model) for model in models]
+            combo["models"] = [
+                brain_model(getattr(self, "root_profile", None), model) for model in models
+            ]
         combo["updatedAt"] = self._blend_timestamp()
         self._write_blend_state(state)
         return self._normalize_combo(combo)
@@ -222,7 +179,7 @@ class BlendsIntegrationMixin:
         config.pop("judgeModel", None)
         config.pop("fusionTuning", None)
         if judge_model is not None:
-            config["judgeModel"] = route_llm_model(judge_model)
+            config["judgeModel"] = brain_model(getattr(self, "root_profile", None), judge_model)
         if fusion_tuning is not None:
             config["fusionTuning"] = dict(fusion_tuning)
         if smart_route is not None:
@@ -310,7 +267,7 @@ class BlendsIntegrationMixin:
             supported = live.get("reasoning") or selected.get("reasoning_levels") or []
             reasoning = default_reasoning_level(supported)
         return {
-            "model": route_llm_model(selected["model"]),
+            "model": brain_model(getattr(self, "root_profile", None), selected["model"]),
             "reasoning": reasoning,
             "tier": selected_tier,
             "route": name,
@@ -331,14 +288,8 @@ class BlendsIntegrationMixin:
         Fusion uses its configured judge for the Hermes agent loop; candidate
         fan-out remains an execution concern and is never persisted centrally.
         """
-        if name == LLM_ROUTER_DEFAULT_MODEL:
-            candidates = await self.auto_model_candidates()
-            if not candidates:
-                raise LLMRouterAPIError(
-                    "connect at least one provider before using auto",
-                    code="provider_connection_required",
-                    status=409,
-                )
+        if inherits_model(name):
+            candidates = [brain_model(getattr(self, "root_profile", None))]
             return {
                 "model": candidates[0],
                 "candidates": candidates,
@@ -376,11 +327,15 @@ class BlendsIntegrationMixin:
         else:
             selected = models[0]
         return {
-            "model": route_llm_model(selected),
+            "model": brain_model(getattr(self, "root_profile", None), selected),
             # Hermes owns retries within an inference, not whole-turn replay.
             # Preserve ordered alternates for priority blends only.
             **(
-                {"candidates": [route_llm_model(model) for model in models]}
+                {
+                    "candidates": [
+                        brain_model(getattr(self, "root_profile", None), model) for model in models
+                    ]
+                }
                 if native == "priority"
                 else {}
             ),
@@ -401,7 +356,7 @@ class BlendsIntegrationMixin:
             if not isinstance(item, Mapping):
                 continue
             model = str(item.get("model") or "").strip()
-            if not model:
+            if inherits_model(model):
                 continue
             context = item.get("context_length")
             context_length = (
@@ -438,7 +393,7 @@ class BlendsIntegrationMixin:
             "POST",
             "/chat/completions",
             {
-                "model": route_llm_model(classifier_model),
+                "model": brain_model(getattr(self, "root_profile", None), classifier_model),
                 "messages": [
                     {
                         "role": "system",
