@@ -45,6 +45,18 @@ class RouterAccountingTests(unittest.TestCase):
             self.assertEqual(self.decision(value)["accepting_chats"], allowed)
         self.assertEqual(self.decision(FIXTURE)["enforcement"], "soft_admission")
 
+    def test_unlimited_weekly_budget_always_accepts(self):
+        value = copy.deepcopy(FIXTURE)
+        value["summary"]["cost_usd"] = 500.0
+        result = self.decision(value, limit=None)
+        self.assertIsNone(result["weekly_usd"])
+        self.assertIsNone(result["remaining_usd"])
+        self.assertIsNone(result["percent_used"])
+        self.assertTrue(result["accepting_chats"])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["severity"], "normal")
+        self.assertEqual(result["spend_usd"], 500.0)
+
     def test_wrong_scope_stale_missing_and_incomplete_rejected(self):
         for key, value in [
             ("capability_version", "old"),

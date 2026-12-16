@@ -88,9 +88,13 @@ class CronBlendTests(TestCase):
         self.assertEqual(self.fire(job).model, "anthropic/deep")
         self.assertNotIn("model", job)
 
-    def test_concrete_auto_and_unknown_native_models_are_unchanged(self):
+    def test_legacy_auto_inherits_default_and_explicit_models_are_unchanged(self):
         self.router.resolve_blend_route = AsyncMock(return_value=None)
-        for model in ("auto", "openai/fast", "native-model"):
+        self.router.root_profile = Path(self.temp.name)
+        (self.router.root_profile / "config.yaml").write_text("model: {default: cc/sonnet}")
+        for alias in ("auto", "cc/auto", "default"):
+            self.assertEqual(self.fire({"model": alias}).model, "cc/sonnet")
+        for model in ("openai/fast", "native-model"):
             self.assertEqual(self.fire({"model": model}).model, model)
         self.router.resolve_blend_route.assert_awaited_once()
 
@@ -178,7 +182,7 @@ class CronBlendTests(TestCase):
         )
         observed = []
 
-        def run_conversation(agent, prompt):
+        def run_conversation(agent, prompt, *, task_id=None):
             observed.append((agent.model, agent._fallback_model["model"]))
             return {"completed": True, "final_response": "Synthetic cron result"}
 

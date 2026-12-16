@@ -159,6 +159,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "skills_list": (lambda: s.list_skills(p["agent_id"]), "skills retrieved successfully", 200),
+        "skills_get": (
+            lambda: s.read_skill(p["agent_id"], p["skill_id"]),
+            "skill retrieved successfully",
+            200,
+        ),
         "skills_install": (
             lambda: s.install_skill(p["agent_id"], body),
             "skill installed successfully",

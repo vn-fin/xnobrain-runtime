@@ -40,7 +40,7 @@ class AgentBudgetStoreTests(unittest.TestCase):
     def test_null_resets_default_and_conflicting_revision_rejected(self):
         first = self.store.get("w", "personal", "agent-a", self.yaml)
         second = self.store.set("w", "personal", "agent-a", None, first["revision"])
-        self.assertEqual(second["weekly_usd"], 20)
+        self.assertIsNone(second["weekly_usd"])
         self.assertFalse(second["configured"])
         with self.assertRaises(BudgetStoreError):
             self.store.set("w", "personal", "agent-a", 30, first["revision"])

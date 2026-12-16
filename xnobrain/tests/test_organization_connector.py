@@ -744,6 +744,7 @@ class FundedCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0]["error_code"], "")
         self.assertEqual(results[0]["artifacts"], [])
         self.assertEqual(results[0]["safe_summary"]["output"], "Result: PASSED")
+        self.assertEqual(results[0]["safe_summary"]["runtime_run_id"], "run-1")
         self.assertEqual(
             results[0]["safe_summary"]["output_publish_error"], "invalid_transfer_authorization"
         )

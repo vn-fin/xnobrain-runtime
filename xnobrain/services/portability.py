@@ -446,16 +446,19 @@ class PortabilityService:
                     raise StoreError("snapshot contains local authority", code="invalid_bundle")
             expected = {name: files[name] for name in files if name.startswith(prefix)}
             relative_names = {name[len(prefix) :] for name in expected}
-            if is_workflow:
-                if "config.yaml" not in relative_names or not (
-                    WORKFLOW_INSTRUCTION_PATHS & relative_names
-                ):
+            if is_workflow or organization:
+                if "config.yaml" not in relative_names:
                     raise StoreError(
-                        "snapshot is missing required workflow data", code="invalid_bundle"
+                        "snapshot is missing required agent config (config.yaml)",
+                        code="invalid_bundle",
+                    )
+                if not (WORKFLOW_INSTRUCTION_PATHS & relative_names):
+                    raise StoreError(
+                        "snapshot is missing required agent instructions (HERMES.md, SOUL.md, or AGENTS.md)",
+                        code="invalid_bundle",
                     )
             else:
-                required = SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
-                if not required <= relative_names:
+                if not SHAREABLE_REQUIRED <= relative_names:
                     raise StoreError(
                         "snapshot is missing required profile data", code="invalid_bundle"
                     )
@@ -1082,19 +1085,21 @@ class PortabilityService:
                 required_environment.update(self._required_environment(config_path))
             secrets.update(self._credential_values(profile))
             if shareable and not config_path.is_file():
-                raise StoreError("agent config is required", code="invalid_agent_profile")
-            if workflow:
-                if not any((profile / name).is_file() for name in WORKFLOW_INSTRUCTION_PATHS):
+                raise StoreError(
+                    "agent config (config.yaml) is required",
+                    code="invalid_agent_profile",
+                )
+            if workflow or organization:
+                if shareable and not any(
+                    (profile / name).is_file() for name in WORKFLOW_INSTRUCTION_PATHS
+                ):
                     raise StoreError(
-                        "required agent workflow instructions are missing",
+                        "required agent instructions (HERMES.md, SOUL.md, or AGENTS.md) are missing",
                         code="invalid_agent_profile",
                     )
             else:
-                required_files = (
-                    SHAREABLE_REQUIRED - {"state.db"} if organization else SHAREABLE_REQUIRED
-                )
                 if shareable and not all(
-                    (profile / required).is_file() for required in required_files
+                    (profile / required).is_file() for required in SHAREABLE_REQUIRED
                 ):
                     raise StoreError(
                         "required agent guidance or history is missing",
@@ -1594,6 +1599,7 @@ class PortabilityService:
             "config.yaml",
             "agent.json",
             "HERMES.md",
+            "SOUL.md",
             "AGENTS.md",
             "skills",
             "workspace",

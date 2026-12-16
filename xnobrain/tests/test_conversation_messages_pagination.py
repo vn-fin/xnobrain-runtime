@@ -8,6 +8,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from xnobrain.app import XNOBrainApplication
-from xnobrain.integrations import AgentManager, GlobalConfigManager
+from xnobrain.integrations import AgentManager, GlobalConfigManager, conversations
 from xnobrain.integrations.team_room_isolation import SESSION_PREFIX
 from xnobrain.trusted_context import (
     TRUSTED_CONVERSATION_CONTEXT_HEADER,
@@ -28,6 +29,11 @@ from xnobrain.trusted_context import (
     encode_conversation_context,
     principal_signature,
 )
+
+SUMMARY = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted."
+SUMMARY_END = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+MERGED_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+MERGED_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
 
 
 class _FakeRouter:
@@ -573,6 +579,322 @@ class ConversationMessagesPaginationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(detail_legacy.status_code, 200)
         self.assertEqual(len(detail_legacy.json()["data"]["messages"]), 25)
+
+    def _insert_history(self, session_id: str, rows: list[tuple]) -> list[str]:
+        """Insert (role, content, timestamp, active, compacted[, extra]) rows; return ids."""
+        ids = []
+        with closing(sqlite3.connect(self.root / "state.db")) as conn, conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            for column, kind in (
+                ("active", "INTEGER NOT NULL DEFAULT 1"),
+                ("compacted", "INTEGER NOT NULL DEFAULT 0"),
+                ("display_kind", "TEXT"),
+            ):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE messages ADD COLUMN {column} {kind}")
+            for role, content, timestamp, active, compacted, *extra in rows:
+                values = {
+                    "session_id": session_id,
+                    "role": role,
+                    "content": content,
+                    "timestamp": timestamp,
+                    "active": active,
+                    "compacted": compacted,
+                    **(extra[0] if extra else {}),
+                }
+                cursor = conn.execute(
+                    f"INSERT INTO messages ({', '.join(values)}) "
+                    f"VALUES ({', '.join('?' * len(values))})",
+                    tuple(values.values()),
+                )
+                ids.append(str(cursor.lastrowid))
+        return ids
+
+    async def _page(self, client: AsyncClient, session_id: str, query: str = "") -> dict:
+        response = await client.get(
+            f"/xnobrain/api/runtime/v1/sessions/{session_id}/messages?agent=big-brother{query}"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["data"]
+
+    async def _history(self, session_id: str) -> list[tuple[str, str, str]]:
+        """Read the history whole and in pages of two, and require the same result."""
+        async with self.client() as client:
+            whole = (await self._page(client, session_id))["messages"]
+            paged: list[dict] = []
+            cursor = ""
+            while cursor is not None:
+                page = await self._page(client, session_id, f"&limit=2&cursor={cursor}")
+                paged = page["messages"] + paged
+                cursor = page["next_cursor"]
+        result = [(str(m["id"]), m["role"], m["content"]) for m in whole]
+        self.assertEqual([(str(m["id"]), m["role"], m["content"]) for m in paged], result)
+        return result
+
+    async def test_history_keeps_every_turn_once_across_two_compactions(self) -> None:
+        session_id = self._create_session("Two compactions")
+        ids = self._insert_history(
+            session_id,
+            [
+                ("user", "question A", 100.1, 0, 1),
+                ("assistant", "answer A", 101.1, 0, 1),
+                ("user", "question B", 102.1, 0, 1),
+                ("assistant", "answer B", 103.1, 0, 1),
+                # First compaction: summary, then a copy of the B turn.
+                ("user", f"{SUMMARY}\n{SUMMARY_END}", 103.5, 0, 1),
+                ("user", "question B", 102.1, 0, 1, {"display_kind": "note"}),
+                ("assistant", "answer B", 103.1, 0, 1),
+                ("user", "question C", 104.1, 0, 1),
+                ("assistant", "answer C", 105.1, 0, 1),
+                # Second compaction: only the C turn is copied.
+                ("user", f"{SUMMARY}\n{SUMMARY_END}", 105.5, 1, 0),
+                ("user", "question C", 104.1, 1, 0),
+                ("assistant", "answer C", 105.1, 1, 0),
+                ("user", "undone", 106.1, 0, 0),
+                ("user", "question D", 107.1, 1, 0),
+            ],
+        )
+        self.assertEqual(
+            await self._history(session_id),
+            [
+                (ids[0], "user", "question A"),
+                (ids[1], "assistant", "answer A"),
+                (ids[2], "user", "question B"),
+                (ids[3], "assistant", "answer B"),
+                (ids[7], "user", "question C"),
+                (ids[8], "assistant", "answer C"),
+                (ids[13], "user", "question D"),
+            ],
+        )
+
+    async def test_history_strips_only_the_summary_merged_into_a_message(self) -> None:
+        appended = f"{MERGED_HEADER}\nreal answer\n\n{MERGED_DELIMITER}\n\n{SUMMARY}\n{SUMMARY_END}"
+        prepended = f"{SUMMARY}\n{SUMMARY_END}\n\nreal question"
+        encoded = "\x00json:" + json.dumps([{"type": "text", "text": prepended}])
+        call = json.dumps([{"id": "c1", "function": {"name": "terminal", "arguments": "{}"}}])
+        for label, archived, live, expected in (
+            (
+                "originals archived",
+                [("user", "real question", 100.1, 0, 1), ("assistant", "real answer", 101.1, 0, 1)],
+                [("user", prepended, 100.1, 1, 0), ("assistant", appended, 101.1, 1, 0)],
+                [(0, "user", "real question"), (1, "assistant", "real answer")],
+            ),
+            (
+                "no original",
+                [("user", "old", 99.1, 0, 1)],
+                [("user", prepended, 100.1, 1, 0)],
+                [(0, "user", "old"), (1, "user", "real question")],
+            ),
+            (
+                "no original, summary appended",
+                [("user", "old", 99.1, 0, 1)],
+                [("assistant", appended, 100.1, 1, 0)],
+                [(0, "user", "old"), (1, "assistant", "real answer")],
+            ),
+            (
+                "multimodal copy",
+                [("user", "real question", 100.1, 0, 1)],
+                [("user", encoded, 100.1, 1, 0)],
+                [(0, "user", "real question")],
+            ),
+            (
+                "tool call without text",
+                [("user", "old", 99.1, 0, 1)],
+                [("assistant", f"{SUMMARY}\n{SUMMARY_END}", 100.1, 1, 0, {"tool_calls": call})],
+                [(0, "user", "old"), (1, "assistant", "")],
+            ),
+        ):
+            with self.subTest(label):
+                session_id = self._create_session(label)
+                ids = self._insert_history(session_id, archived + live)
+                self.assertEqual(
+                    await self._history(session_id),
+                    [(ids[index], role, text) for index, role, text in expected],
+                )
+
+    async def test_history_keeps_summary_text_pasted_by_the_user(self) -> None:
+        session_id = self._create_session("Pasted")
+        pasted = [
+            f"{SUMMARY}\n{SUMMARY_END}\n\nwhat is this?",
+            f"{SUMMARY}\n{SUMMARY_END}",
+            MERGED_HEADER,
+        ]
+        self._insert_history(
+            session_id,
+            [
+                ("user", "old", 99.1, 0, 1),
+                ("user", "old", 99.1, 1, 0),
+                *(("user", text, 100.1 + index, 1, 0) for index, text in enumerate(pasted)),
+            ],
+        )
+        self.assertEqual([m[2] for m in await self._history(session_id)], ["old", *pasted])
+
+    async def test_history_merges_restamped_copies_but_not_repeated_messages(self) -> None:
+        session_id = self._create_session("Repeats")
+        ids = self._insert_history(
+            session_id,
+            [
+                # A chat platform gives whole seconds, so two messages can share one.
+                ("user", "first", 90.0, 0, 1),
+                ("user", "second", 90.0, 0, 1),
+                ("user", "hi", 100.1, 0, 1),
+                ("assistant", "hello", 101.1, 0, 1),
+                ("user", "hi", 102.1, 0, 1),
+                ("user", "and this", 103.1, 0, 1),
+                # Stamped with the compaction time, followed by an older tail row.
+                ("assistant", "hello", 110.1, 1, 0),
+                # Two questions in a row are joined under the first one's timestamp.
+                ("user", "hi\n\nand this", 102.1, 1, 0),
+                ("assistant", "hello", 111.1, 1, 0),
+                ("user", "hi", 112.1, 1, 0),
+                ("user", "hi", 113.1, 1, 0),
+            ],
+        )
+        self.assertEqual(
+            [(m[0], m[2]) for m in await self._history(session_id)],
+            [
+                (ids[0], "first"),
+                (ids[1], "second"),
+                (ids[2], "hi"),
+                (ids[3], "hello"),
+                (ids[4], "hi"),
+                (ids[5], "and this"),
+                (ids[8], "hello"),
+                (ids[9], "hi"),
+                (ids[10], "hi"),
+            ],
+        )
+
+    async def test_history_keeps_repeated_answers_before_a_compaction(self) -> None:
+        session_id = self._create_session("Repeated answers")
+        pasted = f"{SUMMARY}\n{SUMMARY_END}"
+        ids = self._insert_history(
+            session_id,
+            [
+                ("user", "install", 100.1, 0, 1),
+                ("user", "ok", 101.1, 0, 1),
+                ("user", "ok", 102.1, 0, 1),
+                ("user", pasted, 103.1, 0, 1),
+                ("user", "ok", 104.1, 0, 1),
+                ("user", f"{SUMMARY}\n{SUMMARY_END}", 105.1, 0, 1),
+                ("user", "ok", 102.1, 0, 1),
+                ("user", pasted, 103.1, 0, 1),
+                ("user", "ok", 104.1, 0, 1),
+                ("user", "ok", 106.1, 0, 1),
+                ("user", f"{SUMMARY}\n{SUMMARY_END}\n\nok", 104.1, 1, 0),
+                ("user", "ok", 106.1, 1, 0),
+            ],
+        )
+        self.assertEqual([m[0] for m in await self._history(session_id)], [*ids[:5], ids[9]])
+
+    async def test_history_hides_a_turn_undone_after_compaction(self) -> None:
+        session_id = self._create_session("Undo")
+        self._insert_history(
+            session_id,
+            [
+                ("user", "kept", 100.1, 0, 1),
+                ("user", "undone", 101.1, 0, 1),
+                ("user", "kept", 100.1, 1, 0),
+                ("user", "undone", 101.1, 0, 0),
+            ],
+        )
+        self.assertEqual([m[2] for m in await self._history(session_id)], ["kept"])
+
+    async def test_cursor_stays_valid_when_compaction_runs_between_pages(self) -> None:
+        session_id = self._create_session("Compaction while reading")
+        turns = [("user", f"message {index}", 100.1 + index) for index in range(6)]
+        self._insert_history(session_id, [(*turn, 1, 0) for turn in turns])
+        async with self.client() as client:
+            newest = await self._page(client, session_id, "&limit=2")
+            with closing(sqlite3.connect(self.root / "state.db")) as conn, conn:
+                conn.execute(
+                    "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?",
+                    (session_id,),
+                )
+            self._insert_history(
+                session_id,
+                [("user", f"{SUMMARY}\n{SUMMARY_END}", 106.0, 1, 0), (*turns[-1], 1, 0)],
+            )
+            older = await self._page(
+                client, session_id, f"&limit=10&cursor={newest['next_cursor']}"
+            )
+        self.assertEqual(
+            [m["content"] for m in older["messages"] + newest["messages"]],
+            [turn[1] for turn in turns],
+        )
+
+    async def test_answers_name_the_question_that_started_their_turn(self) -> None:
+        session_id = self._create_session("Question links")
+        called = {"tool_calls": '[{"id": "call-1"}]', "finish_reason": "tool_calls"}
+        ids = self._insert_history(
+            session_id,
+            [
+                ("user", "question A", 100.1, 0, 1),
+                ("assistant", "answer A", 101.1, 0, 1),
+                # The row of question B is missing from storage.
+                ("assistant", "answer B", 103.1, 0, 1),
+                ("user", "question C", 104.1, 0, 1),
+                ("assistant", "", 105.1, 0, 1, called),
+                # Compaction runs in the middle of turn C and copies the turns before it.
+                ("user", f"{SUMMARY}\n{SUMMARY_END}", 105.5, 1, 0),
+                ("assistant", "answer B", 103.1, 1, 0),
+                ("user", "question C", 104.1, 1, 0),
+                ("assistant", "", 105.1, 1, 0, called),
+                ("assistant", "answer C", 106.1, 1, 0),
+                ("user", "undone", 107.1, 0, 0),
+                ("assistant", "answer without a question", 108.1, 1, 0),
+            ],
+        )
+        expected = {ids[1]: ids[0], ids[9]: ids[3]}
+        async with self.client() as client:
+            for query in ("", "&limit=1", "&limit=2", "&limit=50"):
+                messages: list[dict] = []
+                cursor: str | None = ""
+                while cursor is not None:
+                    page = await self._page(
+                        client, session_id, f"{query}&cursor={cursor}" if query else ""
+                    )
+                    messages += page["messages"]
+                    cursor = page.get("next_cursor")
+                links = {
+                    str(m["id"]): str(m["question_id"]) for m in messages if "question_id" in m
+                }
+                self.assertEqual(links, expected, query)
+
+    async def test_compaction_committed_during_a_read_stays_out_of_it(self) -> None:
+        turns = [("user", "question", 100.1), ("assistant", "answer", 101.1)]
+        plan = conversations._compaction_display_plan
+
+        def plan_then_compact(conn, session_id):
+            result = plan(conn, session_id)
+            with closing(sqlite3.connect(self.root / "state.db")) as writer, writer:
+                writer.execute(
+                    "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?",
+                    (session_id,),
+                )
+            self._insert_history(
+                session_id,
+                [
+                    ("user", f"{SUMMARY}\n{SUMMARY_END}", 101.5, 1, 0),
+                    *((*turn, 1, 0) for turn in turns),
+                ],
+            )
+            return result
+
+        for query in ("", "&limit=10"):
+            with self.subTest(query=query):
+                session_id = self._create_session(f"Compaction inside a read {query}")
+                self._insert_history(session_id, [(*turn, 1, 0) for turn in turns])
+                with closing(sqlite3.connect(self.root / "state.db")) as conn:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                async with self.client() as client:
+                    with patch.object(conversations, "_compaction_display_plan", plan_then_compact):
+                        during = await self._page(client, session_id, query)
+                    after = await self._page(client, session_id, query)
+                for page in (during, after):
+                    self.assertEqual(
+                        [m["content"] for m in page["messages"]], [turn[1] for turn in turns]
+                    )
 
 
 if __name__ == "__main__":

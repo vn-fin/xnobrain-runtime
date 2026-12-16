@@ -850,10 +850,13 @@ class OrganizationLink:
         completed = current["status"] == "completed"
         summary = {
             "conversation_id": conversation["id"],
+            # The Router records this run ID; Control needs it to attribute costs.
+            "runtime_run_id": run["id"],
             "output": str(current.get("output") or "")[:4000],
         }
         if personal or room_isolated:
             summary.pop("conversation_id", None)
+            summary.pop("runtime_run_id", None)
         artifacts = list(file_tools.artifacts.values()) if file_tools else []
         code = ""
         if completed and not personal:

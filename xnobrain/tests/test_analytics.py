@@ -409,9 +409,13 @@ class AnalyticsTests(unittest.IsolatedAsyncioTestCase):
             default = (
                 await client.get(f"/xnobrain/api/runtime/v1/analytics/agents/{a}/budget")
             ).json()["data"]
-            self.assertEqual(default["weekly_usd"], 20)
+            self.assertIsNone(default["weekly_usd"])
+            self.assertIsNone(default["default_weekly_usd"])
+            self.assertIsNone(default["remaining_usd"])
+            self.assertIsNone(default["percent_used"])
             self.assertFalse(default["configured"])
-            self.assertEqual(default["severity"], "yellow")
+            self.assertEqual(default["severity"], "normal")
+            self.assertEqual(default["status"], "ok")
             self.assertTrue(default["accepting_chats"])
             self.assertTrue(default["period_start"].endswith("Z"))
             self.assertTrue(default["period_end"].endswith("Z"))
@@ -446,7 +450,11 @@ class AnalyticsTests(unittest.IsolatedAsyncioTestCase):
                     json={"weekly_usd": None},
                 )
             ).json()["data"]
-            self.assertEqual(cleared["weekly_usd"], 20)
+            self.assertIsNone(cleared["weekly_usd"])
+            self.assertIsNone(cleared["remaining_usd"])
+            self.assertIsNone(cleared["percent_used"])
+            self.assertEqual(cleared["status"], "ok")
+            self.assertTrue(cleared["accepting_chats"])
             self.assertFalse(cleared["configured"])
             config = yaml.safe_load((self.profiles / a / "config.yaml").read_text("utf-8"))
             self.assertNotIn("xnobrain_budget", config)

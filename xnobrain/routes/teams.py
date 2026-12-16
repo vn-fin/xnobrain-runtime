@@ -1,6 +1,6 @@
 """Teams API route declarations."""
 
-from ..models import TeamCreate, TeamRun, TeamTestRunRequest
+from ..models import TeamAssistRequest, TeamCreate, TeamRun, TeamTestRunRequest
 from .definition import route
 
 ROUTES = (
@@ -11,6 +11,13 @@ ROUTES = (
     route("GET", "/teams/{team_id}", "teams_get", tags=("Teams",)),
     route("PUT", "/teams/{team_id}", "teams_update", TeamCreate, tags=("Teams",)),
     route("DELETE", "/teams/{team_id}", "teams_delete", tags=("Teams",)),
+    route(
+        "POST",
+        "/teams/{team_id}/assist",
+        "teams_assist",
+        TeamAssistRequest,
+        tags=("Teams",),
+    ),
     route("POST", "/teams/{team_id}/run", "teams_run", TeamRun, tags=("Teams",)),
     route(
         "POST",

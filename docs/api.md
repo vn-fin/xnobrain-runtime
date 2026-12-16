@@ -140,10 +140,11 @@ immediately. Existing terminal events report exhaustion, completion or cancellat
 
 Agent budgets use `weekly_usd` at
 `GET|PUT /xnobrain/api/runtime/v1/analytics/agents/{agent_id}/budget`. The
-minimum configured limit is USD 1; clearing the value restores the USD 20
-default. Weeks run Sunday 00:00 through the following Sunday 00:00 UTC, and
-the response returns both boundaries as RFC3339 timestamps. A new conversation
-run or team task is accepted only while every participating agent has
+default is unlimited (`weekly_usd: null`); the minimum configured limit is USD 1,
+and clearing the value (`null`) restores unlimited. Weeks run Sunday 00:00
+through the following Sunday 00:00 UTC, and the response returns both boundaries
+as RFC3339 timestamps. When a limit is configured, a new conversation run or
+team task is accepted only while every participating agent has
 `spend_usd < weekly_usd`. The check happens once at top-level execution
 acceptance; event streams, ordinary API routes, and internal team/sub-agent
 calls do not repeat it. Rejection uses HTTP `429` with code
@@ -258,6 +259,9 @@ entries, independently of their enabled state; ordinary skill-management lists r
 Runtime returns bounded UTF-8 files for a private Control draft without mutating
 the agent. See [the selected-skill export contract](contracts/skill-community-export.md)
 for ownership, limits, exclusions, errors and publication consent.
+Entries also carry `title`, the optional display name from the SKILL.md front
+matter. `GET /agents-skills/{agent_id}/{skill_id}` returns one entry plus its
+SKILL.md text in `content`; Brain control skills answer `403 protected_skill`.
 
 `POST /xnobrain/api/runtime/v1/marketplace/agents/{agent_id}/export` builds a
 typed, deterministic publication package from the selected existing local agent.
@@ -2758,6 +2762,16 @@ progress without polluting `/teams/{team_id}/runs` history and return signed
 | `GET /teams/{team_id}/test-runs/{test_run_id}/events?after={revision}` | SSE stream emitting `connected`, `test_run` snapshots on every step/phase/terminal transition, and `done` |
 | `POST /teams/{team_id}/test-runs/{test_run_id}/cancel` | Cancels an in-flight test run and returns its terminal snapshot (`result: null`) |
 | `POST /teams/{team_id}/test-run` | Backward-compatible synchronous verification run returning `TeamTestRunResponse` on success |
+
+### Workflow Chat Edits
+
+`POST /teams/{team_id}/assist` takes `{input, history?, agent_ids?}` and returns
+`{team_id, reply, changes}`. `changes` holds only the fields that must change:
+`name`, `description`, `instruction` (the synthesis instruction) and `steps`, the
+complete new step list (`id`, `title`, `agent_id`, `instruction`, `needs`; 1 to
+12 steps, no cycles). `agent_ids` limits the agents a step may use; Brain and
+agents already in the workflow stay valid. Nothing is saved: Control applies the
+changes. A question returns an empty `changes`.
 
 ### Personal Team Rooms
 

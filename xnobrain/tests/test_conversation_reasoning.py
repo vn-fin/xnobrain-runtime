@@ -105,7 +105,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status, 503)
         self.assertEqual(await validate(router, "model", None), "available")
 
-    async def test_system_auto_preserves_preferences_and_restores_concrete_model_effort(self):
+    async def test_legacy_model_preserves_saved_effort(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             profile = root / "profiles" / "agent"
@@ -129,14 +129,16 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
                     config["model"] = "auto"
                     service.router.reset_mock()
                     response = await service.get_conversation_reasoning("agent", session)
-                    self.assertEqual(response["effective_preference"], "auto")
-                    self.assertEqual(response["capability_status"], "available")
+                    self.assertEqual(response["effective_preference"], effort or "medium")
+                    self.assertEqual(
+                        response["capability_status"],
+                        "unsupported" if effort == "ultra" else "available",
+                    )
                     self.assertEqual(response["reasoning_effort"], effort)
                     self.assertEqual(response["reasoning_revision"], saved["reasoning_revision"])
                     self.assertEqual(
                         response["source"], "agent" if effort is None else "conversation"
                     )
-                    service.router.reasoning_for_model.assert_not_awaited()
 
                     for model in ("cx/test", "cx/auto"):
                         config["model"] = model
@@ -163,7 +165,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(concrete["effective_preference"], "high")
             config["model"] = "cx/test"
             automatic = snapshot(service, "agent", "session", model="auto")
-            self.assertEqual(automatic["effective_preference"], "auto")
+            self.assertEqual(automatic["effective_preference"], "high")
             self.assertEqual(
                 preference.read(), {"reasoning_effort": "high", "reasoning_revision": 1}
             )
@@ -182,7 +184,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
-    async def test_system_auto_omits_saved_effort_without_virtual_metadata_lookup(self):
+    async def test_legacy_auto_resolves_before_serialization(self):
         import asyncio
 
         from agent.transports.chat_completions import ChatCompletionsTransport
@@ -190,7 +192,11 @@ class ExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         from xnobrain.integrations.conversation_reasoning import install_reasoning_guard
 
         router = AsyncMock()
-        router.reasoning_for_model.side_effect = RuntimeError("catalog unavailable")
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        router.root_profile = Path(root.name)
+        (router.root_profile / "config.yaml").write_text("model: {default: cc/sonnet}")
+        router.reasoning_for_model.return_value = {}
         agent = SimpleNamespace(model="auto", reasoning_config={"effort": "high"})
         transport = ChatCompletionsTransport()
         agent._get_transport = lambda: transport
@@ -213,7 +219,8 @@ class ExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("reasoning", request)
             self.assertNotIn("reasoning_effort", request.get("extra_body", {}))
             self.assertNotIn("reasoning", request.get("extra_body", {}))
-        router.reasoning_for_model.assert_not_awaited()
+        router.reasoning_for_model.assert_awaited_with("cc/sonnet")
+        self.assertEqual(request["model"], "cc/sonnet")
         self.assertEqual(events, ["auto", "auto"])
 
     async def test_none_and_model_boundary_validation(self):

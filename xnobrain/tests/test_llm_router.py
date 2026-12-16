@@ -306,6 +306,8 @@ class LLMRouterConfigTests(unittest.TestCase):
     def test_prepare_chat_command_maps_toolsets_to_the_cli_flag(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -760,6 +762,8 @@ class LLMRouterConfigTests(unittest.TestCase):
     def test_ordinary_agent_session_is_pinned_to_its_profile_workspace(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -1131,27 +1135,15 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent._fallback_model["model"], "openai/small")
         self.assertEqual(agent._fallback_index, 0)
 
-    async def test_prepared_auto_is_left_for_xnorouter_v017_to_resolve(self) -> None:
+    async def test_prepared_auto_inherits_brain_model(self) -> None:
         manager = object.__new__(AgentManager)
-
-        class Router:
-            async def ensure_auto_combo(self):
-                self.checked = True
-
-            async def model_route_candidates(self, *_args, **_kwargs):
-                raise AssertionError("Runtime must not duplicate XNORouter auto routing")
-
-        manager.llm_router = Router()
-        prepared = {
-            "model": "auto",
-            "selection_provider": "openai",
-            "command": ["hermes", "chat", "--model", "auto", "--quiet"],
-        }
-        await manager._resolve_prepared_model_route(prepared)
-        self.assertTrue(manager.llm_router.checked)
-        self.assertEqual(prepared["model"], "auto")
-        self.assertNotIn("model_fallbacks", prepared)
-        self.assertEqual(prepared["command"], ["hermes", "chat", "--model", "auto", "--quiet"])
+        with TemporaryDirectory() as tmp:
+            manager.root_profile = Path(tmp)
+            (manager.root_profile / "config.yaml").write_text("model: {default: cc/test-default}\n")
+            prepared = {"model": "auto", "command": ["hermes", "chat", "--model", "auto"]}
+            await manager._resolve_prepared_model_route(prepared)
+            self.assertEqual(prepared["model"], "cc/test-default")
+            self.assertEqual(prepared["command"][-1], "cc/test-default")
 
     async def test_title_generation_uses_the_configured_v1_router_base_once(self) -> None:
         manager = FakeLLMRouterClient(
@@ -1444,7 +1436,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))["model"][
                     "default"
                 ],
-                "auto",
+                "default",
             )
             self.assertFalse((profile / "cron" / "ticker_heartbeat").exists())
             self.assertFalse((profile / "home" / "runtime-cache").exists())
@@ -1478,6 +1470,8 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
     def test_conversation_stream_resumes_the_open_session(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -1831,6 +1825,8 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_conversation_stream_emits_incremental_model_deltas(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -2305,6 +2301,8 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_session_runner_loads_existing_history(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -2583,6 +2581,8 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
     async def _assert_native_runner_workspace(self, name: str) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -2602,7 +2602,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
             approvals: list[dict[str, Any]] = []
 
             class FakeAgent:
-                model = "auto"
+                model = "cc/test-default"
                 reasoning_config = {"effort": "high"}
 
                 def _build_api_kwargs(self, messages, **_kwargs):
@@ -2681,7 +2681,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             self.assertEqual(observed["choice"], "once")
-            self.assertIsNone(observed["reasoning_config"])
+            self.assertEqual(observed["reasoning_config"], {"effort": "high"})
             self.assertTrue(observed["callback_restored"])
             self.assertEqual(observed["session_cwd"], str(prepared["workspace_dir"]))
             self.assertEqual(observed["task_cwd"], str(prepared["workspace_dir"]))
@@ -2696,6 +2696,8 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_staged_skill_write_is_approved_applied_and_streamed(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
+            (root / "root").mkdir(exist_ok=True)
+            (root / "root" / "config.yaml").write_text("model: {default: cc/test-default}\n")
             manager = AgentManager(
                 root_profile=root / "root",
                 profiles_root=root / "profiles",
@@ -2784,15 +2786,6 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
                 profiles_root=root / "profiles",
             )
 
-            class EmptyRouter:
-                async def ensure_auto_combo(self) -> None:
-                    raise LLMRouterAPIError(
-                        "connect at least one provider before using auto",
-                        code="provider_connection_required",
-                        status=409,
-                    )
-
-            manager.llm_router = EmptyRouter()
             prepared = {
                 "profile_dir": root / "profile",
                 "workspace_dir": root / "workspace",
@@ -2805,7 +2798,7 @@ class LLMRouterClientTests(unittest.IsolatedAsyncioTestCase):
 
             payload = b"".join([event async for event in manager._chat_stream_events(prepared)])
             self.assertIn(b"event: error", payload)
-            self.assertIn(b"connect at least one provider", payload)
+            self.assertIn(b"Select a default Brain model", payload)
             self.assertTrue(payload.endswith(b"data: [DONE]\n\n"))
 
 

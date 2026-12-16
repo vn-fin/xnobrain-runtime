@@ -51,6 +51,10 @@ def call(name, args, **kwargs):
                 "error": {
                     "code": "invalid_agent_maker_request",
                     "fields": [list(item["loc"]) for item in error.errors()],
+                    "issues": [
+                        {"field": list(item["loc"]), "type": item["type"]}
+                        for item in error.errors()
+                    ],
                 },
             }
         )
@@ -80,7 +84,7 @@ def register_tools():
             ),
             (
                 "agent_maker_prepare",
-                "Save a complete specialist blueprint for a user-requested agent using the exact connected model ID chosen or confirmed by the user (do not silently default to 'auto' without asking first). To edit, provide blueprint_id; expected_revision is optional, so no revision inspection is needed before an update. Identity and destination are supplied by the platform. Returns the exact revision and digest for agent_maker_build. Does not execute the child.",
+                "For a new agent, call only after agent_maker_inspect has returned and the brain-control or agent-maker skill has been read. Always fill in intent, blueprint and idempotency_key; never call it empty or as a probe. blueprint.persona accepts exactly two fields, soul and agents_instructions: put every extra rule or note inside agents_instructions, because unknown fields are rejected. Save a complete specialist blueprint for a user-requested agent using the exact connected model ID chosen or confirmed by the user (do not silently default to 'auto' without asking first). To edit, provide blueprint_id; expected_revision is optional, so no revision inspection is needed before an update. Identity and destination are supplied by the platform. Returns the exact revision and digest for agent_maker_build. Does not execute the child.",
                 MakerPrepare,
             ),
             (
