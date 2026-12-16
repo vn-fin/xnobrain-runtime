@@ -47,7 +47,40 @@ def _has_tool_calls(value: Any) -> bool:
     return bool(value)
 
 
+_COMPACTION_SUMMARY_PREFIXES = (
+    "[CONTEXT COMPACTION",
+    "[CONTEXT SUMMARY]:",
+    "[PRIOR CONTEXT —",
+    "[PRIOR CONTEXT -",
+    "[PRIOR CONTEXT]",
+)
+
+
+def _is_compaction_summary_message(row: Mapping[str, Any]) -> bool:
+    role = str(row.get("role") or "").strip().lower()
+    if role not in {"user", "assistant", "system"}:
+        return False
+    content = str(row.get("content") or "").lstrip()
+    return content.startswith(_COMPACTION_SUMMARY_PREFIXES)
+
+
+def _active_message_where_clauses(conn: sqlite3.Connection) -> list[str]:
+    try:
+        info = conn.execute("PRAGMA table_info(messages)").fetchall()
+    except sqlite3.Error:
+        return []
+    columns = {row["name"] for row in info}
+    clauses: list[str] = []
+    if "active" in columns:
+        clauses.append("COALESCE(active, 1) = 1")
+    if "compacted" in columns:
+        clauses.append("COALESCE(compacted, 0) = 0")
+    return clauses
+
+
 def _is_visible_message(row: Mapping[str, Any]) -> bool:
+    if _is_compaction_summary_message(row):
+        return False
     role = str(row.get("role") or "").strip().lower()
     if role == "user":
         return True
@@ -64,6 +97,8 @@ def _is_visible_message(row: Mapping[str, Any]) -> bool:
 
 
 def _is_turn_activity_row(row: Mapping[str, Any]) -> bool:
+    if _is_compaction_summary_message(row):
+        return False
     role = str(row.get("role") or "").strip().lower()
     if role == "tool":
         return True
@@ -973,13 +1008,20 @@ class ConversationsMixin:
         conn = self._open_readonly_db(db_path)
         try:
             order_by = self._preferred_order_column(conn, "messages", descending=False)
-            sql = "SELECT * FROM messages WHERE session_id = ?"
+            where_parts = ["session_id = ?", *_active_message_where_clauses(conn)]
+            sql = f"SELECT * FROM messages WHERE {' AND '.join(where_parts)}"
             if order_by:
                 sql += f" ORDER BY {order_by} ASC"
             rows = conn.execute(sql, (session_id,)).fetchall()
             from ..chat_images import display_message
 
-            return [display_message(self._row_dict(row)) for row in rows]
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                row_dict = self._row_dict(row)
+                if _is_compaction_summary_message(row_dict):
+                    continue
+                result.append(display_message(row_dict))
+            return result
         except sqlite3.Error:
             return []
         finally:
@@ -1060,8 +1102,9 @@ class ConversationsMixin:
             has_older_visible = False
             done = False
 
+            active_clauses = _active_message_where_clauses(conn)
             while not done:
-                where_parts = ["session_id = ?"]
+                where_parts = ["session_id = ?", *active_clauses]
                 params: list[Any] = [session_id]
                 if scan_boundary is not None:
                     b_primary, b_tie = scan_boundary
@@ -1097,6 +1140,9 @@ class ConversationsMixin:
                     primary_value = tie_value if order_col == tie_col else row_dict.get(order_col)
                     row_key = (primary_value, tie_value)
                     last_key = row_key
+
+                    if _is_compaction_summary_message(row_dict):
+                        continue
 
                     is_visible = _is_visible_message(row_dict)
                     if visible_count < limit:

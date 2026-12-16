@@ -574,6 +574,109 @@ class ConversationMessagesPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail_legacy.status_code, 200)
         self.assertEqual(len(detail_legacy.json()["data"]["messages"]), 25)
 
+    async def test_hides_inactive_compacted_duplicates_and_synthetic_compaction_rows(
+        self,
+    ) -> None:
+        session_id = self._create_session("Compacted thread")
+        db_path = self.root / "state.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "active" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+            if "compacted" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
+            rows = [
+                # Archived pre-compaction rows (active=0, compacted=1)
+                (session_id, "user", "xong", None, None, None, 100.0, None, 0, 1),
+                (
+                    session_id,
+                    "assistant",
+                    "Đọc ghi chú xong",
+                    None,
+                    None,
+                    None,
+                    101.0,
+                    "stop",
+                    0,
+                    1,
+                ),
+                # Active post-compaction synthetic handoff + live tail (active=1, compacted=0)
+                (
+                    session_id,
+                    "user",
+                    "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.",
+                    None,
+                    None,
+                    None,
+                    102.0,
+                    None,
+                    1,
+                    0,
+                ),
+                (
+                    session_id,
+                    "assistant",
+                    "[PRIOR CONTEXT — for reference only; not a new message]\nsummary",
+                    None,
+                    None,
+                    None,
+                    102.5,
+                    "stop",
+                    1,
+                    0,
+                ),
+                (session_id, "user", "xong", None, None, None, 103.0, None, 1, 0),
+                (
+                    session_id,
+                    "assistant",
+                    "Đọc ghi chú xong",
+                    None,
+                    None,
+                    None,
+                    104.0,
+                    "stop",
+                    1,
+                    0,
+                ),
+                (session_id, "user", "cảm ơn", None, None, None, 105.0, None, 1, 0),
+                (session_id, "assistant", "Không có gì", None, None, None, 106.0, "stop", 1, 0),
+            ]
+            conn.executemany(
+                "INSERT INTO messages "
+                "(session_id, role, content, tool_call_id, tool_calls, tool_name, "
+                "timestamp, finish_reason, active, compacted) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        async with self.client() as client:
+            paged = await client.get(
+                f"/xnobrain/api/runtime/v1/sessions/{session_id}/messages?agent=big-brother&limit=10"
+            )
+            unpaged = await client.get(
+                f"/xnobrain/api/runtime/v1/sessions/{session_id}/messages?agent=big-brother"
+            )
+
+        self.assertEqual(paged.status_code, 200)
+        self.assertEqual(unpaged.status_code, 200)
+        expected = [
+            ("user", "xong"),
+            ("assistant", "Đọc ghi chú xong"),
+            ("user", "cảm ơn"),
+            ("assistant", "Không có gì"),
+        ]
+        for label, resp in (("paged", paged), ("unpaged", unpaged)):
+            msgs = resp.json()["data"]["messages"]
+            pairs = [(m["role"], m["content"]) for m in msgs]
+            self.assertEqual(pairs, expected, label)
+            for _, text in pairs:
+                self.assertNotIn("CONTEXT COMPACTION", text)
+                self.assertNotIn("PRIOR CONTEXT", text)
+
 
 if __name__ == "__main__":
     unittest.main()

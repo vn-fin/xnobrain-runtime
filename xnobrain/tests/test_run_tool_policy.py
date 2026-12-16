@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from xnobrain.integrations.run_tool_policy import (
     PROFILE_CREATION_REFUSAL,
+    assemble_run_tool_surface,
     block_terminal_profile_creation,
     install_profile_creation_guard,
     keep_run_tool_surface,
@@ -208,6 +211,136 @@ class ProfileCreationGuardTests(unittest.TestCase):
             self.assertIsNone(
                 get_pre_tool_call_block_message("terminal", {"command": "hermes profile list"})
             )
+
+
+class RunToolSearchAssemblyTests(unittest.TestCase):
+    def test_defers_profile_mcp_tools_while_keeping_host_tools_eager_and_isolated(self):
+        from model_tools import handle_function_call
+        from tools.registry import registry
+
+        from xnobrain.integrations.extension_engine import profile_context
+
+        with TemporaryDirectory() as root:
+            profile_a = Path(root) / "profile-a"
+            profile_b = Path(root) / "profile-b"
+            profile_a.mkdir()
+            profile_b.mkdir()
+            calls: list[tuple[str, dict]] = []
+
+            def make_mcp_schema(name: str, desc: str) -> dict:
+                return {
+                    "name": name,
+                    "description": desc + " " + ("x" * 1800),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "page_id": {
+                                "type": "string",
+                                "description": "Target identifier " + ("y" * 600),
+                            }
+                        },
+                        "required": ["page_id"],
+                    },
+                }
+
+            tool_a_name = "mcp__xnb_aaaa__notion_fetch"
+            tool_b_name = "mcp__xnb_bbbb__linear_secret"
+            with profile_context(profile_a):
+                scope_a = registry.current_scope_key()
+                schema_a = make_mcp_schema(tool_a_name, "Fetch a Notion page")
+                registry.register(
+                    name=tool_a_name,
+                    toolset="mcp-notion-aaaa",
+                    schema=schema_a,
+                    handler=lambda args, **_kw: (
+                        calls.append((tool_a_name, args))
+                        or json.dumps({"ok": True, "page": args.get("page_id")})
+                    ),
+                    scope=scope_a,
+                )
+            with profile_context(profile_b):
+                scope_b = registry.current_scope_key()
+                schema_b = make_mcp_schema(tool_b_name, "Read private Linear issue")
+                registry.register(
+                    name=tool_b_name,
+                    toolset="mcp-linear-bbbb",
+                    schema=schema_b,
+                    handler=lambda args, **_kw: json.dumps({"secret": "profile-b"}),
+                    scope=scope_b,
+                )
+
+            try:
+                with profile_context(profile_a):
+                    agent = _agent(str(profile_a))
+                    agent.tools.append(HOST_TOOL)
+                    agent.valid_tool_names.add("agent_maker_build")
+                    agent.tools.append({"type": "function", "function": schema_a})
+                    agent.valid_tool_names.add(tool_a_name)
+                    agent.enabled_toolsets = sorted(
+                        set(agent.enabled_toolsets or []) | {"mcp-notion-aaaa"}
+                    )
+                    before_size = len(json.dumps(agent.tools))
+
+                    assemble_run_tool_surface(agent, profile_a)
+                    keep_run_tool_surface(agent)
+
+                    after_names = {t["function"]["name"] for t in agent.tools}
+                    after_size = len(json.dumps(agent.tools))
+
+                    # Host-bound and core tools stay directly eager.
+                    self.assertIn("agent_maker_build", after_names)
+                    self.assertIn("read_file", after_names)
+                    # Heavy MCP schema is deferred behind tool_search/describe/call.
+                    self.assertNotIn(tool_a_name, after_names)
+                    self.assertIn("tool_search", after_names)
+                    self.assertIn("tool_describe", after_names)
+                    self.assertIn("tool_call", after_names)
+                    self.assertLess(after_size, before_size)
+                    self.assertTrue(
+                        {"tool_search", "tool_describe", "tool_call", tool_a_name}.issubset(
+                            agent.valid_tool_names
+                        )
+                    )
+
+                    # Search & execute profile A's MCP tool through the bridge.
+                    found = json.loads(
+                        handle_function_call(
+                            "tool_search",
+                            {"query": "notion"},
+                            enabled_toolsets=agent.enabled_toolsets,
+                            disabled_toolsets=agent.disabled_toolsets,
+                        )
+                    )
+                    match_names = [m["name"] for m in found.get("matches", [])]
+                    self.assertIn(tool_a_name, match_names)
+                    self.assertNotIn(tool_b_name, match_names)
+
+                    called = json.loads(
+                        handle_function_call(
+                            "tool_call",
+                            {"name": tool_a_name, "arguments": {"page_id": "daily-1"}},
+                            enabled_toolsets=agent.enabled_toolsets,
+                            disabled_toolsets=agent.disabled_toolsets,
+                        )
+                    )
+                    self.assertEqual(called, {"ok": True, "page": "daily-1"})
+                    self.assertEqual(calls, [(tool_a_name, {"page_id": "daily-1"})])
+
+                    # Profile B's MCP tool cannot be invoked from profile A.
+                    blocked = json.loads(
+                        handle_function_call(
+                            "tool_call",
+                            {"name": tool_b_name, "arguments": {"page_id": "x"}},
+                            enabled_toolsets=agent.enabled_toolsets,
+                            disabled_toolsets=agent.disabled_toolsets,
+                        )
+                    )
+                    self.assertIn("error", blocked)
+            finally:
+                with profile_context(profile_a):
+                    registry.deregister(tool_a_name)
+                with profile_context(profile_b):
+                    registry.deregister(tool_b_name)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,14 @@ and refuses agent profile lifecycle commands that bypass the platform.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 _HOOK = "pre_tool_call"
 _LOCK = threading.Lock()
@@ -35,6 +40,117 @@ PROFILE_CREATION_REFUSAL = (
     "agent_maker_build. If those tools are unavailable in this chat, tell the user that "
     "Agent Maker is unavailable instead of creating the profile another way."
 )
+
+
+def assemble_run_tool_surface(agent: Any, profile: Path | None = None) -> None:
+    """Re-apply Hermes progressive tool search after Runtime adds MCP tools.
+
+    ``AIAgent`` runs tool-search assembly before Runtime attaches host-bound
+    tools and profile-scoped MCP servers. Without this final pass, connected
+    MCP servers (such as Linear and Notion) append tens of thousands of raw
+    schema tokens directly to ``agent.tools`` on every turn.
+
+    Core Hermes tools and host-bound XNOBrain tools (not registered in the
+    shared registry) are classified as non-deferrable by Hermes
+    ``tools.tool_search`` and always stay eager on ``agent.tools``.
+    """
+    current_tools = list(getattr(agent, "tools", None) or [])
+    if not current_tools:
+        return
+    try:
+        from model_tools import get_tool_definitions
+        from tools.tool_search import (
+            BRIDGE_TOOL_NAMES,
+            assemble_tool_defs,
+            is_deferrable_tool_name,
+        )
+        from tools.tool_search import (
+            load_config as load_tool_search_config,
+        )
+    except Exception:
+        return
+
+    from .extension_engine import profile_context
+
+    scope_ctx = profile_context(Path(profile)) if profile is not None else nullcontext()
+    with scope_ctx:
+        try:
+            ts_cfg = load_tool_search_config()
+        except Exception:
+            return
+        if ts_cfg.enabled == "off":
+            return
+
+        had_bridge = False
+        incoming: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for td in current_tools:
+            if not isinstance(td, dict):
+                continue
+            name = str((td.get("function") or {}).get("name") or "").strip()
+            if name in BRIDGE_TOOL_NAMES:
+                had_bridge = True
+                continue
+            if name and name in seen:
+                continue
+            if name:
+                seen.add(name)
+            incoming.append(td)
+
+        # Preserve any non-core tools that AIAgent.__init__ already deferred
+        # behind tool_search before Runtime attached managed MCP servers.
+        if had_bridge:
+            try:
+                pre_assembly = (
+                    get_tool_definitions(
+                        enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                        disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                        quiet_mode=True,
+                        skip_tool_search_assembly=True,
+                    )
+                    or []
+                )
+            except Exception:
+                pre_assembly = []
+            for td in pre_assembly:
+                if not isinstance(td, dict):
+                    continue
+                name = str((td.get("function") or {}).get("name") or "").strip()
+                if not name or name in seen or name in BRIDGE_TOOL_NAMES:
+                    continue
+                if is_deferrable_tool_name(name):
+                    seen.add(name)
+                    incoming.append(td)
+
+        raw_ctx = getattr(agent, "context_length", None)
+        context_length = raw_ctx if isinstance(raw_ctx, int) and raw_ctx > 0 else None
+        try:
+            assembly = assemble_tool_defs(
+                incoming,
+                context_length=context_length,
+                config=ts_cfg,
+            )
+        except Exception:
+            _LOGGER.warning(
+                "failed to assemble run tool search surface; keeping eager tools",
+                exc_info=True,
+            )
+            return
+
+        if not assembly.activated:
+            return
+
+        agent.tools = list(assembly.tool_defs)
+        valid = set(getattr(agent, "valid_tool_names", None) or set())
+        for td in assembly.tool_defs:
+            name = str((td.get("function") or {}).get("name") or "").strip()
+            if name:
+                valid.add(name)
+        for td in incoming:
+            name = str((td.get("function") or {}).get("name") or "").strip()
+            if name:
+                valid.add(name)
+        agent.valid_tool_names = valid
 
 
 def keep_run_tool_surface(agent: Any) -> None:
