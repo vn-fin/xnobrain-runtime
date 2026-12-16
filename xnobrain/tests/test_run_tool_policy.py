@@ -245,6 +245,22 @@ class RunToolSearchAssemblyTests(unittest.TestCase):
 
             tool_a_name = "mcp__xnb_aaaa__notion_fetch"
             tool_b_name = "mcp__xnb_bbbb__linear_secret"
+            host_registered_name = "agent_maker_prepare"
+            host_registered_schema = {
+                "name": host_registered_name,
+                "description": "Save specialist blueprint",
+                "parameters": {"type": "object", "properties": {}},
+            }
+            # Mirrors real agent_maker_tools.register_tools(): registered in
+            # global registry with check_fn=lambda: False and attached directly
+            # onto agent.tools for the run.
+            registry.register(
+                name=host_registered_name,
+                toolset="xnobrain_agent_maker",
+                schema=host_registered_schema,
+                handler=lambda args, **_kw: json.dumps({"ok": True}),
+                check_fn=lambda: False,
+            )
             with profile_context(profile_a):
                 scope_a = registry.current_scope_key()
                 schema_a = make_mcp_schema(tool_a_name, "Fetch a Notion page")
@@ -274,6 +290,8 @@ class RunToolSearchAssemblyTests(unittest.TestCase):
                     agent = _agent(str(profile_a))
                     agent.tools.append(HOST_TOOL)
                     agent.valid_tool_names.add("agent_maker_build")
+                    agent.tools.append({"type": "function", "function": host_registered_schema})
+                    agent.valid_tool_names.add(host_registered_name)
                     agent.tools.append({"type": "function", "function": schema_a})
                     agent.valid_tool_names.add(tool_a_name)
                     agent.enabled_toolsets = sorted(
@@ -287,8 +305,9 @@ class RunToolSearchAssemblyTests(unittest.TestCase):
                     after_names = {t["function"]["name"] for t in agent.tools}
                     after_size = len(json.dumps(agent.tools))
 
-                    # Host-bound and core tools stay directly eager.
+                    # Host-bound (including check_fn=False registered) and core tools stay eager.
                     self.assertIn("agent_maker_build", after_names)
+                    self.assertIn(host_registered_name, after_names)
                     self.assertIn("read_file", after_names)
                     # Heavy MCP schema is deferred behind tool_search/describe/call.
                     self.assertNotIn(tool_a_name, after_names)
@@ -337,6 +356,7 @@ class RunToolSearchAssemblyTests(unittest.TestCase):
                     )
                     self.assertIn("error", blocked)
             finally:
+                registry.deregister(host_registered_name)
                 with profile_context(profile_a):
                     registry.deregister(tool_a_name)
                 with profile_context(profile_b):

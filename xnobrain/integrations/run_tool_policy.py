@@ -81,9 +81,38 @@ def assemble_run_tool_surface(agent: Any, profile: Path | None = None) -> None:
         if ts_cfg.enabled == "off":
             return
 
+        # Compute the exact registry universe that model_tools.handle_function_call
+        # will expose to tool_search / tool_describe / tool_call at dispatch time.
+        # Host-bound XNOBrain tools (agent_maker_*, workflow_*, xnobrain_integration_*,
+        # xno_data_*, etc.) register with check_fn=lambda: False so they are absent
+        # from get_tool_definitions(); keeping any tool outside this universe pinned
+        # eager guarantees we NEVER defer a tool that the bridge cannot resolve.
+        try:
+            pre_assembly = (
+                get_tool_definitions(
+                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                    quiet_mode=True,
+                    skip_tool_search_assembly=True,
+                )
+                or []
+            )
+        except Exception:
+            pre_assembly = []
+
+        bridge_resolvable: dict[str, dict[str, Any]] = {}
+        for td in pre_assembly:
+            if not isinstance(td, dict):
+                continue
+            name = str((td.get("function") or {}).get("name") or "").strip()
+            if name and name not in BRIDGE_TOOL_NAMES and is_deferrable_tool_name(name):
+                bridge_resolvable[name] = td
+
         had_bridge = False
-        incoming: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        pinned_eager: list[dict[str, Any]] = []
+        deferrable_tools: list[dict[str, Any]] = []
+        seen_eager: set[str] = set()
+        seen_deferred: set[str] = set()
         for td in current_tools:
             if not isinstance(td, dict):
                 continue
@@ -91,42 +120,33 @@ def assemble_run_tool_surface(agent: Any, profile: Path | None = None) -> None:
             if name in BRIDGE_TOOL_NAMES:
                 had_bridge = True
                 continue
-            if name and name in seen:
-                continue
-            if name:
-                seen.add(name)
-            incoming.append(td)
+            if name and name in bridge_resolvable:
+                if name not in seen_deferred:
+                    seen_deferred.add(name)
+                    deferrable_tools.append(td)
+            else:
+                if name and name in seen_eager:
+                    continue
+                if name:
+                    seen_eager.add(name)
+                pinned_eager.append(td)
 
         # Preserve any non-core tools that AIAgent.__init__ already deferred
         # behind tool_search before Runtime attached managed MCP servers.
         if had_bridge:
-            try:
-                pre_assembly = (
-                    get_tool_definitions(
-                        enabled_toolsets=getattr(agent, "enabled_toolsets", None),
-                        disabled_toolsets=getattr(agent, "disabled_toolsets", None),
-                        quiet_mode=True,
-                        skip_tool_search_assembly=True,
-                    )
-                    or []
-                )
-            except Exception:
-                pre_assembly = []
-            for td in pre_assembly:
-                if not isinstance(td, dict):
-                    continue
-                name = str((td.get("function") or {}).get("name") or "").strip()
-                if not name or name in seen or name in BRIDGE_TOOL_NAMES:
-                    continue
-                if is_deferrable_tool_name(name):
-                    seen.add(name)
-                    incoming.append(td)
+            for name, td in bridge_resolvable.items():
+                if name not in seen_deferred and name not in seen_eager:
+                    seen_deferred.add(name)
+                    deferrable_tools.append(td)
+
+        if not deferrable_tools:
+            return
 
         raw_ctx = getattr(agent, "context_length", None)
         context_length = raw_ctx if isinstance(raw_ctx, int) and raw_ctx > 0 else None
         try:
             assembly = assemble_tool_defs(
-                incoming,
+                deferrable_tools,
                 context_length=context_length,
                 config=ts_cfg,
             )
@@ -140,13 +160,13 @@ def assemble_run_tool_surface(agent: Any, profile: Path | None = None) -> None:
         if not assembly.activated:
             return
 
-        agent.tools = list(assembly.tool_defs)
+        agent.tools = pinned_eager + list(assembly.tool_defs)
         valid = set(getattr(agent, "valid_tool_names", None) or set())
-        for td in assembly.tool_defs:
+        for td in agent.tools:
             name = str((td.get("function") or {}).get("name") or "").strip()
             if name:
                 valid.add(name)
-        for td in incoming:
+        for td in deferrable_tools:
             name = str((td.get("function") or {}).get("name") or "").strip()
             if name:
                 valid.add(name)
