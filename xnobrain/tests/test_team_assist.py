@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from xnobrain.routes.agents import ROUTES as AGENT_ROUTES
+from xnobrain.routes.definition import API_PREFIX
 from xnobrain.routes.teams import ROUTES as TEAM_ROUTES
 from xnobrain.services.agents import AgentsServiceMixin
 from xnobrain.services.base import ServiceError
@@ -99,8 +100,8 @@ class TeamAssistTest(unittest.TestCase):
 
     def test_routes_are_declared(self):
         paths = {(route.method, route.path) for route in (*TEAM_ROUTES, *AGENT_ROUTES)}
-        self.assertIn(("POST", "/teams/{team_id}/assist"), paths)
-        self.assertIn(("GET", "/agents-skills/{agent_id}/{skill_id}"), paths)
+        self.assertIn(("POST", f"{API_PREFIX}/teams/{{team_id}}/assist"), paths)
+        self.assertIn(("GET", f"{API_PREFIX}/agents-skills/{{agent_id}}/{{skill_id}}"), paths)
 
 
 class ReadSkillTest(unittest.TestCase):
