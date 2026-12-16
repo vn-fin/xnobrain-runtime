@@ -26,6 +26,7 @@ class HermesCommandsMixin:
         engine: str = "xnobrain",
         timeout_seconds: int,
         input_bytes: bytes | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         return await self._run_hermes_command(
             self._profile_dir(name),
@@ -34,6 +35,7 @@ class HermesCommandsMixin:
             engine=engine,
             timeout_seconds=timeout_seconds,
             input_bytes=input_bytes,
+            extra_env=extra_env,
         )
 
     @workspace_activity(
@@ -52,8 +54,11 @@ class HermesCommandsMixin:
         engine: str = "xnobrain",
         timeout_seconds: int,
         input_bytes: bytes | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         env = self._command_env(hermes_home, engine)
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
         activity = _lineage.get()
         env[ACTIVITY_FD] = str(activity.descriptor)
         from .run_admission import current_admission

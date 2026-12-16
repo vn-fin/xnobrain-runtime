@@ -269,3 +269,57 @@ class OrganizationWorkspaceSnapshotTests(unittest.TestCase):
                 service.export_shareable(
                     "source", root / "copy.zip", owner=stranger, organization=True
                 )
+
+    def test_organization_export_and_import_accepts_personal_agent_with_soul_md(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "xnobrain.integrations.llm_router_support.LLM_ROUTER_API_BASE_URL",
+                "http://router/v1",
+            ),
+        ):
+            root = Path(directory)
+            repository = FileRepository(root / "data", root / "profiles")
+            source = repository.profile_path("personal-analyst")
+            source.mkdir(parents=True)
+            (source / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+            (source / "SOUL.md").write_text(
+                "# Analyst\nRead VN market data only.\n", encoding="utf-8"
+            )
+            repository.atomic_json(
+                source / ".community-profile-owner.json",
+                {"subject": "publisher", "tenant_id": "tenant", "organization_id": ""},
+            )
+            service = PortabilityService(repository, root / "hermes")
+            archive = root / "personal-analyst.zip"
+            manifest = service.export_shareable(
+                "personal-analyst", archive, owner=PUBLISHER, organization=True
+            )
+            self.assertEqual(manifest["format_version"], "organization-agent-v1")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            result = service.apply_shareable_file(
+                archive,
+                operation_id="op_soul_1",
+                digest=digest,
+                recipient="manager\x00org-1\x00org_1",
+                organization=True,
+            )
+            target_id = result["agent_id_mappings"]["personal-analyst"]
+            self.assertEqual(
+                (repository.profile_path(target_id) / "SOUL.md").read_text(encoding="utf-8"),
+                "# Analyst\nRead VN market data only.\n",
+            )
+
+            # Missing all instruction files still fails cleanly with invalid_agent_profile.
+            no_inst = repository.profile_path("broken-agent")
+            no_inst.mkdir(parents=True)
+            (no_inst / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+            repository.atomic_json(
+                no_inst / ".community-profile-owner.json",
+                {"subject": "publisher", "tenant_id": "tenant", "organization_id": ""},
+            )
+            with self.assertRaises(StoreError) as ctx:
+                service.export_shareable(
+                    "broken-agent", root / "broken.zip", owner=PUBLISHER, organization=True
+                )
+            self.assertEqual(ctx.exception.code, "invalid_agent_profile")

@@ -55,7 +55,9 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
 
         record = {"id": "team-run", "team_id": "team", "status": "running", "steps": []}
         repository = SimpleNamespace(
-            put_team_run=Mock(), get_team_run=Mock(side_effect=lambda *_ids: dict(record))
+            data_dir=self.repository.data_dir,
+            put_team_run=Mock(),
+            get_team_run=Mock(side_effect=lambda *_ids: dict(record)),
         )
         teams = TeamRunService(repository, None, SimpleNamespace(run_admission=self.capacity))
         fence = self.capacity.store.team_fence(record["id"])
@@ -76,7 +78,11 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
             "steps": [],
             "orchestrator_summary": "final answer",
         }
-        repository = SimpleNamespace(put_team_run=Mock(), get_team_run=Mock(return_value=finished))
+        repository = SimpleNamespace(
+            data_dir=self.repository.data_dir,
+            put_team_run=Mock(),
+            get_team_run=Mock(return_value=finished),
+        )
         teams = TeamRunService(repository, None, SimpleNamespace(run_admission=self.capacity))
         # Read while running; the executor finished before the repair check.
         stale = {"id": "team-run", "team_id": "team", "status": "running", "steps": []}
@@ -253,11 +259,13 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_room_admission_does_not_persist_or_replay_curated_input(self):
         conversation = f"{SESSION_PREFIX}queued"
-        record = await self.service.start_run(
-            "agent-one",
-            conversation,
-            {"input": "curated room history", "_room_isolated": True},
-        )
+        # Queue recovery is independent of the installed Hermes room capabilities.
+        with patch("xnobrain.integrations.team_room_isolation.available", return_value=True):
+            record = await self.service.start_run(
+                "agent-one",
+                conversation,
+                {"input": "curated room history", "_room_isolated": True},
+            )
         row = self.capacity.store.pending()[0]
         self.assertNotIn("curated room history", repr(row))
         self.assertNotIn("input", row["payload"])
@@ -571,3 +579,200 @@ class CapacityQueueTests(unittest.IsolatedAsyncioTestCase):
 
 class CPUCapacityQueueTests(CapacityQueueTests):
     pressure_reason = "pool_cpu_pressure"
+
+
+class DelegatedTeamAdmissionTests(unittest.TestCase):
+    def test_context_and_repository_reach_the_scoped_queue(self):
+        from xnobrain.services.organization_team_executions import _ExecutionAdmission
+        from xnobrain.services.personal_delegated_executions import _PersonalAdmission
+
+        repository = object()
+        for adapter, scope in [
+            (_ExecutionAdmission, {"organization_id": "org-a"}),
+            (_PersonalAdmission, {"personal_execution": True}),
+        ]:
+            with self.subTest(adapter=adapter.__name__):
+                capacity = Mock()
+                admission = adapter(
+                    capacity, repository, *([] if adapter is _PersonalAdmission else ["org-a"])
+                )
+                context = {"workflow_id": "wf-1", "attempt": 2}
+                admission.enqueue_team({}, {}, [], execution_context=context)
+                capacity.enqueue_team.assert_called_once_with(
+                    {}, {}, [], repository=repository, execution_context=context, **scope
+                )
+
+
+class TeamAdmissionTerminalizationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await fixtures.ConversationRunServiceTests.asyncSetUp(self)
+        from xnobrain.services.team_runs import TeamRunService
+
+        self.client = AsyncMock()
+        self.offer = {"id": "adm_team_1", "state": "offered", "nonce": "n1"}
+        self.client.register.return_value = self.offer
+        self.client.observe.return_value = self.offer
+        self.r3_adapter = Mock()
+        self.r3_adapter.build_context = Mock(
+            side_effect=lambda ctx, **kw: SimpleNamespace(
+                binding_id=ctx.get("binding_id") or ctx.get("delegation_id") or "bind_1",
+                project_id=ctx.get("project_id") or "prj_1",
+                run_id=kw.get("run_id"),
+            )
+        )
+        self.r3_adapter.terminalize_execution = AsyncMock()
+        self.team = {
+            "id": "team_wf_1",
+            "name": "Briefing Team",
+            "orchestrator_id": "agent-one",
+            "enabled": True,
+            "members": [{"agent_id": "agent-one", "role": "Lead", "enabled": True}],
+            "workflow": [{"id": "step_1", "agent_id": "agent-one", "task": "Draft"}],
+        }
+        self.repository.put_team(self.team)
+        self.platform = SimpleNamespace(
+            conversation_runs=self.service,
+            repository=self.repository,
+            agents=self.agents,
+            get_team=lambda tid: self.repository.get_team(tid),
+            runtime_updates=SimpleNamespace(require_dispatch=lambda: None),
+        )
+        self.capacity = RunAdmissionService(self.platform, self.client)
+        self.platform.run_admission = self.capacity
+        self.teams = TeamRunService(
+            self.repository,
+            self.agents,
+            self.platform,
+            r3_adapter=self.r3_adapter,
+        )
+        self.teams._require_execution_budgets = AsyncMock()
+        self.platform.team_runs = self.teams
+
+    async def asyncTearDown(self):
+        await fixtures.ConversationRunServiceTests.asyncTearDown(self)
+
+    def _execution_context(self) -> dict[str, object]:
+        return {
+            "org_id": "org_acme",
+            "organization_id": "org_acme",
+            "team_id": "team_sales",
+            "actor_id": "u_mai",
+            "delegator_user_id": "u_mai",
+            "workflow_id": "wf_daily",
+            "workflow_version": 4,
+            "workflow_name": "Daily digest",
+            "project_id": "prj_alpha",
+            "binding_id": "bind_alpha_1",
+            "delegation_id": "bind_alpha_1",
+            "document_access_context": {
+                "organization_id": "org_acme",
+                "project_id": "prj_alpha",
+                "binding_id": "bind_alpha_1",
+            },
+            "result_review": "required",
+            "org_result_review_required": True,
+            "run_kind": "manual",
+            "trigger": "manual",
+            "attempt": 1,
+        }
+
+    def _enqueue_team_run(self, run_id: str, exec_ctx: dict[str, object]) -> dict[str, object]:
+        record = {
+            "id": run_id,
+            "team_id": self.team["id"],
+            "orchestrator_id": "agent-one",
+            "status": "pending",
+            "mode": "async",
+            "revision": 0,
+            "created_at": "2026-12-14T00:00:00Z",
+            "steps": [{"id": "step_1", "agent_id": "agent-one", "status": "pending"}],
+        }
+        return self.capacity.enqueue_team(
+            record, self.team, self.team["workflow"], execution_context=exec_ctx
+        )
+
+    async def test_interrupted_starting_team_run_emits_terminal_event_and_terminalizes_binding(
+        self,
+    ):
+        exec_ctx = self._execution_context()
+        self._enqueue_team_run("run_start_crash", exec_ctx)
+        self.capacity.store.update("run_start_crash", "starting", self.offer)
+        # Simulate process restart with empty in-memory run contexts.
+        self.teams._run_contexts.clear()
+
+        row = self.capacity.store.pending()[0]
+        await self.capacity._tick_team(row, teams=self.teams)
+
+        final = self.repository.get_team_run(self.team["id"], "run_start_crash")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["error"], "interrupted_by_restart")
+
+        feed = self.teams.execution_events.list_events(run_id="run_start_crash")
+        failed = [ev for ev in feed["events"] if ev["event_type"] == "run.failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["organization_id"], "org_acme")
+        self.assertEqual(failed[0]["workflow_id"], "wf_daily")
+        self.assertEqual(failed[0]["workflow_version"], 4)
+        self.assertEqual(failed[0]["actor"]["delegator_user_id"], "u_mai")
+        self.assertEqual(failed[0]["error"]["code"], "interrupted_by_restart")
+
+        self.r3_adapter.terminalize_execution.assert_awaited_once()
+        _, kwargs = self.r3_adapter.terminalize_execution.await_args
+        self.assertEqual(kwargs["status"], "failed")
+
+    async def test_invalid_queued_team_run_emits_terminal_event_and_terminalizes_binding(self):
+        exec_ctx = self._execution_context()
+        # Omit result_review / org_result_review_required to trigger 422 review_policy_missing.
+        invalid_ctx = {
+            k: v
+            for k, v in exec_ctx.items()
+            if k not in {"result_review", "org_result_review_required"}
+        }
+        self._enqueue_team_run("run_invalid_policy", invalid_ctx)
+        self.teams._run_contexts.clear()
+
+        row = self.capacity.store.pending()[0]
+        await self.capacity._tick_team(row, teams=self.teams)
+
+        final = self.repository.get_team_run(self.team["id"], "run_invalid_policy")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["error"], "review_policy_missing")
+
+        feed = self.teams.execution_events.list_events(run_id="run_invalid_policy")
+        failed = [ev for ev in feed["events"] if ev["event_type"] == "run.failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["organization_id"], "org_acme")
+        self.assertEqual(failed[0]["workflow_id"], "wf_daily")
+        self.assertEqual(failed[0]["actor"]["delegator_user_id"], "u_mai")
+        self.assertEqual(failed[0]["error"]["code"], "review_policy_missing")
+
+        self.r3_adapter.terminalize_execution.assert_awaited_once()
+        _, kwargs = self.r3_adapter.terminalize_execution.await_args
+        self.assertEqual(kwargs["status"], "failed")
+
+    async def test_interrupted_running_stale_team_run_preserves_identity_and_terminalizes_binding(
+        self,
+    ):
+        exec_ctx = self._execution_context()
+        self._enqueue_team_run("run_stale_running", exec_ctx)
+        self.capacity.store.update("run_stale_running", "running", self.offer)
+        self.teams._run_contexts.clear()
+        self.teams._active.clear()
+
+        row = self.capacity.store.pending()[0]
+        await self.capacity._tick_team(row, teams=self.teams)
+
+        final = self.repository.get_team_run(self.team["id"], "run_stale_running")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["error"], "interrupted_by_restart")
+
+        feed = self.teams.execution_events.list_events(run_id="run_stale_running")
+        failed = [ev for ev in feed["events"] if ev["event_type"] == "run.failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["organization_id"], "org_acme")
+        self.assertEqual(failed[0]["workflow_id"], "wf_daily")
+        self.assertEqual(failed[0]["actor"]["delegator_user_id"], "u_mai")
+
+        self.r3_adapter.terminalize_execution.assert_awaited_once()
+        _, kwargs = self.r3_adapter.terminalize_execution.await_args
+        self.assertEqual(kwargs["status"], "failed")

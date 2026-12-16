@@ -29,12 +29,11 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import plugin_registration_policy
-from .control_mcp import is_control_proxy, organization_platform_servers, proxy_url
+from .control_mcp import is_control_proxy, platform_servers, proxy_url
 from .extension_policy import (
     MANAGED_MCP_KEY,
     PLUGIN_ID,
     REQUIRED_PLUGINS,
-    atomic_json,
     fail,
     load_state,
     normalize_plugin_bytecode,
@@ -1232,7 +1231,9 @@ def _is_mcp_enabled(entry: Any) -> bool:
 
 def _effective_mcp_parts(
     profile: Path,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    *,
+    personal_brain: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], str]:
     """Compute the single authoritative runnable MCP server sets for ``profile``."""
     config = read_config(profile)
     state = load_state(profile)
@@ -1283,8 +1284,7 @@ def _effective_mcp_parts(
             value == "" or "${" in str(value) for value in (server.get("headers") or {}).values()
         ):
             plugin_servers.pop(engine_name, None)
-    # Organization workspaces run XNO-hosted servers without a catalog install.
-    platform = organization_platform_servers()
+    platform = platform_servers(personal_brain=personal_brain)
     generation = str(state.get("profile_generation") or "")
     return servers, custom, plugin_servers, platform, generation
 
@@ -1368,14 +1368,16 @@ def install_worker_mcp_policy(grant: str = "") -> None:
     mcp_startup._has_configured_mcp_servers = lambda: True
 
 
-def refresh_profile_mcp(profile: Path) -> None:
+def refresh_profile_mcp(profile: Path, *, personal_brain: bool = False) -> None:
     """Reconcile this profile's MCP connections before constructing an agent.
 
     Catalog servers, the profile's own ``mcp_servers`` and MCP servers of
     enabled portable plugins all run through the profile-scoped adapter, so
     native turns never share MCP registrations across profiles.
     """
-    servers, custom, plugin_servers, platform, generation = _effective_mcp_parts(profile)
+    servers, custom, plugin_servers, platform, generation = _effective_mcp_parts(
+        profile, personal_brain=personal_brain
+    )
     if not servers and not custom and not plugin_servers and not platform and not generation:
         return
     from .managed_mcp import ensure_profile_generation, sync_profile_mcp

@@ -139,7 +139,11 @@ class RunAgentKeepsToolSurfaceTests(unittest.IsolatedAsyncioTestCase):
             with patch("gateway.platforms.api_server.APIServerAdapter", FakeSessionAdapter):
                 prepared = manager._prepare_chat_command(
                     "analyst",
-                    {"message": "hi", "conversation_id": conversation["conversation"]["id"]},
+                    {
+                        "message": "hi",
+                        "model": "cx/test",
+                        "conversation_id": conversation["conversation"]["id"],
+                    },
                     require_conversation=True,
                 )
                 await manager._run_session_agent(

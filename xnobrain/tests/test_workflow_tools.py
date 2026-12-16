@@ -189,11 +189,7 @@ class TestWorkflowTools(unittest.TestCase):
 
     def test_brain_skill_documents_workflow_and_kanban_targets(self) -> None:
         skill_path = (
-            Path(__file__).resolve().parents[1]
-            / "assets"
-            / "skills"
-            / "brain-control"
-            / "SKILL.md"
+            Path(__file__).resolve().parents[1] / "assets" / "skills" / "brain-control" / "SKILL.md"
         )
         content = skill_path.read_text(encoding="utf-8")
         for token in (
@@ -203,6 +199,113 @@ class TestWorkflowTools(unittest.TestCase):
             "xnobrain-brain-tasks",
         ):
             self.assertIn(token, content)
+
+
+class TestWorkflowCatalog(unittest.TestCase):
+    def test_signed_scope_only_for_personal_chat(self):
+        from unittest.mock import patch
+
+        from xnobrain import trusted_context as tc
+
+        headers = {
+            tc.TRUSTED_SUBJECT_HEADER: "me",
+            tc.TRUSTED_TENANT_HEADER: "tenant",
+            "x-xnobrain-workflow-org": "org1",
+        }
+        req = SimpleNamespace(
+            headers=headers, url=SimpleNamespace(path="/sessions/c/runs", query=""), method="POST"
+        )
+        with patch.dict("os.environ", RUNTIME_INTERNAL_SERVICE_TOKEN="test"):
+            self.assertFalse(tc.from_request(req).workflow_catalog_org)
+            headers[tc.TRUSTED_SIGNATURE_HEADER] = tc.principal_signature(
+                "test", "me", "tenant", ""
+            )
+            self.assertEqual(tc.from_request(req).workflow_catalog_org, "org1")
+            req.method = "GET"
+            self.assertFalse(tc.from_request(req).workflow_catalog_org)
+
+    def test_discovery_fetches_without_hermes_tool_search(self):
+        from unittest.mock import patch
+
+        prompt = workflow_tools.discovery_prompt
+        with patch.object(workflow_tools, "_organization_page") as page:
+            page.return_value = {
+                "organization_status": "ok",
+                "organization_workflows": [{"name": "Báo cáo sáng", "status": "returned"}],
+                "next_cursor": "",
+            }
+            prompt("missing", "Quy trình")
+            with workflow_tools.bind_run(
+                _FakeWorkflowPlatform(), BRAIN_AGENT_ID, "chat", organization="org1"
+            ):
+                prompt("chat", "Xin chào")
+                page.assert_not_called()
+                result = prompt("chat", "Lấy được những quy trình trong giao việc không?")
+                self.assertIn("Báo cáo sáng", result)
+                self.assertIn("returned", result)
+                self.assertEqual(page.call_args.args[0], "org1")
+                page.return_value = {"organization_status": "unavailable"}
+                self.assertIn("lookup failed", prompt("chat", "liệt kê workflow"))
+                self.assertNotIn("Báo cáo sáng", prompt("chat", "quy trinh"))
+
+    def test_session_search_and_unavailable(self):
+        from unittest.mock import patch
+
+        import httpx
+
+        platform = _FakeWorkflowPlatform()
+        platform.create_team({"name": "Bản tin cá nhân"})
+        platform.create_team({"name": "Bản tin ẩn", "description": "[xnobrain:v2-frozen:hidden]"})
+
+        def call(**args):
+            return json.loads(
+                workflow_tools.call("xnobrain_workflow_list", args, session_id="scope")
+            )
+
+        with (
+            patch.dict(
+                "os.environ",
+                RUNTIME_INTERNAL_SERVICE_TOKEN="secret",
+                RUNTIME_CONTROL_URL="http://control",
+                RUNTIME_WORKSPACE_ID="ws",
+            ),
+            patch.object(httpx, "get") as get,
+        ):
+            with workflow_tools.bind_run(platform, BRAIN_AGENT_ID, "scope", organization="org1"):
+                get.return_value.json.return_value = {
+                    "success": True,
+                    "data": {
+                        "items": [
+                            {
+                                "id": "wf1",
+                                "name": "Bản tin sáng",
+                                "status": "active",
+                                "draft": "private",
+                            }
+                        ],
+                        "next_cursor": "page2",
+                    },
+                }
+                page = call(query="bản tin")["data"]
+                self.assertEqual(len(page["workflows"]), 1)
+                self.assertEqual(page["organization_status"], "ok")
+                self.assertEqual(page["organization_workflows"][0]["name"], "Bản tin sáng")
+                self.assertNotIn("private", str(page))
+                self.assertEqual(page["next_cursor"], "page2")
+                self.assertTrue(
+                    get.call_args.args[0].endswith("/organizations/org1/brain/workflows")
+                )
+                self.assertEqual(get.call_args.kwargs["headers"]["X-XNOBrain-Workspace-ID"], "ws")
+                self.assertFalse(call(organization_id="org2")["success"])
+                get.side_effect = httpx.ReadTimeout("secret")
+                partial = call(cursor="page2")["data"]
+                self.assertEqual(get.call_args.kwargs["params"]["cursor"], "page2")
+                self.assertEqual(partial["organization_status"], "unavailable")
+                self.assertNotIn("secret", str(partial))
+                self.assertEqual(len(partial["workflows"]), 1)
+            with workflow_tools.bind_run(platform, BRAIN_AGENT_ID, "scope"):
+                self.assertEqual(call()["data"]["organization_status"], "not_scoped")
+            self.assertEqual(get.call_count, 2)
 
 
 if __name__ == "__main__":

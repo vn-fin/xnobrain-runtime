@@ -7,7 +7,7 @@ import logging
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from opentelemetry import trace
 
@@ -113,7 +113,7 @@ class RunAdmissionService:
         capacity = {
             "state": "waiting",
             "reason_code": reason or "capacity_recovering",
-            "queued_at": old.get("queued_at") or datetime.now(timezone.utc).isoformat(),
+            "queued_at": old.get("queued_at") or datetime.now(UTC).isoformat(),
             "retry_after_ms": 5000,
         }
         if old != capacity:
@@ -311,18 +311,15 @@ class RunAdmissionService:
             )
         if kind == "kanban":
             from ..integrations import kanban as kb_adapter
+            from ..integrations.kanban_admission import admission_key
 
-            _, board, task_id, run_id, status = key.split(":", 4)
+            _, board, task_id, _, _ = key.split(":", 4)
             kb = self.platform.kanban._ready()
             if not kb.board_exists(board):
                 return False
             with kb_adapter.connection(board) as connection:
                 task = kb.get_task(connection, task_id)
-                return (
-                    task is not None
-                    and str(task.current_run_id) == run_id
-                    and str(task.status) == status
-                )
+                return task is not None and admission_key(connection, board, task_id, task) == key
         return True
 
     @independent_dispatch
@@ -634,11 +631,12 @@ class RunAdmissionService:
         repository=None,
         organization_id=None,
         personal_execution=False,
+        execution_context=None,
     ):
         capacity = {
             "state": "waiting",
             "reason_code": "capacity_recovering",
-            "queued_at": datetime.now(timezone.utc).isoformat(),
+            "queued_at": datetime.now(UTC).isoformat(),
             "retry_after_ms": 5000,
         }
         record = {**record, "capacity": capacity}
@@ -647,6 +645,17 @@ class RunAdmissionService:
             payload["organization_id"] = organization_id
         if personal_execution:
             payload["personal_execution"] = True
+        if isinstance(execution_context, dict):
+            persisted_ctx = {
+                k: v
+                for k, v in execution_context.items()
+                if k != "read_grant"
+                and (
+                    not k.startswith("_")
+                    or k in {"_require_result_review", "_has_external_actions"}
+                )
+            }
+            payload["execution_context"] = persisted_ctx
         self.store.enqueue(
             {
                 "id": record["id"],
@@ -659,6 +668,359 @@ class RunAdmissionService:
         self.store.update(record["id"], "waiting", {})
         return record
 
+    @staticmethod
+    def _resolved_team_context(teams, row, record):
+        run_id = str(record.get("id") or row["id"])
+        resolved = {}
+        exec_events = getattr(teams, "execution_events", None)
+        if exec_events is not None and callable(getattr(exec_events, "get_run_state", None)):
+            state = exec_events.get_run_state(run_id)
+            if isinstance(state, dict):
+                resolved.update(state)
+        persisted = row["payload"].get("execution_context")
+        if isinstance(persisted, dict):
+            for key, value in persisted.items():
+                if value is not None or key not in resolved:
+                    resolved[key] = value
+        run_contexts = getattr(teams, "_run_contexts", None)
+        if isinstance(run_contexts, dict):
+            existing = run_contexts.get(run_id)
+            if isinstance(existing, dict):
+                for key, value in existing.items():
+                    if value is not None or key not in resolved:
+                        resolved[key] = value
+        return resolved
+
+    @staticmethod
+    def _is_scheduled_workflow_context(ctx):
+        if not isinstance(ctx, dict) or not ctx:
+            return False
+        run_kind = str(ctx.get("run_kind") or "").strip().lower()
+        trigger = str(ctx.get("trigger") or "").strip().lower()
+        execution_kind = str(ctx.get("execution_kind") or "").strip().lower()
+        if (
+            run_kind in {"schedule", "scheduled", "workflow_run_schedule"}
+            or trigger in {"schedule", "scheduled", "workflow_run_schedule"}
+            or execution_kind == "workflow_run_schedule"
+        ):
+            return True
+        return bool(str(ctx.get("schedule_task_id") or ctx.get("schedule_id") or "").strip())
+
+    async def _reauthorize_scheduled_team_run(self, record, ctx):
+        from .scheduled_workflow_execution import (
+            ControlWorkflowScheduleVerifier,
+            ScheduleFireDecision,
+            schedule_binding_from_context,
+        )
+
+        schedule_task_id, binding = schedule_binding_from_context(
+            ctx,
+            fallback_runtime_team_id=str(record.get("team_id") or ""),
+        )
+        scheduled_workflows = getattr(self.platform, "scheduled_workflows", None)
+        if scheduled_workflows is not None:
+            authorize_fn = getattr(scheduled_workflows, "authorize_queued_run", None)
+            if callable(authorize_fn):
+                return await authorize_fn(schedule_task_id=schedule_task_id, binding=binding)
+            fallback_fn = getattr(scheduled_workflows, "_authorize_schedule_fire", None)
+            if callable(fallback_fn):
+                return await fallback_fn(
+                    schedule_task_id=schedule_task_id,
+                    validated_binding=binding,
+                )
+        verifier = ControlWorkflowScheduleVerifier()
+        if verifier.is_managed_env():
+            return await verifier.authorize_fire(
+                schedule_task_id=schedule_task_id,
+                binding=binding,
+            )
+        return ScheduleFireDecision(allowed=True)
+
+    @staticmethod
+    async def _terminalize_team_binding(teams, record, ctx, *, status):
+        if record.get("mode") == "test" or not isinstance(ctx, dict) or not ctx:
+            return
+        r3_adapter = getattr(teams, "r3_adapter", None)
+        if r3_adapter is None:
+            return
+        from ..integrations.workflow_r3_adapter import has_project_document_scope
+        from .team_runs import should_terminalize_team_binding
+
+        if not has_project_document_scope(ctx):
+            return
+        if not should_terminalize_team_binding(record, ctx):
+            return
+        resolved_ctx = dict(ctx)
+        acknowledged_binding = str(record.get("binding_id") or "").strip()
+        if acknowledged_binding:
+            resolved_ctx["binding_id"] = acknowledged_binding
+            resolved_ctx["delegation_id"] = acknowledged_binding
+            nested = resolved_ctx.get("document_access_context")
+            if isinstance(nested, dict):
+                updated_nested = dict(nested)
+                updated_nested["binding_id"] = acknowledged_binding
+                updated_nested["delegation_id"] = acknowledged_binding
+                resolved_ctx["document_access_context"] = updated_nested
+        try:
+            steps = record.get("steps") or []
+            agent_id = str(
+                (steps[0].get("agent_id") if steps and isinstance(steps[0], dict) else None)
+                or record.get("orchestrator_id")
+                or "brain"
+            )
+            term_ctx = r3_adapter.build_context(
+                resolved_ctx,
+                run_id=str(record["id"]),
+                step_id="finalize",
+                agent_id=agent_id,
+                attempt=int(resolved_ctx.get("attempt") or 1),
+            )
+            if term_ctx is not None:
+                await r3_adapter.terminalize_execution(term_ctx, status=status)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _terminal_event_revision(teams, record, state=None):
+        current_rev = int(state.get("revision") or 0) if isinstance(state, dict) else 0
+        if state is None:
+            exec_events = getattr(teams, "execution_events", None)
+            get_state = getattr(exec_events, "get_run_state", None)
+            if callable(get_state):
+                loaded = get_state(str(record["id"]))
+                if isinstance(loaded, dict):
+                    current_rev = int(loaded.get("revision") or 0)
+        return max(int(record.get("revision") or 0), current_rev)
+
+    @classmethod
+    def _emit_team_terminal_event(
+        cls, teams, record, ctx, *, status, error_code=None, revision=None
+    ):
+        exec_events = getattr(teams, "execution_events", None)
+        if exec_events is None or not callable(getattr(exec_events, "emit_event", None)):
+            return
+        run_id = str(record["id"])
+        norm_status = str(status or "failed").strip().lower()
+        is_canceled = norm_status in {"cancelled", "canceled"}
+        is_completed = norm_status == "completed"
+        if is_completed:
+            event_type = "run.completed"
+            canon_status = "completed"
+        elif is_canceled:
+            event_type = "run.canceled"
+            canon_status = "canceled"
+        else:
+            event_type = "run.failed"
+            canon_status = "failed"
+        timestamps = {
+            "created_at": record.get("created_at"),
+            "started_at": record.get("started_at"),
+            "completed_at": record.get("completed_at"),
+        }
+        if is_canceled:
+            timestamps["canceled_at"] = record.get("ended_at")
+        elif not is_completed:
+            timestamps["failed_at"] = record.get("ended_at")
+        resolved_revision = (
+            int(revision) if revision is not None else cls._terminal_event_revision(teams, record)
+        )
+        kwargs = {
+            "run_id": run_id,
+            "source": "team_run",
+            "event_type": event_type,
+            "status": canon_status,
+            "error_code": None if is_completed else error_code,
+            "timestamps": timestamps,
+            "context": ctx or None,
+            "revision": resolved_revision,
+        }
+        exec_events.emit_event(**kwargs)
+
+    @classmethod
+    def _repair_team_terminal_execution_state(cls, teams, row, record, ctx):
+        """Idempotently repair stale non-terminal R2 execution state on restart recovery.
+
+        If Runtime crashed after persisting terminal team-run record state but
+        before emitting the matching terminal execution event, durable run state
+        and lineage remain stuck in an unfinished execution state and block
+        subsequent retries.
+        """
+        exec_events = getattr(teams, "execution_events", None)
+        if exec_events is None or not callable(getattr(exec_events, "emit_event", None)):
+            return
+        run_id = str(record["id"])
+        get_state = getattr(exec_events, "get_run_state", None)
+        state = get_state(run_id) if callable(get_state) else None
+        unfinished_statuses = {"pending", "queued", "scheduled", "running", "retrying"}
+        if isinstance(state, dict):
+            state_status = str(state.get("status") or "").strip().lower()
+            # Both events set awaiting_review. Only resume the interrupted pair.
+            if (
+                state_status == "awaiting_review"
+                and state.get("last_event_type") == "delivery.blocked"
+                and state.get("delivery_status") == "blocked"
+                and record.get("status") == "completed"
+            ):
+                teams._emit_run_event(
+                    record,
+                    event_type="run.awaiting_review",
+                    status="awaiting_review",
+                    delivery_status="blocked",
+                    content_digest=state.get("content_digest"),
+                )
+            if state_status not in unfinished_statuses:
+                return
+        elif not ctx:
+            return
+        record_status = str(record.get("status") or "failed").strip().lower()
+        target_rev = cls._terminal_event_revision(teams, record, state)
+        if record_status == "completed":
+            finalize_r2 = getattr(teams, "_finalize_r2_outcome", None)
+            if callable(finalize_r2):
+                run_contexts = getattr(teams, "_run_contexts", None)
+                existing_ctx = run_contexts.get(run_id) if isinstance(run_contexts, dict) else None
+                has_live_policy = isinstance(existing_ctx, dict) and (
+                    "_require_result_review" in existing_ctx
+                )
+                restore_policy = getattr(teams, "restore_queued_execution_policy", None)
+                payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                if not has_live_policy:
+                    if (
+                        callable(restore_policy)
+                        and payload.get("team") is not None
+                        and payload.get("workflow") is not None
+                    ):
+                        try:
+                            existing_ctx = restore_policy(
+                                record,
+                                payload["team"],
+                                payload["workflow"],
+                                ctx or payload.get("execution_context"),
+                            )
+                            has_live_policy = True
+                        except Exception as error:
+                            error_code = (
+                                str(getattr(error, "code", None) or "").strip()
+                                or "review_policy_missing"
+                            )
+                            cls._emit_team_terminal_event(
+                                teams,
+                                record,
+                                ctx,
+                                status="failed",
+                                error_code=error_code,
+                                revision=target_rev,
+                            )
+                            return
+                    elif isinstance(run_contexts, dict) and ctx:
+                        existing_ctx = dict(ctx)
+                        run_contexts[run_id] = existing_ctx
+
+                intent = (
+                    state.get("completion_review_intent")
+                    if isinstance(state, dict)
+                    and isinstance(state.get("completion_review_intent"), dict)
+                    else None
+                )
+                persisted_pending = (
+                    list(state.get("pending_actions") or [])
+                    if isinstance(state, dict) and isinstance(state.get("pending_actions"), list)
+                    else []
+                )
+                is_test_run = record.get("mode") == "test"
+                require_review = bool(
+                    (isinstance(existing_ctx, dict) and existing_ctx.get("_require_result_review"))
+                    or (isinstance(intent, dict) and intent.get("require_result_review"))
+                    or (
+                        isinstance(state, dict)
+                        and (
+                            str(state.get("result_review") or "").strip().lower() == "required"
+                            or bool(state.get("org_result_review_required", False))
+                        )
+                    )
+                )
+                if not is_test_run:
+                    if not has_live_policy and not (
+                        isinstance(intent, dict) and intent.get("prepared") is True
+                    ):
+                        cls._emit_team_terminal_event(
+                            teams,
+                            record,
+                            ctx,
+                            status="failed",
+                            error_code="review_policy_missing",
+                            revision=target_rev,
+                        )
+                        return
+                    if isinstance(intent, dict) and intent.get("prepared") is True:
+                        if (
+                            require_review
+                            and intent.get("has_blocked_actions")
+                            and not persisted_pending
+                        ):
+                            cls._emit_team_terminal_event(
+                                teams,
+                                record,
+                                ctx,
+                                status="failed",
+                                error_code="review_intent_missing",
+                                revision=target_rev,
+                            )
+                            return
+                    elif require_review and not persisted_pending:
+                        cls._emit_team_terminal_event(
+                            teams,
+                            record,
+                            ctx,
+                            status="failed",
+                            error_code="review_intent_missing",
+                            revision=target_rev,
+                        )
+                        return
+                finalize_r2(
+                    record,
+                    output_text=str(record.get("orchestrator_summary") or ""),
+                    is_test_run=is_test_run,
+                )
+                return
+            cls._emit_team_terminal_event(
+                teams, record, ctx, status="completed", revision=target_rev
+            )
+            return
+        if record_status in {"cancelled", "canceled"}:
+            error_code = str(record.get("error") or "cancelled").strip() or "cancelled"
+            cls._emit_team_terminal_event(
+                teams,
+                record,
+                ctx,
+                status="cancelled",
+                error_code=error_code,
+                revision=target_rev,
+            )
+            return
+        error_code = (
+            str(record.get("error") or "interrupted_by_restart").strip() or "interrupted_by_restart"
+        )
+        cls._emit_team_terminal_event(
+            teams,
+            record,
+            ctx,
+            status="failed",
+            error_code=error_code,
+            revision=target_rev,
+        )
+
+    async def _finalize_team_run(self, teams, row, record, status, *, error_code):
+        ctx = self._resolved_team_context(teams, row, record)
+        run_contexts = getattr(teams, "_run_contexts", None)
+        if ctx and isinstance(run_contexts, dict):
+            run_contexts[str(record["id"])] = ctx
+        await teams._finalize(record, status, error=error_code)
+        target_rev = self._terminal_event_revision(teams, record)
+        self._emit_team_terminal_event(
+            teams, record, ctx, status=status, error_code=error_code, revision=target_rev
+        )
+
     @independent_dispatch
     async def _tick_team(self, row, *, teams=None):
         teams = teams or self.platform.team_runs
@@ -670,10 +1032,22 @@ class RunAdmissionService:
             if row["state"] == "prepared":
                 files.put_team_run(row["payload"]["_record"])
                 return
+            fallback_record = row["payload"].get("_record") or {
+                "id": row["id"],
+                "team_id": row["conversation"],
+                "orchestrator_id": row["agent"],
+            }
+            ctx = self._resolved_team_context(teams, row, fallback_record)
+            await self._terminalize_team_binding(teams, fallback_record, ctx, status="cancelled")
             await self._cancel_receipt(row)
             self.store.remove(row["id"])
             return
         if record["status"] not in {"pending", "running"}:
+            ctx = self._resolved_team_context(teams, row, record)
+            self._repair_team_terminal_execution_state(teams, row, record, ctx)
+            await self._terminalize_team_binding(
+                teams, record, ctx, status=str(record.get("status") or "failed")
+            )
             if admission:
                 await self.client.receipt(
                     admission, "finished" if row["state"] == "running" else "cancelled"
@@ -684,12 +1058,42 @@ class RunAdmissionService:
             return
         if row["state"] == "running":
             await self.client.receipt(admission, "running")
-            teams._heal_if_stale(record)
+            ctx = self._resolved_team_context(teams, row, record)
+            run_contexts = getattr(teams, "_run_contexts", None)
+            if ctx and isinstance(run_contexts, dict):
+                run_contexts.setdefault(str(record["id"]), ctx)
+            exec_events = getattr(teams, "execution_events", None)
+            if (
+                ctx
+                and exec_events is not None
+                and callable(getattr(exec_events, "get_run_state", None))
+                and callable(getattr(exec_events, "register_run", None))
+                and exec_events.get_run_state(str(record["id"])) is None
+            ):
+                exec_events.register_run(
+                    run_id=str(record["id"]),
+                    team_id=str(record.get("team_id") or row["conversation"]),
+                    context=ctx,
+                    workflow_steps=list(row["payload"].get("workflow") or []),
+                    status=str(record.get("status") or "running"),
+                    created_at=record.get("created_at"),
+                )
+            before_status = record.get("status")
+            healed = teams._heal_if_stale(record)
+            if before_status in {"pending", "running"} and healed.get("status") not in {
+                "pending",
+                "running",
+            }:
+                await self._terminalize_team_binding(
+                    teams, healed, ctx, status=str(healed.get("status") or "failed")
+                )
             return
         if row["state"] == "starting":
             if self.store.team_active(row["id"]):
                 return
-            await teams._finalize(record, "failed", error="interrupted_by_restart")
+            await self._finalize_team_run(
+                teams, row, record, "failed", error_code="interrupted_by_restart"
+            )
             return
         executor_fence = None
         try:
@@ -704,7 +1108,9 @@ class RunAdmissionService:
                 return
             self.store.update(row["id"], "waiting", admission)
             if admission["state"] in {"cancelled", "finished", "rejected"}:
-                await teams._finalize(record, "cancelled", error="capacity_no_longer_eligible")
+                await self._finalize_team_run(
+                    teams, row, record, "cancelled", error_code="capacity_no_longer_eligible"
+                )
                 return
             if admission["state"] != "offered":
                 reason = admission.get("reason_code") or "capacity_recovering"
@@ -715,9 +1121,47 @@ class RunAdmissionService:
             self.platform.runtime_updates.require_dispatch()
             team = teams.platform.get_team(record["team_id"])
             if not team.get("enabled", True) or team != row["payload"]["team"]:
-                await teams._finalize(record, "cancelled", error="team_changed_while_waiting")
+                await self._finalize_team_run(
+                    teams, row, record, "cancelled", error_code="team_changed_while_waiting"
+                )
                 return
             workflow = row["payload"]["workflow"]
+            restored_ctx = None
+            restore_policy = getattr(teams, "restore_queued_execution_policy", None)
+            if callable(restore_policy):
+                restored_ctx = restore_policy(
+                    record,
+                    team,
+                    workflow,
+                    row["payload"].get("execution_context"),
+                )
+            resolved_ctx = (
+                restored_ctx
+                if isinstance(restored_ctx, dict)
+                else self._resolved_team_context(teams, row, record)
+            )
+            if self._is_scheduled_workflow_context(resolved_ctx):
+                decision = await self._reauthorize_scheduled_team_run(record, resolved_ctx)
+                if not decision.allowed:
+                    error_code = decision.deny_code or "workflow_schedule_denied"
+                    if decision.transient:
+                        if record["capacity"]["reason_code"] != error_code:
+                            record["capacity"]["reason_code"] = error_code
+                            await teams._persist(record)
+                        return
+                    await self._finalize_team_run(
+                        teams, row, record, "failed", error_code=error_code
+                    )
+                    return
+                if decision.org_result_review_required is True and not resolved_ctx.get(
+                    "org_result_review_required"
+                ):
+                    tightened_ctx = {**resolved_ctx, "org_result_review_required": True}
+                    run_contexts = getattr(teams, "_run_contexts", None)
+                    if isinstance(run_contexts, dict):
+                        run_contexts.pop(str(record["id"]), None)
+                    if callable(restore_policy):
+                        restore_policy(record, team, workflow, tightened_ctx)
             await teams._require_execution_budgets(team, workflow)
             from ..repositories.runtime_update_gate import WorkspaceActivity
 
@@ -749,7 +1193,7 @@ class RunAdmissionService:
                 entry.task.add_done_callback(lambda _task: teams._deregister(row["id"]))
         except (ServiceError, StoreError) as error:
             if error.status in {401, 403, 404, 422, 429}:
-                await teams._finalize(record, "failed", error=error.code)
+                await self._finalize_team_run(teams, row, record, "failed", error_code=error.code)
             else:
                 record["capacity"]["reason_code"] = error.code
                 await teams._persist(record)

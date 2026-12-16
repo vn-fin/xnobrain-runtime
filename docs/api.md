@@ -2693,8 +2693,9 @@ for helper limits, scoped accelerated tests, evidence and rollout restrictions.
 Managed interactive runs may receive the private `X-XNOBrain-Data-Grant`
 header from Control after authentication. It is a session/run-scoped XNO data
 capability, never the login JWT. Runtime keeps it outside model arguments and
-persistent run/queue records. The `xno_data` tool accepts `sql` and optional
-`limit` (1–1000) and calls Control's private data facade. See the coordinated
+persistent run/queue records. The conversation runner uses authorized MCP
+servers for XNO Data and no longer exposes the legacy `xno_data` SQL tool.
+Runtime still releases legacy grants at run cleanup. See the coordinated
 [XNO data contract](../../docs/features/xno-data-default-skills.md).
 
 ## Organization workspace agent snapshots
@@ -3114,3 +3115,18 @@ internal `/execute` endpoint and legacy resource reads use `/read`;
 `kiotviet_write` is unavailable unless the installed package declares it. An
 uncertain write returns `provider_write_outcome_unknown` for read-back
 reconciliation.
+
+### Market briefing validation
+
+Workflow execution with both market index and foreign trading grants records
+`market_briefing_required` and `target_session_date` in execution state.
+The default is the latest closed trading session. Retry inherits the requirement
+even when its remaining steps have fewer grants. The final synthesis must provide
+the 14 indicator values. Runtime checks the actual claims against dated, authorized
+MCP evidence. It never fills missing claims from the source.
+
+Test snapshots include `briefing_validation` with status, blocking reasons,
+indicator count, target session and evidence metadata. A completed test can
+still be blocked for review. A blocked official execution fails before delivery
+preparation with `briefing_validation_not_verified`. An unavailable news source
+does not count as a successful query returning no news.

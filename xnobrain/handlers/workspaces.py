@@ -1,7 +1,6 @@
 """Workspace upload, download, and document preview HTTP handlers."""
 
 import asyncio
-from typing import Any
 from urllib.parse import quote
 
 from fastapi import Request
@@ -13,6 +12,24 @@ from ..services.workspace_upload import WORKSPACE_UPLOAD_CHUNK_BYTES
 
 
 class WorkspaceHandlers:
+    async def kanban_attachment(self, request: Request) -> Response:
+        params = request.path_params
+        try:
+            path = await asyncio.to_thread(
+                self.service.kanban.attachment_file,
+                params["board_slug"],
+                params["task_id"],
+                params["attachment_id"],
+            )
+            return FileResponse(
+                path,
+                media_type="application/octet-stream",
+                filename=path.name,
+                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        except EXPECTED_ERRORS as error:
+            return self.failure(error)
+
     async def workspace_upload(self, request: Request) -> Response:
         try:
             form = await request.form()

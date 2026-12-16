@@ -514,3 +514,78 @@ class AgentMakerAutoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sessions), 6)
         self.assertEqual(len({item["title"] for item in sessions}), 6)
         self.assertEqual(len(list(self.profiles.glob("agent-*"))), 1)
+
+    async def test_agent_maker_build_writes_owner_marker_and_allows_org_snapshot_export(self):
+        import tempfile
+        from pathlib import Path
+
+        from xnobrain.repositories.base import StoreError
+
+        trusted = TrustedRequestContext(
+            "user:kim", tenant_id="personal-kim", organization_id="org-1"
+        )
+        session = self.service.create_conversation("big-brother", {}, trusted)["id"]
+        run = {
+            "id": "run_" + "b" * 32,
+            "agent_id": "big-brother",
+            "conversation_id": session,
+            "status": "running",
+            "actor_user_id": trusted.subject,
+            "actor_tenant_id": trusted.tenant_id,
+            "ownership_context": self.service._personal_context(),
+        }
+        self.service.repository.put_conversation_run(run)
+
+        with bind_run(self.service.agent_maker, "big-brother", session, run["id"], trusted):
+            spec = self.spec()
+            spec["model_slot"]["alias"] = "cc/claude-sonnet-5-5"
+            spec.pop("acceptance")
+            prepared = await self.dispatch(
+                "agent_maker_prepare",
+                {
+                    "intent": "Create snapshot-exportable researcher",
+                    "blueprint": spec,
+                    "idempotency_key": "snap-owner-check",
+                },
+                session,
+            )
+            self.assertTrue(prepared["success"], prepared)
+            built = await self.dispatch(
+                "agent_maker_build",
+                self.build_request(prepared["data"], key="build-snap-owner"),
+                session,
+            )
+            self.assertTrue(built["success"], built)
+
+        profile_id = built["data"]["target_profile_id"]
+        marker = self.profiles / profile_id / ".community-profile-owner.json"
+        self.assertTrue(marker.is_file(), "activate_agent_blueprint must write owner marker")
+        self.assertEqual(
+            json.loads(marker.read_text(encoding="utf-8")),
+            {"subject": "user:kim", "tenant_id": "personal-kim", "organization_id": "org-1"},
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = Path(tmpdir) / "bundle.zip"
+            exported = self.service.portability.export_shareable(
+                profile_id,
+                zip_path,
+                owner=TrustedRequestContext(
+                    "user:kim", tenant_id="personal-kim", organization_id=""
+                ),
+                organization=True,
+            )
+            self.assertTrue(zip_path.is_file())
+            self.assertEqual(exported["format_version"], "organization-agent-v1")
+            self.assertGreater(exported["size"], 0)
+
+            with self.assertRaises(StoreError) as denied:
+                self.service.portability.export_shareable(
+                    profile_id,
+                    Path(tmpdir) / "denied.zip",
+                    owner=TrustedRequestContext(
+                        "user:other", tenant_id="personal-other", organization_id=""
+                    ),
+                    organization=True,
+                )
+            self.assertEqual(denied.exception.status, 403)

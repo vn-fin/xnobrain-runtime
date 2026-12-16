@@ -818,3 +818,13 @@ server in memory when both XNO Data and XNO MCP are enabled and the turn
 has a Control MCP grant. Other personal profiles, isolated rooms and
 channel turns do not inherit this automatic declaration. Explicit catalog
 installations retain precedence. Control authorizes each upstream call.
+
+### Brain workflow discovery
+
+`xnobrain_workflow_list` retains personal `workflows` and `available_agents`.
+For personal Brain chat from the dashboard it also queries Control for
+read-only `organization_workflows` using the session filter. Optional `query`
+matches names and `cursor` continues the organization list. A nonempty
+`next_cursor` indicates more results. Only `organization_status=ok` means
+Control verified that page. Neither `unavailable` nor `not_scoped` proves
+absence. Organization IDs are not editable personal team IDs.

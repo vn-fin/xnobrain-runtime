@@ -16,6 +16,22 @@ from xnobrain.integrations.conversation_credentials import (
 from xnobrain.integrations.llm_router_support import LLM_ROUTER_KEY_ENV
 
 
+class GatewayDispatchTests(unittest.TestCase):
+    def test_gateway_leaves_board_dispatch_to_runtime_before_bootstrap(self):
+        key = "HERMES_KANBAN_DISPATCH_IN_GATEWAY"
+        with (
+            mock.patch.dict(os.environ, {key: "1"}),
+            mock.patch.object(
+                gateway_cli, "sync_gateway_channel_credentials", side_effect=SystemExit
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            try:
+                gateway_cli.main()
+            finally:
+                self.assertEqual(os.environ[key], "0")
+
+
 class FakeAIAgent:
     def __init__(self, *args, **kwargs):
         self.init_kwargs = kwargs

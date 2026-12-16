@@ -170,6 +170,10 @@ def _endpoint(handlers: Any, route: Route):
 
         async def endpoint(request: Request) -> Response:
             return await handlers.workspace_upload_chunk(request)
+    elif route.special == "kanban_attachment":
+
+        async def endpoint(request: Request) -> Response:
+            return await handlers.kanban_attachment(request)
     elif route.special == "workspace_file":
 
         async def endpoint(request: Request) -> Response:
@@ -307,6 +311,7 @@ def setup_routes(app: Any, handlers: Any) -> None:
             "workspace_upload",
             "plugin_upload",
             "workspace_upload_chunk",
+            "kanban_attachment",
             "workspace_file",
             "workspace_preview",
             "workspace_workbook",

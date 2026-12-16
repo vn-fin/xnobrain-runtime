@@ -12,6 +12,19 @@ from .run_admission import managed
 _dispatch = ContextVar("capacity_kanban_dispatch", default=None)
 
 
+def admission_key(conn, board, task_id, task):
+    """A failed spawn consumes its grant even though Hermes clears current_run_id."""
+    run = task.current_run_id
+    if run is None and task.status == "ready" and getattr(task, "consecutive_failures", 0):
+        previous = conn.execute(
+            "SELECT id, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if previous and previous[1] == "spawn_failed":
+            run = f"after-spawn-{previous[0]}"
+    return f"kanban:{board}:{task_id}:{run}:{task.status}"
+
+
 def install(kb):
     for name in ("claim_task", "claim_review_task"):
         original = getattr(kb, name)
@@ -43,7 +56,7 @@ def install(kb):
                 task = kb.get_task(conn, task_id)
                 if task is None:
                     return None
-                key = f"kanban:{board}:{task_id}:{task.current_run_id}:{task.status}"
+                key = admission_key(conn, board, task_id, task)
                 gate = NativeAdmission(root, key, "kanban")
                 if not gate.poll():
                     return None

@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from .. import feature_flags
+from ..defaults import BRAIN_AGENT_ID
 
 CONNECTION_KEY = "xnobrain_connection_id"
 PLATFORM_KEY = "xnobrain_platform_id"
@@ -74,9 +75,27 @@ def platform_server(platform_id: str) -> dict[str, str]:
     return {"url": platform_url(platform_id), PLATFORM_KEY: platform_id}
 
 
-def organization_platform_servers() -> dict[str, dict[str, str]]:
-    """Return platform servers every organization workspace runs without an install."""
-    if os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip() != "organization":
+def personal_brain_mcp(prepared: dict[str, Any]) -> bool:
+    """Limit automatic XNO Data access to a signed personal Brain chat."""
+    principal = prepared.get("_agent_maker_principal")
+    return bool(
+        prepared.get("name") == BRAIN_AGENT_ID
+        and not prepared.get("_room_isolated")
+        and not prepared.get("_channel_host_authority")
+        and (prepared.get("ownership_context") or {}).get("owner_kind") == "personal"
+        and getattr(principal, "subject", "")
+        and not getattr(principal, "organization_id", "")
+        and prepared.get("_mcp_grant")
+        and feature_flags.enabled("XNO_DATA")
+    )
+
+
+def platform_servers(*, personal_brain: bool = False) -> dict[str, dict[str, str]]:
+    """Return optional platform declarations for this profile refresh."""
+    if (
+        not personal_brain
+        and os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip() != "organization"
+    ):
         return {}
     if not feature_flags.enabled(feature_flags.FEATURE_XNO_MCP) or not control_url():
         return {}

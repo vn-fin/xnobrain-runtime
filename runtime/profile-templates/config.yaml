@@ -1,6 +1,6 @@
 model:
   provider: custom:xnobrain
-  default: auto
+  default: default
 providers: {}
 platforms:
   api_server:

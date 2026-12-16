@@ -351,6 +351,50 @@ class ExtensionEngineTests(unittest.TestCase):
                 {},
             )
 
+    def test_personal_brain_mcp_is_scoped_to_signed_chat(self):
+        from xnobrain.integrations import control_mcp, managed_mcp
+
+        turn = {
+            "name": "big-brother",
+            "ownership_context": {"owner_kind": "personal"},
+            "_agent_maker_principal": SimpleNamespace(subject="member"),
+            "_mcp_grant": "synthetic",
+        }
+        env = {
+            "RUNTIME_CONTROL_URL": "http://control.internal",
+            "RUNTIME_WORKSPACE_OWNER_KIND": "user",
+            "FT_ENABLE_XNO_DATA": "true",
+            "FT_ENABLE_XNO_MCP": "true",
+        }
+        with patch.dict(os.environ, env), tempfile.TemporaryDirectory() as root:
+            profile = self.profile(root)
+            for key, value in (
+                ("name", "other"),
+                ("_mcp_grant", ""),
+                ("_room_isolated", True),
+                ("_channel_host_authority", object()),
+                ("ownership_context", {"owner_kind": "organization"}),
+                ("_agent_maker_principal", None),
+            ):
+                self.assertFalse(control_mcp.personal_brain_mcp({**turn, key: value}))
+            with patch.dict(os.environ, {"FT_ENABLE_XNO_DATA": "false"}):
+                self.assertFalse(control_mcp.personal_brain_mcp(turn))
+            with patch.dict(os.environ, {"FT_ENABLE_XNO_MCP": "false"}):
+                self.assertEqual(control_mcp.platform_servers(personal_brain=True), {})
+            with patch.object(managed_mcp, "sync_profile_mcp") as sync:
+                engine.refresh_profile_mcp(
+                    profile, personal_brain=control_mcp.personal_brain_mcp(turn)
+                )
+                servers = sync.call_args.args[2]
+                self.assertEqual(
+                    servers["xnobrain-xno-financial-statements"]["xnobrain_platform_id"],
+                    "xno-financial-statements",
+                )
+                self.assertNotIn("synthetic", repr(servers))
+                self.assertNotIn("xno-financial-statements", (profile / "config.yaml").read_text())
+                engine.refresh_profile_mcp(profile)
+                self.assertEqual(sync.call_args.args[2], {})
+
     def test_refresh_enables_platform_mcp_only_in_organization_workspaces(self):
         from xnobrain.integrations import managed_mcp
 

@@ -24,7 +24,7 @@ def workspace_router_key() -> str:
 
 
 @contextmanager
-def conversation_profile_scope(profile_dir: Path):
+def conversation_profile_scope(profile_dir: Path, *, personal_brain: bool = False):
     """Keep native profile isolation while admitting the workspace Router user key.
 
     Native background/goal turns install an authoritative profile secret scope.
@@ -43,7 +43,7 @@ def conversation_profile_scope(profile_dir: Path):
         from .extension_engine import refresh_profile_mcp, refresh_profile_plugins
 
         refresh_profile_plugins(profile_dir)
-        refresh_profile_mcp(profile_dir)
+        refresh_profile_mcp(profile_dir, personal_brain=personal_brain)
         secrets = dict(current_secret_scope() or {})
         secrets.update(_channel_credentials(profile_dir))
         key = workspace_router_key()

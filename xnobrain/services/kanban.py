@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..integrations import AgentAPIError
 from ..integrations import kanban as kb_adapter
 from ..integrations import kanban_delegation as delegated_tasks
+from ..integrations import project_document_kanban as project_doc_kanban
 from ..integrations.kanban import KanbanUnavailable
 from ..repositories import StoreError
 from ..task_skills import task_skill_ids
@@ -35,7 +38,13 @@ TEAM_CANCEL_PREFIX = "[xnobrain:team-cancelled]"
 def _iso(epoch: int | None) -> str | None:
     if epoch is None:
         return None
-    return datetime.fromtimestamp(int(epoch), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.fromtimestamp(int(epoch), tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _checked_status(raw: str, restriction: str | None) -> str:
+    if not restriction or raw == "archived":
+        return raw
+    return "blocked" if restriction == "blocked" or raw == "blocked" else "running"
 
 
 def _status(raw: str) -> str:
@@ -362,8 +371,8 @@ class KanbanService:
             raise ServiceError("scheduled time is invalid", code="invalid_schedule") from exc
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=local_zone)
-        scheduled_at = int(parsed.astimezone(timezone.utc).timestamp())
-        if scheduled_at <= int(datetime.now(timezone.utc).timestamp()):
+        scheduled_at = int(parsed.astimezone(UTC).timestamp())
+        if scheduled_at <= int(datetime.now(UTC).timestamp()):
             raise ServiceError("scheduled time must be in the future", code="invalid_schedule")
         interval_seconds: int | None = None
         if recurrence == "interval":
@@ -538,9 +547,10 @@ class KanbanService:
             "board_slug": board,
             "revision": str(getattr(task, "updated_at", None) or getattr(task, "created_at", "")),
         }
+        from ..integrations.kanban_admission import admission_key
         from ..integrations.native_admission import waiting_projection
 
-        key = f"kanban:{board}:{task.id}:{task.current_run_id}:{task.status}"
+        key = admission_key(conn, board, task.id, task)
         result["capacity"] = waiting_projection(self.repository.data_dir, key)
         if include_detail:
             events = kb_adapter.task_events(conn, task.id)
@@ -646,6 +656,24 @@ class KanbanService:
                 else None
             )
             result["result"] = result["summary"]
+        restriction = project_doc_kanban.result_restriction(conn, task.id)
+        if restriction:
+            for field in ("summary", "result", "conversation", "worker_activity", "team"):
+                result[field] = None
+            for field in ("comments", "attachments", "runs", "events", "allowed_kanban_statuses"):
+                result[field] = []
+            if raw_status != "archived":
+                result["status"] = _checked_status(raw_status, restriction)
+                blocked = result["status"] == "blocked"
+                result["kanban_status"] = _status(result["status"])
+                result["progress"] = 0 if blocked else 50
+                reason = "document_access_verification_failed" if blocked else None
+                result["block"] = reason
+                result["state_detail"] = {
+                    "kind": result["status"],
+                    "label": "Project access check",
+                    "reason": reason,
+                }
         return result
 
     @staticmethod
@@ -785,12 +813,13 @@ class KanbanService:
             rows = kb.list_tasks(conn, include_archived=True)
             counts = {status: 0 for status in PRODUCT_STATUSES}
             blocked = 0
+            restrictions = project_doc_kanban.result_restrictions(conn)
             for task in rows:
                 if str(task.id) in member_ids:
                     continue
-                product_status = _status(str(task.status))
-                counts[product_status] += 1
-                if str(task.status) == "blocked":
+                checked = _checked_status(str(task.status), restrictions.get(str(task.id)))
+                counts[_status(checked)] += 1
+                if checked == "blocked":
                     blocked += 1
         current = sum(counts[status] for status in PRODUCT_STATUSES if status != "archived")
         return {
@@ -899,7 +928,13 @@ class KanbanService:
             return self._task_dto(conn, task, board=normalized, include_detail=True)
 
     def create_task(
-        self, board: str, body: Mapping[str, Any], *, created_by: str = "user"
+        self,
+        board: str,
+        body: Mapping[str, Any],
+        *,
+        created_by: str = "user",
+        trusted_context: Any = None,
+        before_schedule_publish: Any = None,
     ) -> dict[str, Any]:
         normalized = self._board(board)
         kb = self._ready()
@@ -922,6 +957,235 @@ class KanbanService:
         team_id = str(body.get("team_id") or "").strip()
         if team_id and body.get("assignee"):
             raise ServiceError("choose either an agent or a team", code="invalid_request")
+        raw_exec_ctx = body.get("execution_context")
+        trusted_org = str(getattr(trusted_context, "control_execution_org", "") or "").strip()
+        trusted_subject = str(getattr(trusted_context, "subject", "") or "").strip()
+        is_trusted_control = bool(trusted_org and trusted_subject)
+        if raw_exec_ctx is not None:
+            if not is_trusted_control:
+                raise ServiceError(
+                    "Untrusted execution context override is forbidden",
+                    status=403,
+                    code="untrusted_execution_context",
+                )
+            if not isinstance(raw_exec_ctx, Mapping):
+                raise ServiceError(
+                    "Project document execution context is invalid or incomplete",
+                    status=422,
+                    code="invalid_project_document_context",
+                )
+        project_doc_input: dict[str, Any] | None = None
+        task_exec_context_input: dict[str, Any] | None = None
+        if isinstance(raw_exec_ctx, Mapping):
+            ctx_org = str(
+                raw_exec_ctx.get("org_id") or raw_exec_ctx.get("organization_id") or ""
+            ).strip()
+            if ctx_org and ctx_org != trusted_org:
+                raise ServiceError(
+                    "Organization does not match trusted Control identity",
+                    status=403,
+                    code="organization_mismatch",
+                )
+            raw_attempt = raw_exec_ctx.get("attempt")
+            if raw_attempt is None:
+                raw_attempt = raw_exec_ctx.get("attempt_no")
+            if raw_attempt is None:
+                exec_attempt = 1
+            else:
+                if isinstance(raw_attempt, bool):
+                    raise ServiceError(
+                        "Execution attempt must be a positive integer",
+                        status=422,
+                        code="invalid_project_document_context",
+                    )
+                try:
+                    exec_attempt = int(raw_attempt)
+                except (TypeError, ValueError) as exc:
+                    raise ServiceError(
+                        "Execution attempt must be a positive integer",
+                        status=422,
+                        code="invalid_project_document_context",
+                    ) from exc
+                if exec_attempt < 1:
+                    raise ServiceError(
+                        "Execution attempt must be a positive integer",
+                        status=422,
+                        code="invalid_project_document_context",
+                    )
+            exec_attempt_id = str(raw_exec_ctx.get("attempt_id") or "").strip()
+            raw_exec_kind = (
+                "workflow_run_schedule"
+                if status == "scheduled"
+                else str(raw_exec_ctx.get("execution_kind") or "brain_task").strip().lower()
+            )
+            exec_actor = (
+                None
+                if raw_exec_kind == "workflow_run_schedule"
+                else (
+                    str(
+                        raw_exec_ctx.get("actor_id") or raw_exec_ctx.get("actor_user_id") or ""
+                    ).strip()
+                    or None
+                )
+            )
+            exec_delegator = (
+                str(
+                    raw_exec_ctx.get("delegator_user_id")
+                    or raw_exec_ctx.get("delegated_by_user_id")
+                    or ""
+                ).strip()
+                or None
+            )
+            exec_team_id = str(raw_exec_ctx.get("team_id") or team_id or "").strip()
+            exec_run_kind = (
+                str(raw_exec_ctx.get("run_kind") or ("retry" if exec_attempt > 1 else "manual"))
+                .strip()
+                .lower()
+            )
+            exec_trigger = (
+                str(raw_exec_ctx.get("trigger") or ("retry" if exec_attempt > 1 else "manual"))
+                .strip()
+                .lower()
+            )
+            task_exec_context_input = {
+                "organization_id": trusted_org,
+                "team_id": exec_team_id,
+                "actor_user_id": exec_actor,
+                "delegator_user_id": exec_delegator,
+                "execution_kind": raw_exec_kind,
+                "run_kind": exec_run_kind,
+                "trigger": exec_trigger,
+                "attempt": exec_attempt,
+                "attempt_id": exec_attempt_id,
+            }
+            nested_doc = raw_exec_ctx.get("document_access_context")
+            exec_project_id = str(raw_exec_ctx.get("project_id") or "").strip()
+            exec_refs = raw_exec_ctx.get("document_references") or body.get("document_references")
+            if exec_project_id or exec_refs or (isinstance(nested_doc, Mapping) and nested_doc):
+                exec_binding_id = str(
+                    raw_exec_ctx.get("binding_id") or raw_exec_ctx.get("delegation_id") or ""
+                ).strip()
+                exec_project_task_id = str(
+                    raw_exec_ctx.get("project_task_id") or raw_exec_ctx.get("task_id") or ""
+                ).strip()
+                if isinstance(nested_doc, Mapping) and nested_doc:
+                    expected_nested = {
+                        "organization_id": trusted_org,
+                        "org_id": trusted_org,
+                        "project_id": exec_project_id,
+                        "binding_id": exec_binding_id,
+                        "delegation_id": exec_binding_id,
+                        "execution_kind": raw_exec_kind,
+                        "actor_user_id": str(exec_actor or ""),
+                        "actor_id": str(exec_actor or ""),
+                        "delegator_user_id": str(exec_delegator or ""),
+                    }
+                    for field_name, trusted_val in expected_nested.items():
+                        nested_val = str(nested_doc.get(field_name) or "").strip()
+                        if nested_val and (not trusted_val or nested_val != trusted_val):
+                            raise ServiceError(
+                                "Nested document_access_context cannot override verified identity",
+                                status=403,
+                                code="document_access_verification_failed",
+                            )
+                try:
+                    project_doc_kanban.validate_binding_payload(
+                        organization_id=trusted_org,
+                        project_id=exec_project_id,
+                        team_id=exec_team_id,
+                        project_task_id=exec_project_task_id,
+                        actor_user_id=exec_actor,
+                        delegator_user_id=exec_delegator,
+                        delegation_id=exec_binding_id,
+                        binding_id=exec_binding_id,
+                        execution_kind=raw_exec_kind,
+                        document_references=exec_refs or (),
+                        agent_id=str(body.get("assignee") or "brain").strip() or "brain",
+                        attempt=exec_attempt,
+                    )
+                except ValueError as exc:
+                    raise ServiceError(
+                        "Project document execution context is invalid or incomplete",
+                        status=422,
+                        code="invalid_project_document_context",
+                    ) from exc
+                project_doc_input = {
+                    "organization_id": trusted_org,
+                    "project_id": exec_project_id,
+                    "team_id": exec_team_id,
+                    "project_task_id": exec_project_task_id,
+                    "actor_user_id": exec_actor,
+                    "delegator_user_id": exec_delegator,
+                    "delegation_id": exec_binding_id,
+                    "binding_id": exec_binding_id,
+                    "execution_kind": raw_exec_kind,
+                    "document_references": exec_refs or (),
+                    "agent_id": str(body.get("assignee") or "brain").strip() or "brain",
+                    "attempt": exec_attempt,
+                    "attempt_id": exec_attempt_id,
+                }
+        else:
+            has_project_doc_binding = bool(
+                str(body.get("project_id") or "").strip() or body.get("document_references")
+            )
+            if has_project_doc_binding:
+                if trusted_context is not None and not is_trusted_control:
+                    raise ServiceError(
+                        "Untrusted project document binding is forbidden",
+                        status=403,
+                        code="untrusted_execution_context",
+                    )
+                raw_exec_kind = (
+                    "workflow_run_schedule"
+                    if status == "scheduled"
+                    else str(body.get("execution_kind") or "brain_task")
+                )
+                binding_id = str(body.get("binding_id") or body.get("delegation_id") or "").strip()
+                attempt = max(1, int(body.get("attempt") or 1))
+                try:
+                    project_doc_kanban.validate_binding_payload(
+                        organization_id=str(body.get("organization_id") or "").strip(),
+                        project_id=str(body.get("project_id") or "").strip(),
+                        team_id=team_id,
+                        project_task_id=str(body.get("project_task_id") or "").strip(),
+                        actor_user_id=(
+                            None
+                            if raw_exec_kind == "workflow_run_schedule"
+                            else body.get("actor_user_id")
+                        ),
+                        delegator_user_id=body.get("delegator_user_id"),
+                        delegation_id=binding_id,
+                        binding_id=binding_id,
+                        execution_kind=raw_exec_kind,
+                        document_references=body.get("document_references") or (),
+                        agent_id=str(body.get("assignee") or "brain").strip() or "brain",
+                        attempt=attempt,
+                    )
+                except ValueError as exc:
+                    raise ServiceError(
+                        "Project document execution context is invalid or incomplete",
+                        status=422,
+                        code="invalid_project_document_context",
+                    ) from exc
+                project_doc_input = {
+                    "organization_id": str(body.get("organization_id") or "").strip(),
+                    "project_id": str(body.get("project_id") or "").strip(),
+                    "team_id": team_id,
+                    "project_task_id": str(body.get("project_task_id") or "").strip(),
+                    "actor_user_id": (
+                        None
+                        if raw_exec_kind == "workflow_run_schedule"
+                        else body.get("actor_user_id")
+                    ),
+                    "delegator_user_id": body.get("delegator_user_id"),
+                    "delegation_id": binding_id,
+                    "binding_id": binding_id,
+                    "execution_kind": raw_exec_kind,
+                    "document_references": body.get("document_references") or (),
+                    "agent_id": str(body.get("assignee") or "brain").strip() or "brain",
+                    "attempt": attempt,
+                    "attempt_id": str(body.get("attempt_id") or "").strip(),
+                }
         external_team = None
         if team_id and self.repository is not None:
             try:
@@ -974,6 +1238,14 @@ class KanbanService:
                     status=status,
                     idempotency_key=body.get("idempotency_key"),
                 )
+            # Persist execution context, project document binding, and pre-publish
+            # schedule bindings BEFORE making the task runnable or enabling its schedule.
+            persist_before_runnable = (
+                project_doc_input is not None
+                or task_exec_context_input is not None
+                or before_schedule_publish is not None
+                or schedule_values is not None
+            )
             task_id = kb_adapter.create_task(
                 conn,
                 title=title,
@@ -982,7 +1254,7 @@ class KanbanService:
                 created_by=created_by,
                 priority=PRIORITY_TO_INT.get(str(body.get("priority") or "medium"), 1),
                 parents=body.get("parents") or (),
-                triage=status == "backlog",
+                triage=status == "backlog" or persist_before_runnable,
                 idempotency_key=body.get("idempotency_key"),
                 workspace_kind=workspace_kind,
                 workspace_path=workspace_path,
@@ -993,6 +1265,18 @@ class KanbanService:
                 initial_status="running",
                 board=normalized,
             )
+            if task_exec_context_input is not None:
+                project_doc_kanban.put_task_execution_context(
+                    conn,
+                    task_id,
+                    **task_exec_context_input,
+                )
+            if project_doc_input is not None:
+                project_doc_kanban.put_task_project_documents(
+                    conn,
+                    task_id,
+                    **project_doc_input,
+                )
             self._enable_agent_automation(body.get("assignee"))
             task = kb.get_task(conn, task_id)
             if task is None:
@@ -1003,7 +1287,9 @@ class KanbanService:
                 )
             # Hermes promotes parent-free tasks to ready on creation. Preserve
             # an explicit Todo choice; ready remains part of In Progress.
-            if status == "todo" and not kb_adapter.park_task_in_todo(conn, task_id):
+            if status == "todo" and not kb_adapter.park_task_in_todo(
+                conn, task_id, allow_triage=persist_before_runnable
+            ):
                 raise ServiceError(
                     "task could not be parked in Todo",
                     status=409,
@@ -1012,6 +1298,15 @@ class KanbanService:
             if status == "todo":
                 task = kb.get_task(conn, task_id)
             if schedule_values is not None:
+                if callable(before_schedule_publish):
+                    before_schedule_publish(conn, task_id)
+                if persist_before_runnable and str(task.status) == "triage":
+                    if not kb_adapter.park_task_in_todo(conn, task_id, allow_triage=True):
+                        raise ServiceError(
+                            "task could not be scheduled",
+                            status=409,
+                            code="invalid_schedule",
+                        )
                 if not kb.schedule_task(
                     conn,
                     task_id,
@@ -1022,8 +1317,6 @@ class KanbanService:
                         status=409,
                         code="invalid_schedule",
                     )
-                task = kb.get_task(conn, task_id)
-            if schedule_values is not None:
                 recurrence, scheduled_at, interval_seconds, timezone_name = schedule_values
                 kb_adapter.put_task_schedule(
                     conn,
@@ -1399,9 +1692,10 @@ class KanbanService:
                 delegated_tasks.request_cancel(conn, task_id)
                 return self._task_dto(conn, task, board=normalized, include_detail=True)
             if str(task.status) != "running":
+                from ..integrations.kanban_admission import admission_key
                 from ..integrations.native_admission import cancel_waiting, waiting_projection
 
-                key = f"kanban:{normalized}:{task.id}:{task.current_run_id}:{task.status}"
+                key = admission_key(conn, normalized, task.id, task)
                 if waiting_projection(self.repository.data_dir, key):
                     if cancel_waiting(self.repository.data_dir, key) and kb.complete_task(
                         conn,
@@ -1559,6 +1853,40 @@ class KanbanService:
                 raise ServiceError("task not found", status=404, code="task_not_found")
             return self._task_dto(conn, task, board=normalized)
 
+    def attachment_file(self, board: str, task_id: str, attachment_id: str) -> Path:
+        normalized = self._board(board)
+        kb = self._ready()
+        missing = ServiceError("attachment not found", status=404, code="attachment_not_found")
+        with kb_adapter.connection(normalized) as conn:
+            if not kb.get_task(conn, task_id):
+                raise missing
+            if project_doc_kanban.result_restriction(conn, task_id):
+                raise missing
+            for item in kb_adapter.task_attachments(conn, task_id):
+                if str(item.id) != attachment_id or item.task_id != task_id:
+                    continue
+                roots = {kb.attachments_root(board=normalized).resolve()}
+                # Older managed profile workers wrote to the shared Hermes home
+                # even though the row was recorded in the Brain task board.
+                home = Path(os.environ.get("RUNTIME_HERMES_HOME", ""))
+                if (
+                    normalized == "xnobrain-brain-tasks"
+                    and home.is_absolute()
+                    and home.name == "root"
+                ):
+                    roots.add(home.parent / "kanban" / "attachments")
+                path = Path(item.stored_path)
+                if (
+                    path.parent.name == task_id
+                    and path.parent.parent in roots
+                    and not path.is_symlink()
+                    and path.resolve() == path
+                    and path.is_file()
+                    and path.stat().st_size == item.size
+                ):
+                    return path
+        raise missing
+
     def move_task(
         self, board: str, task_id: str, target: str, *, reason: str | None = None
     ) -> dict[str, Any]:
@@ -1599,6 +1927,8 @@ class KanbanService:
             try:
                 if target == "archived":
                     ok = kb.archive_task(conn, task_id)
+                    if ok:
+                        self._finalize_archived_task_schedule(conn, task_id)
                 elif target == "done":
                     if raw in {"blocked", "scheduled"}:
                         ok = kb.unblock_task(conn, task_id)
@@ -1618,6 +1948,7 @@ class KanbanService:
                     elif raw == "blocked":
                         ok = kb.unblock_task(conn, task_id)
                         if ok:
+                            project_doc_kanban.advance_task_attempt(conn, task_id)
                             ok = kb_adapter.park_task_in_todo(conn, task_id)
                     elif raw in {"todo", "ready"}:
                         ok = raw == "todo" or kb_adapter.park_task_in_todo(conn, task_id)
@@ -1652,6 +1983,8 @@ class KanbanService:
                         ok = kb.claim_review_task(conn, task_id, claimer="xnobrain") is not None
                     elif raw == "blocked":
                         ok = kb.unblock_task(conn, task_id)
+                        if ok:
+                            project_doc_kanban.advance_task_attempt(conn, task_id)
                     elif raw == "triage":
                         specified = kb.specify_triage_task(conn, task_id, author="user")
                         promoted, promote_reason = (
@@ -1695,6 +2028,8 @@ class KanbanService:
                 elif target == "backlog":
                     if raw == "blocked" and getattr(task, "last_failure_error", None):
                         ok = kb_adapter.return_failed_task_to_triage(conn, task_id)
+                        if ok:
+                            project_doc_kanban.advance_task_attempt(conn, task_id)
                     elif raw in {"todo", "ready", "scheduled"} and not has_schedule:
                         ok = kb_adapter.return_waiting_task_to_triage(conn, task_id)
                     else:
@@ -1748,7 +2083,12 @@ class KanbanService:
                 elif action == "resume":
                     kb_adapter.set_task_schedule_enabled(conn, task_id, True)
                 elif action == "run_now":
-                    kb_adapter.run_task_schedule_now(conn, task_id, board=normalized)
+                    kb_adapter.run_task_schedule_now(
+                        conn,
+                        task_id,
+                        board=normalized,
+                        on_schedule_fired=getattr(self, "on_schedule_fired", None),
+                    )
                 else:
                     raise ServiceError("schedule action is invalid", code="invalid_request")
             except ValueError as exc:
@@ -1798,9 +2138,22 @@ class KanbanService:
                 raise ServiceError(
                     "task could not be archived", status=409, code="invalid_transition"
                 )
-            if kb_adapter.task_schedule(conn, task_id) is not None:
-                kb_adapter.set_task_schedule_enabled(conn, task_id, False)
+            self._finalize_archived_task_schedule(conn, task_id)
             return self._task_dto(conn, kb.get_task(conn, task_id), board=normalized)
+
+    @staticmethod
+    def _finalize_archived_task_schedule(conn: Any, task_id: str) -> None:
+        from ..integrations.kanban_workflow_schedules import (
+            invalidate_claimed_workflow_schedule_occurrences,
+        )
+
+        if kb_adapter.task_schedule(conn, task_id) is not None:
+            kb_adapter.set_task_schedule_enabled(conn, task_id, False)
+        invalidate_claimed_workflow_schedule_occurrences(
+            conn,
+            task_id,
+            error_code="workflow_schedule_archived",
+        )
 
     def add_comment(self, board: str, task_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         normalized = self._board(board)
@@ -1963,6 +2316,8 @@ class KanbanService:
         with kb_adapter.connection(normalized) as conn:
             if kb.get_task(conn, task_id) is None:
                 raise ServiceError("task not found", status=404, code="task_not_found")
+            if project_doc_kanban.result_restriction(conn, task_id):
+                return []
             return [self._comment_dto(item) for item in kb.list_comments(conn, task_id)]
 
     def list_events(self, board: str, task_id: str) -> list[dict[str, Any]]:
@@ -1972,6 +2327,8 @@ class KanbanService:
             task = kb.get_task(conn, task_id)
             if task is None:
                 raise ServiceError("task not found", status=404, code="task_not_found")
+            if project_doc_kanban.result_restriction(conn, task_id):
+                return []
             return [
                 self._event_dto(item, task)
                 for item in kb.list_events(conn, task_id)

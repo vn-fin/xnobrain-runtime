@@ -76,7 +76,13 @@ class XNOBrainApplication:
                 grpc_supervisor_task = asyncio.create_task(
                     grpc_supervisor.run(), name="xnobrain-grpc-supervisor"
                 )
+                from .integrations.brain_task_recovery import recover_brain_tasks
+
+                await asyncio.to_thread(
+                    recover_brain_tasks, self.service.team_runs.execution_events
+                )
                 dispatcher = None
+                self.service.event_loop = asyncio.get_running_loop()
                 await self.service.kanban_delegated_tasks.start()
                 try:
                     from .integrations.kanban import dispatcher_loop
@@ -88,8 +94,15 @@ class XNOBrainApplication:
                                 self.service.agents,
                                 self.service.analytics,
                                 asyncio.get_running_loop(),
+                                on_task_event=self.service.on_kanban_task_event,
+                                document_access_verifier=(
+                                    self.service.team_runs.r3_adapter.verify_step_access
+                                    if self.service.team_runs.r3_adapter is not None
+                                    else None
+                                ),
                             ),
                             on_tick=self.service.kanban_delegated_tasks.tick,
+                            on_schedule_fired=self.service.on_kanban_schedule_fired,
                             dispatch_allowed=lambda: (
                                 not self.service.runtime_updates.dispatch_paused
                             ),
@@ -131,9 +144,16 @@ class XNOBrainApplication:
                     profile_cron_loop(), name="xnobrain-profile-cron-dispatcher"
                 )
                 await self.service.portability_tasks.worker.start()
+                from .integrations.project_document_access import ControlProjectDocumentClient
+
+                replay = ControlProjectDocumentClient().resume_terminalizations()
                 try:
                     yield
                 finally:
+                    if replay is not None:
+                        replay.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await replay
                     if startup_task is not None:
                         startup_task.cancel()
                         with suppress(asyncio.CancelledError, Exception):

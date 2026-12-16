@@ -1,11 +1,12 @@
 """Team definition and team-run contracts."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from .agents import AgentAssistRequest
 from .personal_resource_definitions import ExternalAgentReference
+from .workflow_execution import ExecutionContext, ResultReviewPolicy
 
 StageModel = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
 
@@ -19,6 +20,8 @@ class TeamWorkflowStep(BaseModel):
     needs: list[str] = Field(default_factory=list)
     allowed_tools: list[str] | None = None
     skills: list[str] | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1, le=1800)
+    branch_key: str | None = Field(default=None, max_length=64)
 
 
 class TeamAssistRequest(AgentAssistRequest):
@@ -32,6 +35,7 @@ class TeamRun(BaseModel):
     task: str = Field(default="", max_length=20_000)
     workflow: list[TeamWorkflowStep] = Field(default_factory=list, max_length=64)
     synthesis: str | None = Field(default=None, max_length=20_000)
+    execution_context: ExecutionContext | dict[str, Any] | None = None
 
 
 TeamRunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
@@ -46,6 +50,7 @@ class TeamRunStepRecord(BaseModel):
     needs: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
+    branch_key: str | None = None
     status: TeamRunStatus = "pending"
     summary: str = ""
     summary_chars: int = 0
@@ -101,6 +106,7 @@ class TeamCreate(BaseModel):
     max_parallel: int = Field(default=1, gt=0)
     max_depth: int = Field(default=1, gt=0)
     enabled: bool = True
+    result_review: ResultReviewPolicy | None = None
     folder_id: str | None = Field(default=None, max_length=128)
     department_id: str | None = Field(default=None, max_length=128)
 

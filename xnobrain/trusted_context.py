@@ -9,8 +9,9 @@ import json
 import os
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 from urllib.parse import parse_qsl
 
 TRUSTED_SUBJECT_HEADER = "x-xnobrain-verified-subject"
@@ -31,6 +32,11 @@ TRUSTED_NATIVE_PROVIDER_INTENT_HEADER = "x-xnobrain-native-provider-intent"
 TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER = "x-xnobrain-native-provider-signature"
 CHANNEL_MANAGE_AGENT_HEADER = "x-xnobrain-channel-manage-agent"
 CHANNEL_MANAGE_SIGNATURE_HEADER = "x-xnobrain-channel-manage-signature"
+CONTROL_EXECUTION_ORG_HEADER = "x-xnobrain-control-execution-org"
+CONTROL_EXECUTION_SIGNATURE_HEADER = "x-xnobrain-control-execution-signature"
+CONTROL_EXECUTION_ORG_DOMAIN = "control-execution-organization-v1"
+_CONTROL_EXECUTION_RUNTIME_PREFIX = "/xnobrain/api/runtime/v1"
+_CONTROL_EXECUTION_MAX_ORG_LEN = 256
 NATIVE_PROVIDER_INTENT_DOMAIN = "native-provider-package-v1"
 NATIVE_PROVIDER_INTENT_PREFIX = "/xnobrain/api/runtime/v1/agents-extension-operations/"
 
@@ -48,6 +54,8 @@ TRUSTED_IDENTITY_HEADERS = frozenset(
         TRUSTED_NATIVE_PROVIDER_SIGNATURE_HEADER,
         CHANNEL_MANAGE_AGENT_HEADER,
         CHANNEL_MANAGE_SIGNATURE_HEADER,
+        CONTROL_EXECUTION_ORG_HEADER,
+        CONTROL_EXECUTION_SIGNATURE_HEADER,
     }
 )
 _MAX_CONTEXT_HEADER_BYTES = 8 * 1024
@@ -89,6 +97,8 @@ class TrustedRequestContext:
     catalog_recipe: Mapping[str, Any] | None = None
     native_provider_intent: Mapping[str, Any] | None = None
     channel_manage_agent_id: str = ""
+    control_execution_org: str = ""
+    workflow_catalog_org: str = ""
 
 
 def _principal_material(
@@ -570,6 +580,109 @@ def verify_channel_manager(
     return agent_id if hmac.compare_digest(signature, expected) else ""
 
 
+def is_control_execution_route(method: str, path: str) -> bool:
+    """Return True only for R2 execution routes eligible for Control org proof."""
+    if not path.startswith(f"{_CONTROL_EXECUTION_RUNTIME_PREFIX}/"):
+        return False
+    rel = path[len(_CONTROL_EXECUTION_RUNTIME_PREFIX) :]
+    if rel == "/workflow-executions/events":
+        return method == "GET"
+    if rel.startswith("/kanban/boards/"):
+        parts = rel[len("/kanban/boards/") :].split("/")
+        for seg in parts:
+            if not seg or seg in {".", ".."} or any(ch in seg for ch in "\\?#\r\n\x00"):
+                return False
+        return method == "POST" and len(parts) == 2 and parts[1] == "tasks"
+    if not rel.startswith("/teams/"):
+        return False
+    parts = rel[len("/teams/") :].split("/")
+    for seg in parts:
+        if not seg or seg in {".", ".."} or any(ch in seg for ch in "\\?#\r\n\x00"):
+            return False
+    if len(parts) == 2:
+        return method == "POST" and parts[1] in {"run", "runs", "test-run", "test-runs"}
+    if len(parts) == 4 and parts[1] == "runs":
+        if parts[3] == "execution":
+            return method == "GET"
+        if parts[3] == "retry":
+            return method == "POST"
+        return False
+    if len(parts) == 5 and parts[1] == "runs" and parts[3] == "deliveries":
+        return method == "POST" and parts[4] in {"execute", "reconcile"}
+    return False
+
+
+def control_execution_org_signature(
+    token: str,
+    method: str,
+    path: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+    scoped_org: str,
+) -> str:
+    """Bind Control's internal-only execution organization proof to the exact request."""
+    fields = (
+        CONTROL_EXECUTION_ORG_DOMAIN,
+        method,
+        path,
+        subject,
+        tenant_id,
+        organization_id,
+        scoped_org,
+    )
+    return hmac.new(
+        token.encode("utf-8"),
+        "\n".join(fields).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_control_execution_org(
+    token: str,
+    method: str,
+    path: str,
+    subject: str,
+    tenant_id: str,
+    organization_id: str,
+    scoped_org: str,
+    signature: str,
+) -> str:
+    """Return the Control-verified organization scope for this exact request, or ``""``."""
+    if (
+        not token
+        or not subject
+        or not scoped_org
+        or len(scoped_org) > _CONTROL_EXECUTION_MAX_ORG_LEN
+        or not _NATIVE_PACKAGE_SHA256.fullmatch(signature)
+        or not is_control_execution_route(method, path)
+    ):
+        return ""
+    if organization_id and organization_id != scoped_org:
+        return ""
+    fields = (
+        CONTROL_EXECUTION_ORG_DOMAIN,
+        method,
+        path,
+        subject,
+        tenant_id,
+        organization_id,
+        scoped_org,
+    )
+    if any("\n" in value or "\r" in value or "\x00" in value for value in fields):
+        return ""
+    expected = control_execution_org_signature(
+        token,
+        method,
+        path,
+        subject,
+        tenant_id,
+        organization_id,
+        scoped_org,
+    )
+    return scoped_org if hmac.compare_digest(signature, expected) else ""
+
+
 def from_request(request: Any) -> TrustedRequestContext:
     """Verify facade identity without logging or retaining request headers."""
     headers = request.headers
@@ -640,4 +753,21 @@ def from_request(request: Any) -> TrustedRequestContext:
         recipe,
         intent,
         managed_agent,
+        verify_control_execution_org(
+            token,
+            request.method,
+            request.url.path,
+            subject,
+            tenant_id,
+            organization_id,
+            _single_header(headers, CONTROL_EXECUTION_ORG_HEADER),
+            _single_header(headers, CONTROL_EXECUTION_SIGNATURE_HEADER),
+        ),
+        workflow_catalog_org=(
+            _single_header(headers, "x-xnobrain-workflow-org")
+            if not organization_id
+            and request.method == "POST"
+            and request.url.path.endswith("/runs")
+            else ""
+        ),
     )

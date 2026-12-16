@@ -3,8 +3,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from xnobrain.integrations.conversation_runner import (
+    ConversationRunnerMixin,
     _annotate_shared_history,
     _latest_session_message_id,
     _stamp_turn_speaker_metadata,
@@ -196,6 +198,99 @@ class SharedThreadAgentChatTests(unittest.TestCase):
                 _annotate_shared_history(db_path, "c1", history, "agent-hpg-1", "agent-hpg-1"),
                 history,
             )
+
+
+    def test_prepare_chat_command_skips_override_stored_guidance_for_target_agent(self) -> None:
+        class DummyManager(ConversationRunnerMixin):
+            def __init__(self, root: Path) -> None:
+                self.root = root
+                self.root_profile = root / "big-brother"
+                self.override_calls: list[tuple[Path, str, Path | None]] = []
+
+            def _agent_name(self, raw_name):
+                return str(raw_name)
+
+            def _require_profile(self, name: str) -> Path:
+                return self.root / name
+
+            def _ensure_router_profile(self, profile_dir: Path, model=None) -> None:
+                return None
+
+            def _ensure_agent_workspace(self, name: str, profile_dir: Path) -> Path:
+                ws = profile_dir / "workspace"
+                ws.mkdir(parents=True, exist_ok=True)
+                return ws
+
+            def _workspace_dir(self, name: str) -> Path:
+                return self.root / name / "workspace"
+
+            def _text_value(self, value, *, field: str, max_chars: int) -> str:
+                return str(value)
+
+            def _session_id(self, value) -> str:
+                return str(value)
+
+            def _session(self, profile_dir: Path, session_id: str):
+                return {"id": session_id, "model": "cc/claude-sonnet-5-5"}
+
+            def _override_stored_runtime_help_guidance(self, profile_dir, session_id, workspace_dir=None):
+                self.override_calls.append((profile_dir, session_id, workspace_dir))
+
+            def _conversation_provider(self, profile_dir, body):
+                return "custom:xnobrain"
+
+            def _conversation_model(self, profile_dir, body):
+                return "cc/claude-sonnet-5-5"
+
+            def _read_config(self, profile_dir: Path) -> dict:
+                return {"name": profile_dir.name}
+
+            @staticmethod
+            def _get_nested(mapping, path, default=None):
+                return default
+
+            def _hermes_binary(self) -> str:
+                return "hermes"
+
+            def _disabled_skills(self, config) -> set[str]:
+                return set()
+
+            def _normalize_skill_list(self, skills) -> list[str]:
+                return list(skills or [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "big-brother").mkdir()
+            (root / "agent-30d73a6f58d4").mkdir()
+            mgr = DummyManager(root)
+            with patch(
+                "xnobrain.integrations.conversation_runner.brain_model",
+                return_value="cc/claude-sonnet-5-5",
+            ):
+                prepared_target = mgr._prepare_chat_command(
+                    "big-brother",
+                    {
+                        "conversation_id": "conv-1",
+                        "message": "ê m tên gì",
+                        "target_agent_id": "agent-30d73a6f58d4",
+                        "target_agent_name": "Thám tử ẩm thực",
+                    },
+                    require_conversation=True,
+                )
+                self.assertEqual(prepared_target["target_agent_id"], "agent-30d73a6f58d4")
+                self.assertEqual(mgr.override_calls, [])
+
+                prepared_brain = mgr._prepare_chat_command(
+                    "big-brother",
+                    {
+                        "conversation_id": "conv-1",
+                        "message": "ê m tên gì",
+                    },
+                    require_conversation=True,
+                )
+                self.assertEqual(prepared_brain["target_agent_id"], "")
+                self.assertEqual(len(mgr.override_calls), 1)
+                self.assertEqual(mgr.override_calls[0][0], root / "big-brother")
 
 
 if __name__ == "__main__":

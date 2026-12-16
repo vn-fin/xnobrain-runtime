@@ -14,6 +14,13 @@ from ..models import (
 from .definition import route
 
 ROUTES = (
+    route(
+        "GET",
+        "/kanban/boards/{board_slug}/tasks/{task_id}/attachments/{attachment_id}",
+        "kanban_attachment",
+        special="kanban_attachment",
+        tags=("Kanban",),
+    ),
     route("GET", "/kanban/boards", "kanban_boards", tags=("Kanban",)),
     route("POST", "/kanban/boards", "kanban_board_create", KanbanBoardCreate, tags=("Kanban",)),
     route("GET", "/kanban/boards/{board_slug}", "kanban_board_get", tags=("Kanban",)),

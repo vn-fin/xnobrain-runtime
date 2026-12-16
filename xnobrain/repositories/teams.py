@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import time
-import uuid
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
@@ -106,6 +104,33 @@ class TeamRepositoryMixin:
                 result.append(item)
         result.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
         return result[:limit]
+
+    def list_team_runs_by_root(self, team_id: Any, root_run_id: Any) -> list[dict[str, Any]]:
+        """Return all persisted team run records belonging to ``root_run_id`` without a cap."""
+        target_root = self._id(root_run_id, "run id")
+        directory = self._team_run_dir(team_id)
+        if not directory.is_dir():
+            return []
+        result: list[dict[str, Any]] = []
+        for path in directory.glob("*.json"):
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("id") or "").strip()
+            parent = str(item.get("parent_run_id") or "").strip()
+            if rid == target_root or parent == target_root:
+                result.append(item)
+        result.sort(
+            key=lambda item: (
+                int(item.get("attempt") or 1),
+                str(item.get("created_at") or ""),
+                str(item.get("id") or ""),
+            )
+        )
+        return result
 
     def get_team_run(self, team_id: Any, run_id: Any) -> dict[str, Any]:
         path = self._team_run_dir(team_id) / f"{self._id(run_id, 'run id')}.json"

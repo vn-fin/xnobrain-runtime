@@ -1,10 +1,9 @@
 """Feature-owned operation handlers."""
 
-import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ...trusted_context import from_request
-from ..query import bucket, csv, time_range
 
 Operation = tuple[Callable[[], Any], str, int]
 
@@ -12,9 +11,6 @@ Operation = tuple[Callable[[], Any], str, int]
 def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Operation]:
     p, q, s = request.path_params, request.query_params, handler.service
     principal = from_request(request)
-    agent = lambda: (
-        str(q.get("agent") or "").strip() or (_ for _ in ()).throw(ValueError("agent is required"))
-    )
     return {
         "teams_list": (
             lambda: s.list_teams(
@@ -38,17 +34,22 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "teams_run": (
-            lambda: s.run_team(p["team_id"], body),
+            lambda: s.run_team(p["team_id"], body, trusted_context=principal),
             "team run completed successfully",
             200,
         ),
         "teams_test_run": (
-            lambda: s.test_run_team(p["team_id"], body),
+            lambda: s.test_run_team(p["team_id"], body, trusted_context=principal),
             "team test run completed successfully",
             200,
         ),
         "team_test_runs_start": (
-            lambda: s.team_runs.start_test_run(p["team_id"], body, mcp_grant=principal.mcp_grant),
+            lambda: s.team_runs.start_test_run(
+                p["team_id"],
+                body,
+                trusted_context=principal,
+                mcp_grant=getattr(principal, "mcp_grant", ""),
+            ),
             "team test run started",
             202,
         ),
@@ -63,7 +64,12 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "team_runs_start": (
-            lambda: s.team_runs.start_run(p["team_id"], body, mcp_grant=principal.mcp_grant),
+            lambda: s.team_runs.start_run(
+                p["team_id"],
+                body,
+                trusted_context=principal,
+                mcp_grant=getattr(principal, "mcp_grant", ""),
+            ),
             "team run started",
             202,
         ),
@@ -92,6 +98,55 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
         "team_runs_cancel": (
             lambda: s.team_runs.cancel_run(p["team_id"], p["run_id"]),
             "team run cancelled",
+            200,
+        ),
+        "team_runs_execution_get": (
+            lambda: s.team_runs.get_execution_summary(
+                p["team_id"], p["run_id"], trusted_context=principal
+            ),
+            "workflow execution summary retrieved successfully",
+            200,
+        ),
+        "team_runs_retry": (
+            lambda: s.team_runs.retry_run(
+                p["team_id"], p["run_id"], body, trusted_context=principal
+            ),
+            "team run retry started",
+            202,
+        ),
+        "team_runs_delivery_execute": (
+            lambda: s.team_runs.execute_approved_delivery(
+                p["team_id"], p["run_id"], body, trusted_context=principal
+            ),
+            "workflow delivery processed",
+            200,
+        ),
+        "team_runs_delivery_reconcile": (
+            lambda: s.team_runs.reconcile_delivery(
+                p["team_id"], p["run_id"], body, trusted_context=principal
+            ),
+            "workflow delivery reconciled",
+            200,
+        ),
+        "workflow_execution_events_list": (
+            lambda: s.team_runs.list_execution_events(
+                after_sequence=int(q.get("after_sequence") or 0),
+                limit=int(q.get("limit") or 100),
+                org_id=q.get("organization_id") or q.get("org_id") or None,
+                team_id=q.get("team_id") or None,
+                workflow_id=q.get("workflow_id") or None,
+                run_id=q.get("run_id") or None,
+                task_id=q.get("task_id") or None,
+                include_test=str(q.get("include_test") or "").strip().casefold()
+                in {"1", "true", "yes"},
+                trusted_context=principal,
+            ),
+            "workflow execution events retrieved successfully",
+            200,
+        ),
+        "workflow_execution_capabilities": (
+            lambda: s.team_runs.capabilities(),
+            "workflow execution capabilities retrieved successfully",
             200,
         ),
     }

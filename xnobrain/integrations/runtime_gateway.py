@@ -20,6 +20,8 @@ from xnobrain.runtime.v1 import runtime_gateway_pb2_grpc as gateway_grpc
 from xnobrain.trusted_context import (
     CHANNEL_MANAGE_AGENT_HEADER,
     CHANNEL_MANAGE_SIGNATURE_HEADER,
+    CONTROL_EXECUTION_ORG_HEADER,
+    CONTROL_EXECUTION_SIGNATURE_HEADER,
     SNAPSHOT_OPERATION_HEADER,
     SNAPSHOT_SHA_HEADER,
     SNAPSHOT_SIGNATURE_HEADER,
@@ -44,6 +46,7 @@ from xnobrain.trusted_context import (
     snapshot_intent,
     snapshot_signature,
     verify_channel_manager,
+    verify_control_execution_org,
 )
 from xnobrain.upload_timing import UploadTiming, relay_trace_headers
 
@@ -286,6 +289,28 @@ def _verified_channel_manager_headers(
     ]
 
 
+def _verified_control_execution_org_headers(
+    values, token: str, method: str, path: str, subject: str, tenant_id: str, organization_id: str
+) -> list[tuple[str, str]]:
+    captured = {CONTROL_EXECUTION_ORG_HEADER: [], CONTROL_EXECUTION_SIGNATURE_HEADER: []}
+    for header in values:
+        name = str(header.name or "").strip().lower()
+        if name in captured:
+            captured[name].extend(bytes(value).decode("latin-1").strip() for value in header.values)
+    orgs = captured[CONTROL_EXECUTION_ORG_HEADER]
+    signatures = captured[CONTROL_EXECUTION_SIGNATURE_HEADER]
+    if len(orgs) != 1 or len(signatures) != 1:
+        return []
+    if not verify_control_execution_org(
+        token, method, path, subject, tenant_id, organization_id, orgs[0], signatures[0]
+    ):
+        return []
+    return [
+        (CONTROL_EXECUTION_ORG_HEADER, orgs[0]),
+        (CONTROL_EXECUTION_SIGNATURE_HEADER, signatures[0]),
+    ]
+
+
 def _verified_snapshot_headers(
     values,
     token: str,
@@ -390,27 +415,27 @@ class RuntimeGatewayService(
         except Exception:
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "memory reclaim unavailable")
 
-    async def GetWorkspaceMemoryActivity(self, request, context):  # noqa: N802
+    async def GetWorkspaceMemoryActivity(self, request, context):
         return gateway_pb2.RuntimeGatewayServiceGetWorkspaceMemoryActivityResponse(
             activity=await self._memory_command(request, context, "activity")
         )
 
-    async def PrepareWorkspaceMemoryReclaim(self, request, context):  # noqa: N802
+    async def PrepareWorkspaceMemoryReclaim(self, request, context):
         return gateway_pb2.RuntimeGatewayServicePrepareWorkspaceMemoryReclaimResponse(
             status=await self._memory_command(request, context, "prepare")
         )
 
-    async def ExecuteWorkspaceMemoryReclaim(self, request, context):  # noqa: N802
+    async def ExecuteWorkspaceMemoryReclaim(self, request, context):
         return gateway_pb2.RuntimeGatewayServiceExecuteWorkspaceMemoryReclaimResponse(
             status=await self._memory_command(request, context, "execute")
         )
 
-    async def GetWorkspaceMemoryReclaimStatus(self, request, context):  # noqa: N802
+    async def GetWorkspaceMemoryReclaimStatus(self, request, context):
         return gateway_pb2.RuntimeGatewayServiceGetWorkspaceMemoryReclaimStatusResponse(
             status=await self._memory_command(request, context, "status")
         )
 
-    async def FinishWorkspaceMemoryReclaim(self, request, context):  # noqa: N802
+    async def FinishWorkspaceMemoryReclaim(self, request, context):
         return gateway_pb2.RuntimeGatewayServiceFinishWorkspaceMemoryReclaimResponse(
             status=await self._memory_command(request, context, "finish")
         )
@@ -430,22 +455,22 @@ class RuntimeGatewayService(
             )
         return gateway_pb2.RebalanceRuntimeStatus(**value)
 
-    async def PrepareRebalance(self, request, context):  # noqa: N802
+    async def PrepareRebalance(self, request, context):
         return gateway_pb2.RuntimeGatewayServicePrepareRebalanceResponse(
             status=await self._rebalance(request, context, "prepare")
         )
 
-    async def GetRebalanceStatus(self, request, context):  # noqa: N802
+    async def GetRebalanceStatus(self, request, context):
         return gateway_pb2.RuntimeGatewayServiceGetRebalanceStatusResponse(
             status=await self._rebalance(request, context, "status")
         )
 
-    async def ResumeRebalance(self, request, context):  # noqa: N802
+    async def ResumeRebalance(self, request, context):
         return gateway_pb2.RuntimeGatewayServiceResumeRebalanceResponse(
             status=await self._rebalance(request, context, "resume")
         )
 
-    async def Proxy(self, request_iterator, context):  # noqa: N802
+    async def Proxy(self, request_iterator, context):
         try:
             first = await anext(request_iterator)
         except StopAsyncIteration:
@@ -576,6 +601,11 @@ class RuntimeGatewayService(
                 tenant_id,
                 organization_id,
                 raw_query,
+            )
+        )
+        relay_headers.extend(
+            _verified_control_execution_org_headers(
+                head.headers, self._token, method, path, subject, tenant_id, organization_id
             )
         )
         relay_headers.extend(
