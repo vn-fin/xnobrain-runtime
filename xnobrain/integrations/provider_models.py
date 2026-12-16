@@ -3,11 +3,12 @@
 import time
 
 from .llm_router_support import (
-    LLM_ROUTER_DEFAULT_MODEL,
     LLM_ROUTER_PROVIDER_KEY,
     ROUTER_PROVIDER_BY_MODEL_OWNER,
     Any,
     Mapping,
+    brain_model,
+    inherits_model,
 )
 
 _REASONING_LEVELS = (
@@ -45,7 +46,7 @@ class ProviderModelsMixin:
             if not isinstance(item, Mapping):
                 continue
             model_id = str(item.get("id") or "").strip()
-            if not model_id or model_id in seen:
+            if inherits_model(model_id) or model_id in seen:
                 continue
             # Organization models bill the organization; only a Control
             # command that funds an organization run may use one.
@@ -93,11 +94,7 @@ class ProviderModelsMixin:
         return {
             "object": "list",
             "provider": LLM_ROUTER_PROVIDER_KEY,
-            "default_model": (
-                LLM_ROUTER_DEFAULT_MODEL
-                if any(item["id"] == LLM_ROUTER_DEFAULT_MODEL for item in models)
-                else str(models[0]["id"] if models else "")
-            ),
+            "default_model": brain_model(getattr(self, "root_profile", None), required=False),
             "data": models,
         }
 
@@ -156,10 +153,8 @@ class ProviderModelsMixin:
             values = {str(level).strip().lower() for level in raw}
             return [level for level in _REASONING_LEVELS if level in values]
         capabilities = item.get("capabilities")
-        if (
-            item.get("supportsThinking") is True
-            or isinstance(capabilities, Mapping)
-            and capabilities.get("reasoning") is True
+        if item.get("supportsThinking") is True or (
+            isinstance(capabilities, Mapping) and capabilities.get("reasoning") is True
         ):
             return ["low", "medium", "high"]
         return []
@@ -214,7 +209,7 @@ class ProviderModelsMixin:
         result = []
         for item in rows:
             model_id = str(item.get("id") or "").strip()
-            if model_id in collapsed_ids:
+            if inherits_model(model_id) or model_id in collapsed_ids:
                 continue
             normalized = dict(item)
             if model_id in collapsible:
