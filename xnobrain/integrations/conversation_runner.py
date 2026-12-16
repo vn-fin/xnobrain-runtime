@@ -441,6 +441,9 @@ class ConversationRunnerMixin:
             self._mark_agent_active(name)
             try:
                 if binding:
+                    # The child has its own memory, so the run grant travels on
+                    # stdin with the message: never in argv, env, or a file.
+                    grant = str(prepared.get("_mcp_grant") or "")
                     result = await self._run_profile_command(
                         name,
                         [
@@ -449,11 +452,13 @@ class ConversationRunnerMixin:
                             # Keep the message flag (-z, or --query after
                             # `chat`); the worker reads its value from stdin.
                             *prepared["command"][1:-1],
+                            *(["--xnobrain-grant-stdin"] if grant else []),
                             "--xnobrain-input-stdin",
                         ],
                         engine=str(prepared.get("engine") or "xnobrain"),
                         timeout_seconds=prepared["timeout_seconds"],
-                        input_bytes=prepared["message"].encode("utf-8"),
+                        input_bytes=(f"{grant}\n" if grant else "").encode("ascii")
+                        + prepared["message"].encode("utf-8"),
                     )
                 else:
                     result = await self._run_profile_command(

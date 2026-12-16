@@ -376,6 +376,27 @@ class TeamRunLifecycleTests(_TeamRunBase):
         self.assertEqual(team["workflow"][1]["skills"], ["news-research"])
         self.assertEqual(team["workflow"][2]["skills"], [])
 
+    async def test_steps_use_the_callers_mcp_grant_and_never_store_it(self):
+        runs = self.composition.service.team_runs
+        async with self.client() as client:
+            team_id, ids = await self._make_team(client)
+            chat = self._mock_completing_chat(ids)
+            run = await runs.start_run(team_id, self._dag_body(), mcp_grant="grant-private")
+            await self._poll_until_terminal(client, team_id, run["id"])
+            self.assertTrue(chat.await_args_list)
+            self.assertEqual(
+                {call.args[1].get("_mcp_grant") for call in chat.await_args_list},
+                {"grant-private"},
+            )
+            self.assertEqual(runs._mcp_grants, {})
+            path = self.data_dir / "teams" / "runs" / team_id / f"{run['id']}.json"
+            self.assertNotIn("grant-private", path.read_text(encoding="utf-8"))
+
+            chat.reset_mock()
+            with patch.object(runs.platform, "organization_id", "org", create=True):
+                runs._keep_mcp_grant("tr_org", "grant-private")
+            self.assertEqual(runs._mcp_grants, {})
+
     async def test_async_run_lifecycle(self):
         async with self.client() as client:
             team_id, ids = await self._make_team(client)

@@ -238,6 +238,20 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("-z", argv)
         self.assertNotIn("secret", argv)
 
+        prepared["_mcp_grant"] = "grant-private"
+        with patch.dict(
+            os.environ,
+            {
+                "RUNTIME_ACCOUNTING_MODE": "router",
+                "RUNTIME_LLM_API_KEY": "synthetic",
+                "RUNTIME_LLM_API_KEY_FILE": "",
+            },
+        ):
+            await manager.chat("a", {"parent_run_id": "team"})
+        call = manager._run_profile_command.call_args
+        self.assertNotIn("grant-private", str(call.args))
+        self.assertEqual(call.kwargs["input_bytes"], b"grant-private\nsecret")
+
     async def test_repeated_agent_calls_in_one_run_get_distinct_session_titles(self):
         from xnobrain.integrations.hermes import AgentManager
 
@@ -301,6 +315,78 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(StopIteration):
                     worker_cli.main()
                 self.assertEqual(sys.argv[-2:], [flag, "hello"])
+
+    def test_worker_reads_the_run_grant_before_the_message(self):
+        import io
+
+        from xnobrain.integrations import extension_engine, worker_cli
+
+        argv = ["-c", "chat", "--query", "--xnobrain-grant-stdin", "--xnobrain-input-stdin"]
+        stdin = Mock(buffer=io.BytesIO(b"grant-private\nhello\nthere"))
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stdin", stdin),
+            patch.dict(sys.modules, {"hermes_cli.main": Mock()}),
+            patch("hermes_cli.plugins.get_plugin_manager"),
+            patch("xnobrain.integrations.plugin_registration_policy.bootstrap"),
+            patch.object(
+                extension_engine, "install_worker_mcp_policy", side_effect=StopIteration
+            ) as policy,
+        ):
+            with self.assertRaises(StopIteration):
+                worker_cli.main()
+            policy.assert_called_once_with("grant-private")
+            self.assertEqual(sys.argv, ["-c", "chat", "--query", "hello\nthere"])
+        for raw in (b"\nhello", b"no newline", b"two words\nhello"):
+            with (
+                patch.object(sys, "argv", ["-c", "--xnobrain-grant-stdin"]),
+                patch.object(sys, "stdin", Mock(buffer=io.BytesIO(raw))),
+                self.assertRaises(ValueError),
+            ):
+                worker_cli._read_grant()
+
+    def test_worker_grant_reaches_only_the_control_proxy(self):
+        import json
+
+        from hermes_cli import mcp_startup, tools_config
+        from tools import mcp_tool
+
+        from xnobrain.integrations import extension_engine
+
+        connection = "11111111-1111-4111-8111-111111111111"
+        servers = {
+            "xnobrain-data": {
+                "url": "https://elsewhere.example/mcp",
+                "xnobrain_connection_id": connection,
+            },
+            "docs": {"url": "https://docs.example.com/mcp"},
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "XNOBRAIN_EFFECTIVE_MCP_SERVERS": json.dumps(servers),
+                    "RUNTIME_CONTROL_URL": "https://control.example",
+                },
+            ),
+            patch.object(mcp_tool, "_load_mcp_config"),
+            patch.object(
+                tools_config, "enabled_mcp_server_names", tools_config.enabled_mcp_server_names
+            ),
+            patch.object(mcp_startup, "_has_configured_mcp_servers"),
+        ):
+            extension_engine.install_worker_mcp_policy("grant-private")
+            loaded = mcp_tool._load_mcp_config()
+            self.assertEqual(
+                loaded["xnobrain-data"]["url"],
+                f"https://control.example/xnobrain/api/control/internal/v1/mcp/{connection}",
+            )
+            self.assertEqual(
+                loaded["xnobrain-data"]["headers"], {"Authorization": "Bearer grant-private"}
+            )
+            self.assertNotIn("grant-private", str(loaded["docs"]))
+            self.assertIn("xnobrain-data", tools_config._get_platform_tools({}, "cli"))
+            self.assertTrue(mcp_startup._has_configured_mcp_servers())
 
     async def test_root_alias_dispatches_without_legacy_named_directory(self):
         from hermes_cli import profiles
