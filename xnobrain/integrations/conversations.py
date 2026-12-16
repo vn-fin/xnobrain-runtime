@@ -224,6 +224,39 @@ def _compaction_display_plan(
     return hidden, patches
 
 
+def _question_links(conn: sqlite3.Connection, session_id: str, hidden: set[Any]) -> dict[Any, Any]:
+    """Map each visible answer to the id of the visible question that started its turn.
+
+    A turn ends at its answer, so an answer whose question row is missing or undone
+    gets no link instead of the previous question.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+    if not {"id", "role", "content"} <= columns:
+        return {}
+    # User text can hold whole attachments, so only answers bring their content.
+    selected = ["id", "role", "CASE WHEN role = 'assistant' THEN content END AS content"]
+    optional = ("finish_reason", "tool_calls", "active", "compacted")
+    selected += [column for column in optional if column in columns]
+    links: dict[Any, Any] = {}
+    question = None
+    for raw_row in conn.execute(
+        f"SELECT {', '.join(selected)} FROM messages WHERE session_id = ? ORDER BY rowid",
+        (session_id,),
+    ):
+        row = dict(raw_row)
+        if row["id"] in hidden:
+            # Compaction copies do not start a turn; a question the user undid does.
+            if row["role"] == "user" and row.get("active") == 0 and not row.get("compacted"):
+                question = None
+        elif row["role"] == "user":
+            question = row["id"]
+        elif _is_visible_message(row):
+            if question is not None:
+                links[row["id"]] = question
+            question = None
+    return links
+
+
 def _is_visible_message(row: Mapping[str, Any]) -> bool:
     role = str(row.get("role") or "").strip().lower()
     if role == "user":
@@ -1149,8 +1182,11 @@ class ConversationsMixin:
             return []
         conn = self._open_readonly_db(db_path)
         try:
+            # One snapshot: a compaction can commit between the plan and the rows.
+            conn.execute("BEGIN")
             order_by = self._preferred_order_column(conn, "messages", descending=False)
             hidden, patches = _compaction_display_plan(conn, session_id)
+            questions = _question_links(conn, session_id, hidden)
             sql = "SELECT * FROM messages WHERE session_id = ?"
             if order_by:
                 sql += f" ORDER BY {order_by} ASC"
@@ -1163,6 +1199,8 @@ class ConversationsMixin:
                 if row_dict.get("id") in hidden:
                     continue
                 row_dict.update(patches.get(row_dict.get("id"), {}))
+                if row_dict.get("id") in questions:
+                    row_dict["question_id"] = questions[row_dict["id"]]
                 result.append(display_message(row_dict))
             return result
         except sqlite3.Error:
@@ -1209,6 +1247,8 @@ class ConversationsMixin:
             return {"messages": [], "next_cursor": None}
         conn = self._open_readonly_db(db_path)
         try:
+            # One snapshot: a compaction can commit between the plan and the rows.
+            conn.execute("BEGIN")
             spec = self._message_order_spec(conn)
             if spec is None:
                 if cursor is not None:
@@ -1246,6 +1286,7 @@ class ConversationsMixin:
             done = False
 
             hidden, patches = _compaction_display_plan(conn, session_id)
+            questions = _question_links(conn, session_id, hidden)
             while not done:
                 where_parts = ["session_id = ?"]
                 params: list[Any] = [session_id]
@@ -1287,6 +1328,8 @@ class ConversationsMixin:
                     if row_dict.get("id") in hidden:
                         continue
                     row_dict.update(patches.get(row_dict.get("id"), {}))
+                    if row_dict.get("id") in questions:
+                        row_dict["question_id"] = questions[row_dict["id"]]
 
                     is_visible = _is_visible_message(row_dict)
                     if visible_count < limit:

@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from xnobrain.app import XNOBrainApplication
-from xnobrain.integrations import AgentManager, GlobalConfigManager
+from xnobrain.integrations import AgentManager, GlobalConfigManager, conversations
 from xnobrain.integrations.team_room_isolation import SESSION_PREFIX
 from xnobrain.trusted_context import (
     TRUSTED_CONVERSATION_CONTEXT_HEADER,
@@ -822,6 +822,79 @@ class ConversationMessagesPaginationTests(unittest.IsolatedAsyncioTestCase):
             [m["content"] for m in older["messages"] + newest["messages"]],
             [turn[1] for turn in turns],
         )
+
+    async def test_answers_name_the_question_that_started_their_turn(self) -> None:
+        session_id = self._create_session("Question links")
+        called = {"tool_calls": '[{"id": "call-1"}]', "finish_reason": "tool_calls"}
+        ids = self._insert_history(
+            session_id,
+            [
+                ("user", "question A", 100.1, 0, 1),
+                ("assistant", "answer A", 101.1, 0, 1),
+                # The row of question B is missing from storage.
+                ("assistant", "answer B", 103.1, 0, 1),
+                ("user", "question C", 104.1, 0, 1),
+                ("assistant", "", 105.1, 0, 1, called),
+                # Compaction runs in the middle of turn C and copies the turns before it.
+                ("user", f"{SUMMARY}\n{SUMMARY_END}", 105.5, 1, 0),
+                ("assistant", "answer B", 103.1, 1, 0),
+                ("user", "question C", 104.1, 1, 0),
+                ("assistant", "", 105.1, 1, 0, called),
+                ("assistant", "answer C", 106.1, 1, 0),
+                ("user", "undone", 107.1, 0, 0),
+                ("assistant", "answer without a question", 108.1, 1, 0),
+            ],
+        )
+        expected = {ids[1]: ids[0], ids[9]: ids[3]}
+        async with self.client() as client:
+            for query in ("", "&limit=1", "&limit=2", "&limit=50"):
+                messages: list[dict] = []
+                cursor: str | None = ""
+                while cursor is not None:
+                    page = await self._page(
+                        client, session_id, f"{query}&cursor={cursor}" if query else ""
+                    )
+                    messages += page["messages"]
+                    cursor = page.get("next_cursor")
+                links = {
+                    str(m["id"]): str(m["question_id"]) for m in messages if "question_id" in m
+                }
+                self.assertEqual(links, expected, query)
+
+    async def test_compaction_committed_during_a_read_stays_out_of_it(self) -> None:
+        turns = [("user", "question", 100.1), ("assistant", "answer", 101.1)]
+        plan = conversations._compaction_display_plan
+
+        def plan_then_compact(conn, session_id):
+            result = plan(conn, session_id)
+            with closing(sqlite3.connect(self.root / "state.db")) as writer, writer:
+                writer.execute(
+                    "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?",
+                    (session_id,),
+                )
+            self._insert_history(
+                session_id,
+                [
+                    ("user", f"{SUMMARY}\n{SUMMARY_END}", 101.5, 1, 0),
+                    *((*turn, 1, 0) for turn in turns),
+                ],
+            )
+            return result
+
+        for query in ("", "&limit=10"):
+            with self.subTest(query=query):
+                session_id = self._create_session(f"Compaction inside a read {query}")
+                self._insert_history(session_id, [(*turn, 1, 0) for turn in turns])
+                with closing(sqlite3.connect(self.root / "state.db")) as conn:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                async with self.client() as client:
+                    with patch.object(conversations, "_compaction_display_plan", plan_then_compact):
+                        during = await self._page(client, session_id, query)
+                    after = await self._page(client, session_id, query)
+                for page in (during, after):
+                    self.assertEqual(
+                        [m["content"] for m in page["messages"]], [turn[1] for turn in turns]
+                    )
 
 
 if __name__ == "__main__":
