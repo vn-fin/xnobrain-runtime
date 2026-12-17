@@ -2,7 +2,7 @@
 
 from typing import Any, Callable
 
-from ...trusted_context import TrustedRequestContext, from_request
+from ...trusted_context import TrustedRequestContext
 
 Operation = tuple[Callable[[], Any], str, int]
 
@@ -12,14 +12,10 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     path = getattr(request, "path_params", {}) or {}
     query = getattr(request, "query_params", {}) or {}
     bot_id = path.get("bot_id", "")
-    headers = getattr(request, "headers", {}) or {}
-    user_id = str(headers.get("x-xnobrain-org-admin-user") or "").strip()
-    principal = from_request(request)
-    trusted = (
-        TrustedRequestContext(subject=principal.subject, tenant_id=principal.tenant_id)
-        if principal.subject and not principal.organization_id
-        else None
-    )
+    trusted = getattr(getattr(request, "state", None), "channel_bot_admin", None)
+    if not isinstance(trusted, TrustedRequestContext):
+        return {}
+    user_id = trusted.subject
     return {
         "channel_bots_list": (
             service.list_bots,

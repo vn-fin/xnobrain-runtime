@@ -234,6 +234,10 @@ def _active_values() -> tuple[str, ...]:
         values.update(all_values())
     except Exception:
         pass
+    for env_key in ("RUNTIME_WORKSPACE_COST_KEY",):
+        env_value = str(os.environ.get(env_key) or "").strip()
+        if len(env_value) >= _MIN_REDACTABLE_LENGTH:
+            values.add(env_value)
     result = tuple(sorted(values, key=len, reverse=True))
     with _REDACTION_LOCK:
         _value_cache = (now, result)
@@ -526,7 +530,7 @@ def _install_subprocess_env_guard() -> None:
     """Keep channel credential env vars out of every agent-owned subprocess."""
     from tools.environments import local
 
-    names = channel_credential_envs()
+    names = channel_credential_envs() | {"RUNTIME_WORKSPACE_COST_KEY"}
     with _INSTALL_LOCK:
         local._HERMES_PROVIDER_ENV_BLOCKLIST = frozenset(
             set(local._HERMES_PROVIDER_ENV_BLOCKLIST) | names

@@ -1,7 +1,9 @@
 """Request-local workload credentials and attribution. No process env mutation."""
 
+import hmac
 import os
 import re
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -56,8 +58,42 @@ def accounting_binding(agent_id, context_id="personal", conversation_id=""):
     }
 
 
+def sign_workspace_usage(headers):
+    """Bind managed inference to the execution VM independently of the payer."""
+    from .workload_identity import WorkloadIdentityError, resolve_service_identity
+
+    headers.pop("X-XNOBrain-Workspace-Proof", None)
+    workspace = os.environ.get("RUNTIME_WORKSPACE_ID", "").strip()
+    key = os.environ.get("RUNTIME_WORKSPACE_COST_KEY", "").strip()
+    if not workspace or not key:
+        try:
+            identity = resolve_service_identity()
+        except WorkloadIdentityError:
+            return
+        if not identity or identity.kind != "source":
+            return
+        workspace = workspace or identity.workspace_id
+        key = key or identity.cost_key
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", workspace) or not re.fullmatch(
+        r"[0-9a-f]{64}", key
+    ):
+        return
+    stamp = str(int(time.time()))
+    fields = [stamp, workspace]
+    for name in ("Agent", "Conversation", "Run"):
+        fields.append(str(headers.get(f"X-GoRouter-{name}-Id") or ""))
+    payload = "\n".join(fields).encode()
+    signature = hmac.digest(key.encode(), payload, "sha256").hex()
+    headers["X-XNOBrain-Workspace-Proof"] = f"v1.{stamp}.{workspace}.{signature}"
+
+
 def current_accounting():
-    return _CURRENT.get()
+    current = _CURRENT.get()
+    if not current:
+        return current
+    headers = dict(current["headers"])
+    sign_workspace_usage(headers)
+    return {**current, "headers": headers}
 
 
 @contextmanager

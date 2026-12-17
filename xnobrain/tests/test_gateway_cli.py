@@ -301,5 +301,85 @@ class GatewayGroupAccessTests(unittest.TestCase):
             self.assertEqual(access, "approval")
 
 
+class GatewayBotIsolationTests(unittest.TestCase):
+    def test_multiplex_filters_blocked_bot_and_emptied_allowlist_disables_multiplex(self):
+        from types import SimpleNamespace
+
+        from gateway import config as gateway_config
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            profiles = root / "profiles"
+            good = profiles / "good-agent"
+            blocked = profiles / "legacy-bot"
+            good.mkdir(parents=True)
+            blocked.mkdir(parents=True)
+            (blocked / "channel_bot.json").write_text('{"channel":"telegram"}', encoding="utf-8")
+
+            original_load = gateway_config.load_gateway_config
+            try:
+                fake_cfg = SimpleNamespace(
+                    multiplex_profiles=True,
+                    multiplex_profile_allowlist=["good-agent", "legacy-bot"],
+                    platforms={},
+                )
+                gateway_config.load_gateway_config = lambda *a, **kw: fake_cfg
+                gateway_cli.install_gateway_platform_credential_gate()
+                with mock.patch.dict(
+                    "os.environ",
+                    {
+                        "HERMES_HOME": str(root),
+                        "HERMES_PROFILES_ROOT": str(profiles),
+                        "RUNTIME_WORKSPACE_OWNER_KIND": "personal",
+                    },
+                    clear=False,
+                ):
+                    loaded = gateway_config.load_gateway_config()
+                    self.assertTrue(loaded.multiplex_profiles)
+                    self.assertEqual(loaded.multiplex_profile_allowlist, ["good-agent"])
+
+                    fake_cfg.multiplex_profile_allowlist = ["legacy-bot"]
+                    loaded_empty = gateway_config.load_gateway_config()
+                    self.assertFalse(loaded_empty.multiplex_profiles)
+                    self.assertEqual(loaded_empty.multiplex_profile_allowlist, [])
+            finally:
+                gateway_config.load_gateway_config = original_load
+
+    def test_blocked_bot_profile_disables_adapters_without_deleting_files(self):
+        from types import SimpleNamespace
+
+        from gateway import config as gateway_config
+
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "legacy-bot"
+            profile.mkdir(parents=True)
+            bot_file = profile / "channel_bot.json"
+            bot_file.write_text('{"channel":"telegram","status":"active"}', encoding="utf-8")
+
+            original_load = gateway_config.load_gateway_config
+            try:
+                tg = SimpleNamespace(enabled=True)
+                fake_cfg = SimpleNamespace(
+                    multiplex_profiles=False,
+                    multiplex_profile_allowlist=[],
+                    platforms={"telegram": tg},
+                )
+                gateway_config.load_gateway_config = lambda *a, **kw: fake_cfg
+                gateway_cli.install_gateway_platform_credential_gate()
+                with mock.patch.dict(
+                    "os.environ",
+                    {
+                        "HERMES_HOME": str(profile),
+                        "RUNTIME_WORKSPACE_OWNER_KIND": "personal",
+                    },
+                    clear=False,
+                ):
+                    loaded = gateway_config.load_gateway_config()
+                    self.assertFalse(loaded.platforms["telegram"].enabled)
+                    self.assertTrue(bot_file.is_file())
+            finally:
+                gateway_config.load_gateway_config = original_load
+
+
 if __name__ == "__main__":
     unittest.main()

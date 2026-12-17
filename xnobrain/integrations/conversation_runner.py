@@ -1351,10 +1351,13 @@ class ConversationRunnerMixin:
                         getattr(agent, "async_client", None),
                     ):
                         if client is not None and hasattr(client, "_custom_headers"):
-                            client._custom_headers = {
+                            merged = {
                                 **(client._custom_headers or {}),
                                 **accounting["headers"],
                             }
+                            if "X-XNOBrain-Workspace-Proof" not in accounting["headers"]:
+                                merged.pop("X-XNOBrain-Workspace-Proof", None)
+                            client._custom_headers = merged
                 manager._install_provider_runtime_request_guard(agent)
                 from .router_error_policy import install_provider_retry_progress
 

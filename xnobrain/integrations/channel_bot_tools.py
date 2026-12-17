@@ -11,6 +11,7 @@ import copy
 import json
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -21,7 +22,7 @@ from ..services.base import ServiceError
 from ..trusted_context import TrustedRequestContext
 
 _LOCK = threading.RLock()
-_BINDINGS: dict[str, Any] = {}
+_BINDINGS: dict[str, tuple[Any, TrustedRequestContext]] = {}
 _SCHEMAS: dict[str, Any] = {}
 
 TOOL_NAME = "xnobrain_channel_bots"
@@ -181,7 +182,9 @@ def _with_next_steps(bot: dict[str, Any]) -> dict[str, Any]:
     return bot
 
 
-def _dispatch(service: Any, request: ChannelBotsArguments) -> dict[str, Any]:
+def _dispatch(
+    service: Any, request: ChannelBotsArguments, principal: TrustedRequestContext
+) -> dict[str, Any]:
     if request.action == "list":
         result = service.list_bots()
         items = result.get("items") if isinstance(result, dict) else None
@@ -201,16 +204,18 @@ def _dispatch(service: Any, request: ChannelBotsArguments) -> dict[str, Any]:
         return {"activity": service.activity(bot_id, request.cursor)}
     if request.action == "create":
         body = ChannelBotCreate.model_validate(request.bot).model_dump()
-        return {"bot": _with_next_steps(_public_bot(service.create_bot(body)))}
+        return {"bot": _with_next_steps(_public_bot(service.create_bot(body, trusted=principal)))}
     body = ChannelBotPatch.model_validate(request.bot).model_dump(exclude_unset=True)
-    return {"bot": _with_next_steps(_public_bot(service.patch_bot(bot_id, body)))}
+    trusted = replace(principal, channel_manage_agent_id=bot_id)
+    updated = service.patch_bot(bot_id, body, trusted=trusted)
+    return {"bot": _with_next_steps(_public_bot(updated))}
 
 
 def call(name, args, **kwargs):
     session = str(kwargs.get("session_id") or "")
     with _LOCK:
-        service = _BINDINGS.get(session)
-    if service is None:
+        binding = _BINDINGS.get(session)
+    if binding is None:
         return _error("channel_bots_authority_required")
     if _credential_key(args if isinstance(args, dict) else {}):
         return _error(
@@ -219,7 +224,8 @@ def call(name, args, **kwargs):
         )
     try:
         request = ChannelBotsArguments.model_validate(args or {})
-        payload = _dispatch(service, request)
+        service, principal = binding
+        payload = _dispatch(service, request, principal)
     except ValidationError:
         return _error("invalid_channel_bots_request")
     except ServiceError as error:
@@ -275,12 +281,7 @@ def register_tools(profile_dir):
 
 @contextmanager
 def bind_run(service, session, principal=None):
-    if service is None or not (
-        isinstance(principal, TrustedRequestContext)
-        and bool(principal.subject)
-        and bool(str(principal.organization_id or ""))
-        and bool(str(principal.channel_manage_agent_id or ""))
-    ):
+    if service is None or not _signed_manager(principal, BRAIN_AGENT_ID):
         yield False
         return
     session = str(session or "")
@@ -291,7 +292,7 @@ def bind_run(service, session, principal=None):
                 status=409,
                 code="channel_bots_session_busy",
             )
-        _BINDINGS[session] = service
+        _BINDINGS[session] = (service, principal)
     try:
         yield True
     finally:

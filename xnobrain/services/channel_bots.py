@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,6 +19,7 @@ from typing import Any, Mapping
 import httpx
 
 from ..integrations import control_channel_credentials, zalo_channels
+from ..integrations.channel_bot_workspace import BOT_FILE, blocked_bot_profile
 from ..integrations.channel_platforms import get_platform
 from ..repositories.channels import DEFAULT_GROUP_DAILY_LIMIT, MAX_GROUP_DAILY_LIMIT
 from ..trusted_context import TrustedRequestContext
@@ -32,7 +34,6 @@ except Exception:  # pragma: no cover - fixed-offset fallback
     _ACTIVITY_TIMEZONE = timezone.utc
 
 _LOGGER = logging.getLogger(__name__)
-BOT_FILE = "channel_bot.json"
 V2_CHANNELS = {
     "Telegram": "telegram",
     "Zalo": "zalo_bot",
@@ -326,6 +327,8 @@ class ChannelBotsService:
         return path
 
     def _read_bot(self, profile: Path) -> dict[str, Any] | None:
+        if blocked_bot_profile(profile):
+            return None
         path = self._bot_path(profile)
         if not path.is_file():
             return None
@@ -778,6 +781,10 @@ class ChannelBotsService:
                 status=500,
                 code="channel_bot_config_invalid",
             )
+        if trusted is not None and trusted.organization_id:
+            # Creation signs the collection path. Only the allocated profile ID
+            # may receive this channel-management grant.
+            trusted = replace(trusted, channel_manage_agent_id=bot_id)
         profile = self.channels._profile(bot_id)
         self._ensure_workspace_cwd(bot_id, profile)
         now = time.time()

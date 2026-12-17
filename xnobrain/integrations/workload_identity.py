@@ -36,6 +36,7 @@ class WorkloadIdentity:
     token: str = field(repr=False)
     kind: str
     token_fingerprint: str = field(repr=False)
+    cost_key: str = field(default="", repr=False, compare=False)
 
     @property
     def cache_fingerprint(self) -> tuple[str, ...]:
@@ -126,6 +127,7 @@ def _source_identity(
         tenant_id=tenant_id,
         token=token,
         kind="source",
+        cost_key=str(value.get("cost_key") or ""),
         token_fingerprint=_token_fingerprint(token),
     )
 
@@ -191,6 +193,7 @@ def _service_source_identity(value: dict) -> WorkloadIdentity:
         tenant_id=tenant_id,
         token=token,
         kind="source",
+        cost_key=str(value.get("cost_key") or ""),
         token_fingerprint=_token_fingerprint(token),
     )
 

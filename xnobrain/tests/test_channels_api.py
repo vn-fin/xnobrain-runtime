@@ -518,6 +518,99 @@ class ChannelWriteTests(unittest.IsolatedAsyncioTestCase):
         cleared_null = self.service.patch_telegram("agent-1", {"model": None})
         self.assertIsNone(cleared_null["model"])
 
+    async def test_personal_bot_quarantine_and_org_bot_owner_binding(self):
+        from xnobrain.integrations.channel_bot_workspace import blocked_bot_profile
+        from xnobrain.services.channel_bots import ChannelBotsService
+        from xnobrain.trusted_context import TrustedRequestContext
+
+        legacy_bot = self.profiles / "legacy-bot"
+        legacy_bot.mkdir(parents=True)
+        (legacy_bot / "config.yaml").write_text(
+            "platforms:\n  telegram:\n    enabled: true\n", encoding="utf-8"
+        )
+        bot_marker = legacy_bot / "channel_bot.json"
+        bot_marker.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "name": "Legacy",
+                    "channel": "Telegram",
+                    "status": "active",
+                    "config": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Personal workspace: blocked_bot_profile quarantines it, list_bots omits it,
+        # turn rejects it, and files stay untouched.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "RUNTIME_WORKSPACE_OWNER_KIND": "personal",
+                "RUNTIME_INTERNAL_SERVICE_TOKEN": "internal-tok",
+                "FT_ENABLE_AGENT_CHANNELS": "true",
+            },
+            clear=False,
+        ):
+            self.assertTrue(blocked_bot_profile(legacy_bot))
+            platform = self.service.platform
+            platform.channels = self.service
+            bots_service = ChannelBotsService(platform)
+            self.assertEqual(bots_service.list_bots()["items"], [])
+            with self.assertRaises(ServiceError) as raised:
+                await self.service.run_internal_turn(
+                    {
+                        "agent_id": "legacy-bot",
+                        "platform": "telegram",
+                        "thread_id": "123",
+                        "thread_type": "dm",
+                        "sender_id": "789",
+                        "sender_name": "Nam",
+                        "text": "hi",
+                        "message_id": "m-1",
+                        "ts": 1_700_000_000,
+                    },
+                    "internal-tok",
+                )
+            self.assertEqual(raised.exception.code, "channel_owner_mismatch")
+            self.assertTrue(bot_marker.is_file())
+
+        # Organization workspace: create_bot writes an owner binding accepted by blocked_bot_profile.
+        def _create_agent(payload):
+            profile = self.profiles / "org-bot-1"
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+            return {"id": "org-bot-1", "name": "org-bot-1"}
+
+        platform.create_agent = _create_agent
+        platform.update_agent_config = lambda *a, **kw: None
+        platform.set_toolsets = lambda *a, **kw: None
+        org_env = {
+            "RUNTIME_WORKSPACE_OWNER_KIND": "organization",
+            "RUNTIME_WORKSPACE_OWNER_TENANT_ID": "organization-org-1",
+            "RUNTIME_WORKSPACE_ORGANIZATION_ID": "org-1",
+            "FT_ENABLE_AGENT_CHANNELS": "true",
+        }
+        trusted = TrustedRequestContext(
+            subject="admin-1",
+            tenant_id="organization-org-1",
+            organization_id="org-1",
+        )
+        with mock.patch.dict(os.environ, org_env, clear=False):
+            bots_service = ChannelBotsService(platform)
+            created = bots_service.create_bot(
+                {"name": "Org Bot", "channel": "Telegram", "model": "gpt-4o"},
+                trusted=trusted,
+            )
+            self.assertEqual(created["id"], "org-bot-1")
+            org_profile = self.profiles / "org-bot-1"
+            self.assertFalse(blocked_bot_profile(org_profile))
+            owner = self.service.repository.read_owner(org_profile)
+            self.assertEqual(owner["owner_kind"], "organization")
+            self.assertEqual(owner["organization_id"], "org-1")
+            self.assertEqual(owner["agent_id"], "org-bot-1")
+            self.assertIn("org-bot-1", [item["id"] for item in bots_service.list_bots()["items"]])
+
         # Service-level validation rejects invalid values
         with self.assertRaises(ServiceError) as err:
             self.service.patch_telegram("agent-1", {"model": "x" * 257})
