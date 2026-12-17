@@ -262,6 +262,19 @@ class ConversationRunServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agents.received["conversation_id"], "session-one")
         self.assertEqual(self.agents.received["ownership_context"]["id"], "personal")
 
+    async def test_idle_observer_receives_heartbeats(self) -> None:
+        record = await self.service.start_run(
+            "agent-one", "session-one", {"input": "Slow work", "model": "test/model"}
+        )
+        await self.wait_for_revision(record["id"], 2)
+        observer = self.service.events(
+            "agent-one", "session-one", record["id"], after=2, heartbeat_seconds=0.01
+        )
+        self.assertIsNone(await asyncio.wait_for(anext(observer), timeout=5))
+        await observer.aclose()
+        self.agents.release.set()
+        await asyncio.wait_for(self.agents.finished.wait(), timeout=1)
+
     async def test_conflicting_context_input_is_rejected_before_budget_or_dispatch(self) -> None:
         with self.assertRaisesRegex(Exception, "conflicts") as caught:
             await self.service.start_run(

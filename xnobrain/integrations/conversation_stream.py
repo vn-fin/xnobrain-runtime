@@ -486,6 +486,10 @@ class ConversationStreamMixin:
                     "tool": normalized_tool,
                     "preview": preview or "",
                 }
+                if normalized_tool.startswith("mcp__xnb"):
+                    from .managed_mcp import connector_name
+
+                    event["connector"] = connector_name(normalized_tool)
                 if kwargs.get("tool_call_id"):
                     event["tool_call_id"] = str(kwargs["tool_call_id"])
                 if isinstance(args, Mapping):

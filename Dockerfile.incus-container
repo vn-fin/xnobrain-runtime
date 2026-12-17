@@ -131,10 +131,20 @@ RUN --mount=type=cache,target=/root/.npm \
     npm install -g --no-audit --no-fund --include=optional \
       "agent-browser@${AGENT_BROWSER_VERSION}" pnpm
 
-RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# Ubuntu's "chromium" package is only a stub that asks for a snap, so use the
+# real browser the engine installer already downloaded. It lands under /root,
+# which the unprivileged runtime user cannot read; move it to a shared path.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mv /root/.cache/ms-playwright /opt/ms-playwright \
+    && chmod -R a+rX,go-w /opt/ms-playwright \
+    && chrome="$(find /opt/ms-playwright -path '*/chromium-*' -type f -name chrome | head -1)" \
+    && test -x "$chrome" \
+    && ln -sfn "$chrome" /usr/local/bin/chromium \
+    && /usr/local/bin/chromium --version
 
-ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium
 
 COPY requirements.txt /tmp/requirements.txt
 RUN --mount=type=cache,target=/root/.cache/uv \

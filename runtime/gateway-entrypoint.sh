@@ -39,6 +39,11 @@ elif [ -n "${RUNTIME_HERMES_HOME:-}" ]; then
   export HERMES_HOME HERMES_ROOT_PROFILE HERMES_PROFILES_ROOT
 fi
 
+# systemd does not inherit the image ENV, so name the bundled browser here.
+if [ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" ] && [ -x /usr/local/bin/chromium ]; then
+  export AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium
+fi
+
 # Under systemd the gateway shares the workspace with Runtime's own API port.
 export RUNTIME_INTERNAL_URL="${RUNTIME_INTERNAL_URL:-http://127.0.0.1:${API_SERVER_PORT:-3000}}"
 

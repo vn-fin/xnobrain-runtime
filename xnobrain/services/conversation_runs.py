@@ -1117,8 +1117,12 @@ class ConversationRunService:
         conversation_id: str,
         run_id: str,
         after: int = 0,
-    ) -> AsyncIterator[dict[str, Any]]:
+        *,
+        heartbeat_seconds: float | None = None,
+    ) -> AsyncIterator[dict[str, Any] | None]:
+        """Yield persisted events in order; ``None`` marks an idle heartbeat."""
         cursor = max(0, int(after or 0))
+        last_sent = time.monotonic()
         while True:
             record = self.get_run(agent_id, conversation_id, run_id)
             pending = self.repository.list_conversation_run_events(
@@ -1130,6 +1134,10 @@ class ConversationRunService:
             for event in pending:
                 cursor = max(cursor, int(event.get("sequence") or 0))
                 yield event
+                last_sent = time.monotonic()
+            if heartbeat_seconds and time.monotonic() - last_sent >= heartbeat_seconds:
+                yield None
+                last_sent = time.monotonic()
             if record.get("status") in TERMINAL_STATUSES and cursor >= int(
                 record.get("revision") or 0
             ):

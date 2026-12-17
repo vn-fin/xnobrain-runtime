@@ -11,6 +11,8 @@ from ..services import EXPECTED_ERRORS
 from ..services.public_text import public_error_message
 from ..trusted_context import from_request
 
+RUN_STREAM_HEARTBEAT_SECONDS = 15.0
+
 
 class StreamingHandlers:
     async def workspace_event_stream(self, request: Request) -> StreamingResponse:
@@ -382,7 +384,13 @@ class StreamingHandlers:
                     conversation_id,
                     run_id,
                     cursor,
+                    heartbeat_seconds=RUN_STREAM_HEARTBEAT_SECONDS,
                 ):
+                    if item is None:
+                        # A tool can stay silent for minutes; proxies drop an
+                        # idle connection long before that.
+                        yield b": keep-alive\n\n"
+                        continue
                     self.service.authorize_conversation(agent_id, conversation_id, trusted)
                     sequence = int(item.get("sequence") or 0)
                     name = str(item.get("event") or "message")
