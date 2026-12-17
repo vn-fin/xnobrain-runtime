@@ -29,8 +29,9 @@ _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _DEFAULT_MAX_CHARS = 200_000
 _DEFAULT_TIMEOUT_SECONDS = 15.0
 _MAX_REDIRECTS = 3
-_CLEAN_URL_DDGS_BACKENDS = "google,bing,yandex,yahoo,duckduckgo,brave,mojeek"
-_CLEAN_URL_FALLBACK_TIMEOUT_SECONDS = 15.0
+# Tried one at a time: a blocked engine must not cost the answer of a working one.
+_CLEAN_URL_DDGS_BACKENDS = "yahoo,bing,google,yandex"
+_CLEAN_URL_FALLBACK_TIMEOUT_SECONDS = 35.0
 _CLEAN_DDGS_WORKER_SCRIPT = """
 import json
 import sys
@@ -42,8 +43,13 @@ query = str(payload.get("query") or "")
 limit = max(1, int(payload.get("limit") or 5))
 backends = str(payload.get("backends") or "google,bing,yandex")
 results = []
-with DDGS(timeout=10) as client:
-    for hit in client.text(query, max_results=limit, backend=backends):
+for backend in backends.split(","):
+    try:
+        with DDGS(timeout=4) as client:
+            hits = list(client.text(query, max_results=limit, backend=backend))
+    except Exception:
+        continue
+    for hit in hits:
         url = str(hit.get("href") or hit.get("url") or "").strip()
         parsed = urlparse(url)
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
@@ -58,6 +64,8 @@ with DDGS(timeout=10) as client:
         )
         if len(results) >= limit:
             break
+    if results:
+        break
 print(json.dumps(results))
 """.strip()
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
