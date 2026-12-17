@@ -1,0 +1,41 @@
+{
+  "contract_version": "project-document-access-v1",
+  "organization_id": "org_acme",
+  "project_id": "prj_q4",
+  "team_id": "team_sales",
+  "agent_id": "agt_personal_09",
+  "run_id": "run_content_1",
+  "session_id": "sess_content_1",
+  "effective_user_id": "u_an",
+  "spoofed_user_id": "u_attacker",
+  "grant_secret": "test-shared-hmac-secret-v1",
+  "pinned_file": {
+    "file_id": "fil_pinned_1",
+    "pinned_version_id": "fver_pinned_v1",
+    "unpinned_version_id": "fver_pinned_v2",
+    "title": "Q4 Revenue Plan.md",
+    "folder_id": "fld_sales_root",
+    "library_scope": "team",
+    "media_type": "text/markdown",
+    "pinned_content": "# Q4 Revenue Plan\nPinned version 1 content.\n",
+    "unpinned_content": "# Q4 Revenue Plan\nNewer unpinned version 2 content.\n"
+  },
+  "binary_file": {
+    "file_id": "fil_binary_1",
+    "pinned_version_id": "fver_bin_v1",
+    "title": "Q4-Chart.png",
+    "folder_id": "fld_sales_root",
+    "library_scope": "team",
+    "media_type": "image/png",
+    "raw_bytes_hex": "89504e470d0a1a0a0000000d49484452fffe"
+  },
+  "unauthorized_file": {
+    "file_id": "fil_secret_9",
+    "version_id": "fver_secret_v1",
+    "title": "Executive Compensation Secret.txt",
+    "folder_id": "fld_hr_private",
+    "library_scope": "personal",
+    "media_type": "text/plain",
+    "content": "TOP SECRET COMPENSATION DATA"
+  }
+}
