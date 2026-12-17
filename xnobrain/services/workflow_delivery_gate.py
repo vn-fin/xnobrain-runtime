@@ -270,6 +270,20 @@ def is_test_run_blocked_tool(name: str) -> bool:
     return any(pattern.search(normalized) for pattern in _TEST_RUN_BLOCKED_PATTERNS)
 
 
+_PLATFORM_MCP_CATALOG_PREFIXES = (
+    "xno-data:",
+    "xno_data:",
+    "xno-financial-statements:",
+    "xno_financial_statements:",
+)
+
+
+def is_platform_mcp_catalog_ref(name: str) -> bool:
+    """Return True for a step reference to a platform MCP catalog tool, not a toolset."""
+    normalized = str(name or "").strip().casefold()
+    return normalized.startswith(_PLATFORM_MCP_CATALOG_PREFIXES)
+
+
 def is_ungateable_external_toolset(name: str) -> bool:
     """Return True if a toolset cannot be reliably gated by Runtime before approval."""
     normalized = str(name or "").strip().casefold()
@@ -902,6 +916,10 @@ def build_invocation_gate(
         if str(t).strip().casefold().startswith("xno_mcp__")
     )
     configured = tuple(str(t).strip() for t in (configured_tools or []) if str(t).strip())
+    # Catalog references such as ``xno-data:vn-index-levels-by-date`` are
+    # authorized only through the step's MCP grant (``scoped_mcp_tools``).
+    # They are not Hermes toolsets and must never reach ``--toolsets``.
+    configured_toolsets = [t for t in configured if not is_platform_mcp_catalog_ref(t)]
     effective_configured = (
         list(DEFAULT_TEST_RUN_TOOLSETS)
         if (
@@ -911,7 +929,7 @@ def build_invocation_gate(
             and not configured
             and not scoped_mcp
         )
-        else list(configured)
+        else configured_toolsets
     )
     allowed_list, _blocked = filter_toolsets_for_execution(
         effective_configured,

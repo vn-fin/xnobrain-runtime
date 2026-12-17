@@ -307,6 +307,40 @@ class WorkflowMCPToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(gate.is_tool_allowed("execute_code"))
         self.assertFalse(gate.is_tool_allowed("send_email"))
 
+    def test_invocation_gate_never_passes_catalog_refs_as_hermes_toolsets(self) -> None:
+        # UI-built steps declare ``xno-data:<tool>``; Hermes rejects that as a
+        # toolset id (invalid_skill_id), so only the scoped grant may expose it.
+        allowed_name = canonical_step_mcp_tool_name("xno-data:vn-market-breadth-by-date")
+        for is_test_run, require_review in ((True, False), (False, True), (False, False)):
+            with self.subTest(is_test_run=is_test_run, require_review=require_review):
+                gate = build_invocation_gate(
+                    run_id="run_ref",
+                    step_id="step-1",
+                    configured_tools=["xno-data:vn-market-breadth-by-date", "todo"],
+                    is_test_run=is_test_run,
+                    require_result_review=require_review,
+                    extra_allowed_tools=[WORKFLOW_MCP_TOOLSET],
+                    scoped_mcp_tools=[allowed_name],
+                    allow_default_test_tools=True,
+                )
+                self.assertNotIn("xno-data:vn-market-breadth-by-date", gate.allowed_toolsets)
+                self.assertIn("todo", gate.allowed_toolsets)
+                self.assertIn(WORKFLOW_MCP_TOOLSET, gate.allowed_toolsets)
+                self.assertIn("xno-data:vn-market-breadth-by-date", gate.configured_toolsets)
+                self.assertTrue(gate.is_tool_allowed(allowed_name))
+
+        unscoped = build_invocation_gate(
+            run_id="run_ref",
+            step_id="step-1",
+            configured_tools=["xno-data:vn-market-breadth-by-date"],
+            is_test_run=True,
+            require_result_review=False,
+            allow_default_test_tools=True,
+        )
+        self.assertEqual(unscoped.allowed_toolsets, ())
+        self.assertTrue(unscoped.deny_all)
+        self.assertFalse(unscoped.is_tool_allowed(allowed_name))
+
 
 class VietnamTradingCalendarAndEvidenceTests(unittest.TestCase):
     def test_vn_trading_calendar_skips_weekends_holidays_and_0730_selects_prior_session(
