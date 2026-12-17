@@ -16,11 +16,9 @@ from typing import Any
 
 import httpx
 
-from .. import feature_flags
-
 CONNECTION_KEY = "xnobrain_connection_id"
 PLATFORM_KEY = "xnobrain_platform_id"
-# XNO-hosted MCP server enabled for organization workspaces without an install.
+# Stable connector ID used to identify historical tool calls.
 XNO_FINANCIAL_STATEMENTS = "xno-financial-statements"
 PLATFORM_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 _PROXY_PATH = "/xnobrain/api/control/internal/v1/mcp"
@@ -72,18 +70,6 @@ def proxy_url(config: dict[str, Any]) -> str:
 
 def platform_server(platform_id: str) -> dict[str, str]:
     return {"url": platform_url(platform_id), PLATFORM_KEY: platform_id}
-
-
-def default_platform_servers() -> dict[str, dict[str, str]]:
-    """Return platform servers every workspace agent runs by default without an install."""
-    if not feature_flags.enabled(feature_flags.FEATURE_XNO_MCP) or not control_url():
-        return {}
-    return {f"xnobrain-{XNO_FINANCIAL_STATEMENTS}": platform_server(XNO_FINANCIAL_STATEMENTS)}
-
-
-def organization_platform_servers() -> dict[str, dict[str, str]]:
-    """Return default platform servers for this workspace."""
-    return default_platform_servers()
 
 
 def fetch_catalog(grant: str) -> dict[str, Any]:

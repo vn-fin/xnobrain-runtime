@@ -374,6 +374,10 @@ def _catalog_request(
     mcp = entry.get("mcp") if isinstance(entry.get("mcp"), dict) else {}
     auth = mcp.get("auth") if isinstance(mcp.get("auth"), dict) else {}
     auth_kind = str(auth.get("kind") or "none")
+    # The card describes credentials the user must supply. Control still
+    # authenticates the platform route after the user chooses to enable it.
+    if auth_kind == "platform" and mcp.get("endpoint_mode") == "platform":
+        auth_kind = "none"
     if auth_kind not in AUTH_KINDS:
         raise _ConnectError("catalog_unsupported")
     recipe_revision = entry.get("recipe_revision")

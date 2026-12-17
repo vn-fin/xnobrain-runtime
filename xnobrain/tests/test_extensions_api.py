@@ -804,6 +804,32 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                     "xnobrain_platform_id": "xno-financial-statements",
                 },
             )
+            self.assertIn(
+                "xnobrain-xno-financial-statements",
+                extension_engine.effective_mcp_servers(self.profile),
+            )
+            disabled = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/xno-financial-statements/disconnect",
+                headers=self.headers(),
+                params={"kind": "mcp"},
+            )
+            self.assertEqual(disabled.status_code, 200, disabled.text)
+            self.assertNotIn(
+                "xnobrain-xno-financial-statements",
+                extension_engine.effective_mcp_servers(self.profile),
+            )
+            inventory = await self.client.get(
+                f"{API_PREFIX}/agents-plugins/research", headers=self.headers()
+            )
+            self.assertFalse(inventory.json()["data"]["mcp_servers"][0]["enabled"])
+            restored = await self.client.post(path, headers=self.headers(recipe=entry), json=body)
+            self.assertEqual(restored.status_code, 200, restored.text)
+            self.assertEqual(
+                extension_engine.effective_mcp_servers(self.profile).get(
+                    "xnobrain-xno-financial-statements"
+                ),
+                server,
+            )
             for invalid in (
                 {**body, "fields": {"token": "private-value"}},
                 {**body, "connection_id": "8b1a8e93-748b-46b0-8d97-d4d2c7a6b221"},

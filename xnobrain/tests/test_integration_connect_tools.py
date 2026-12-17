@@ -268,6 +268,15 @@ class IntegrationConnectToolTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "invalid_url")
 
+    def test_platform_connect_offers_a_card_without_user_credentials(self):
+        entry = _catalog_entry("xno-financial-statements", auth="platform")
+        entry["mcp"]["endpoint_mode"] = "platform"
+        self.service.catalog_data["entries"].append(entry)
+        result = self._call({"kind": "catalog_mcp", "catalog_id": entry["id"]})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["connect_request"]["auth_kind"], "none")
+        self.assertEqual(result["connect_request"]["catalog_id"], entry["id"])
+
     def test_catalog_success_builds_request_from_catalog_data(self):
         result = self._call(
             {

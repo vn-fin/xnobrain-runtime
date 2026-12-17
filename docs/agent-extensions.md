@@ -806,15 +806,9 @@ install fails with `503 mcp_unavailable`.
 Organization workspaces (`RUNTIME_WORKSPACE_OWNER_KIND=organization`) install
 catalog entries for the exact organization agent authorized by the signed
 management header; the stored connection still belongs to the organization, so
-it survives administrator changes while only that agent's runs can use it. With
-`FT_ENABLE_XNO_MCP` on (the default) and a Control URL configured, Runtime also
-adds `xnobrain-xno-financial-statements` to each profile's managed servers in
-memory as an optional server. It is not written to the profile, and an installed
-server of the same name wins. Like other Control-proxied servers, it reports
-`needs_sign_in` until a chat run supplies a grant.
-
-For signed personal Brain chat turns, Runtime also includes this optional
-server in memory when both XNO Data and XNO MCP are enabled and the turn
-has a Control MCP grant. Other personal profiles, isolated rooms and
-channel turns do not inherit this automatic declaration. Explicit catalog
-installations retain precedence. Control authorizes each upstream call.
+it survives administrator changes while only that agent's runs can use it. The feature
+flag makes XNO Data available in the catalog. Each agent, including personal
+Brain, must explicitly enable it. A run grant alone never installs the server.
+Only enabled catalog records participate in chat, worker runs and reconnects.
+Disabling the entry preserves the record and removes the runnable declaration.
+Control authorizes each upstream call.

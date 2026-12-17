@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import plugin_registration_policy
-from .control_mcp import is_control_proxy, organization_platform_servers, proxy_url
+from .control_mcp import is_control_proxy, proxy_url
 from .extension_policy import (
     MANAGED_MCP_KEY,
     PLUGIN_ID,
@@ -1283,19 +1283,17 @@ def _effective_mcp_parts(
             value == "" or "${" in str(value) for value in (server.get("headers") or {}).values()
         ):
             plugin_servers.pop(engine_name, None)
-    # Organization workspaces run XNO-hosted servers without a catalog install.
-    platform = organization_platform_servers()
     generation = str(state.get("profile_generation") or "")
-    return servers, custom, plugin_servers, platform, generation
+    return servers, custom, plugin_servers, generation
 
 
 def effective_mcp_servers(profile: Path) -> dict[str, dict[str, Any]]:
     """Return the single runnable MCP server map for chat, Team Test, and workers."""
     import copy
 
-    servers, custom, plugin_servers, platform, _generation = _effective_mcp_parts(Path(profile))
+    servers, custom, plugin_servers, _generation = _effective_mcp_parts(Path(profile))
     merged: dict[str, dict[str, Any]] = {}
-    for source in (platform, servers, plugin_servers, custom):
+    for source in (servers, plugin_servers, custom):
         for name, entry in source.items():
             if isinstance(name, str) and isinstance(entry, dict):
                 merged[name] = copy.deepcopy(entry)
@@ -1375,8 +1373,8 @@ def refresh_profile_mcp(profile: Path) -> None:
     enabled portable plugins all run through the profile-scoped adapter, so
     native turns never share MCP registrations across profiles.
     """
-    servers, custom, plugin_servers, platform, generation = _effective_mcp_parts(profile)
-    if not servers and not custom and not plugin_servers and not platform and not generation:
+    servers, custom, plugin_servers, generation = _effective_mcp_parts(profile)
+    if not servers and not custom and not plugin_servers and not generation:
         return
     from .managed_mcp import ensure_profile_generation, sync_profile_mcp
 
@@ -1384,7 +1382,6 @@ def refresh_profile_mcp(profile: Path) -> None:
         if servers:
             fail("Managed connections need configuration recovery", "mcp_recovery_failed", 503)
         generation = ensure_profile_generation(profile)
-    servers = {**platform, **servers}
 
     with profile_context(profile), _profile_secret_context(profile):
         sync_profile_mcp(profile, generation, servers, custom, plugin_servers)
