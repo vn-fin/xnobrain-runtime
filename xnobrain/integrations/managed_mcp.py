@@ -368,7 +368,6 @@ def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> str:
 
 def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
     """Prepare and swap catalog sessions for one profile under its gate."""
-    from .control_mcp import organization_platform_servers
     from .extension_engine import active_catalog_servers, read_config
 
     state = load_state(profile)
@@ -376,12 +375,11 @@ def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
     if not _GENERATION.fullmatch(generation):
         return "not_configured"
     try:
-        configured = active_catalog_servers(read_config(profile), state)
+        servers = active_catalog_servers(read_config(profile), state)
     except Exception:
         return "unavailable"
-    if not isinstance(configured, dict):
+    if not isinstance(servers, dict):
         return "unavailable"
-    servers = {**organization_platform_servers(), **configured}
     target = f"xnobrain-{catalog_id}" if catalog_id else None
     if target is not None:
         raw_config = servers.get(target)
