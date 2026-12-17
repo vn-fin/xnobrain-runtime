@@ -19,7 +19,7 @@ from ..repositories.custom_page_locks import (
     acquire,
     release,
 )
-from ..repositories.run_admission import AdmissionRepository
+from ..repositories.run_admission import AdmissionRepository, scrub_team_payload
 from ..repositories.runtime_update_gate import independent_dispatch
 from ..trusted_context import TrustedRequestContext
 from .base import ServiceError
@@ -39,8 +39,15 @@ class RunAdmissionService:
         self.room_inputs = {}
         self._wake = asyncio.Event()
         self._event_loop = None
+        self._credentials_migrated = False
+
+    def _ensure_credentials_migrated(self):
+        if not self._credentials_migrated:
+            self.store.migrate_scrub_team_credentials()
+            self._credentials_migrated = True
 
     async def start(self):
+        self._ensure_credentials_migrated()
         if self.task is None:
             self._event_loop = asyncio.get_running_loop()
             self.task = asyncio.create_task(self._loop(), name="agent-capacity-queue")
@@ -259,6 +266,7 @@ class RunAdmissionService:
                 descriptor = acquire(
                     self.files.data_dir, ".agent-capacity-coordinator.lock", shared=False
                 )
+                self._ensure_credentials_migrated()
                 for row in self.store.pending():
                     # One unavailable/deleted task must not starve other roots.
                     with trace.get_tracer(__name__).start_as_current_span(
@@ -646,16 +654,8 @@ class RunAdmissionService:
         if personal_execution:
             payload["personal_execution"] = True
         if isinstance(execution_context, dict):
-            persisted_ctx = {
-                k: v
-                for k, v in execution_context.items()
-                if k != "read_grant"
-                and (
-                    not k.startswith("_")
-                    or k in {"_require_result_review", "_has_external_actions"}
-                )
-            }
-            payload["execution_context"] = persisted_ctx
+            payload["execution_context"] = dict(execution_context)
+        payload = scrub_team_payload(payload)
         self.store.enqueue(
             {
                 "id": record["id"],
@@ -713,28 +713,55 @@ class RunAdmissionService:
             schedule_binding_from_context,
         )
 
+        run_id = str(record.get("id") or "").strip()
         schedule_task_id, binding = schedule_binding_from_context(
             ctx,
             fallback_runtime_team_id=str(record.get("team_id") or ""),
+            fallback_run_id=run_id,
         )
+        scheduled_for = str(binding.get("scheduled_for") or "").strip()
+        if not schedule_task_id or not run_id or not scheduled_for:
+            return ScheduleFireDecision(
+                allowed=False,
+                deny_code="workflow_schedule_binding_invalid",
+                transient=False,
+            )
         scheduled_workflows = getattr(self.platform, "scheduled_workflows", None)
         if scheduled_workflows is not None:
             authorize_fn = getattr(scheduled_workflows, "authorize_queued_run", None)
             if callable(authorize_fn):
-                return await authorize_fn(schedule_task_id=schedule_task_id, binding=binding)
+                return await authorize_fn(
+                    schedule_task_id=schedule_task_id,
+                    binding=binding,
+                    scheduled_for=scheduled_for,
+                    run_id=run_id,
+                )
             fallback_fn = getattr(scheduled_workflows, "_authorize_schedule_fire", None)
             if callable(fallback_fn):
                 return await fallback_fn(
                     schedule_task_id=schedule_task_id,
                     validated_binding=binding,
+                    scheduled_for=scheduled_for,
+                    run_id=run_id,
                 )
         verifier = ControlWorkflowScheduleVerifier()
         if verifier.is_managed_env():
             return await verifier.authorize_fire(
                 schedule_task_id=schedule_task_id,
                 binding=binding,
+                scheduled_for=scheduled_for,
+                run_id=run_id,
             )
         return ScheduleFireDecision(allowed=True)
+
+    @staticmethod
+    def _clear_in_memory_grants(teams, run_id: str) -> None:
+        run_contexts = getattr(teams, "_run_contexts", None)
+        if isinstance(run_contexts, dict):
+            live_ctx = run_contexts.get(run_id)
+            if isinstance(live_ctx, dict):
+                live_ctx.pop("step_mcp_grants", None)
+                live_ctx.pop("read_grant", None)
 
     @staticmethod
     async def _terminalize_team_binding(teams, record, ctx, *, status):
@@ -1126,6 +1153,24 @@ class RunAdmissionService:
                 )
                 return
             workflow = row["payload"]["workflow"]
+            from .scheduled_workflow_execution import validate_fresh_step_mcp_grants
+
+            run_id_str = str(record["id"])
+            workflow_step_ids = {
+                str(step.get("id") or "").strip()
+                for step in workflow
+                if isinstance(step, dict) and str(step.get("id") or "").strip()
+            }
+            persisted_exec_ctx = row["payload"].get("execution_context")
+            persisted_required_steps = {
+                str(sid).strip()
+                for sid in (
+                    (persisted_exec_ctx or {}).get("required_mcp_step_ids") or ()
+                    if isinstance(persisted_exec_ctx, dict)
+                    else ()
+                )
+                if str(sid).strip()
+            }
             restored_ctx = None
             restore_policy = getattr(teams, "restore_queued_execution_policy", None)
             if callable(restore_policy):
@@ -1133,16 +1178,26 @@ class RunAdmissionService:
                     record,
                     team,
                     workflow,
-                    row["payload"].get("execution_context"),
+                    persisted_exec_ctx,
                 )
             resolved_ctx = (
                 restored_ctx
                 if isinstance(restored_ctx, dict)
                 else self._resolved_team_context(teams, row, record)
             )
+            required_step_ids = set(persisted_required_steps)
+            for sid in resolved_ctx.get("required_mcp_step_ids") or ():
+                cleaned_sid = str(sid or "").strip()
+                if cleaned_sid:
+                    required_step_ids.add(cleaned_sid)
+
+            installed_fresh_grants = False
             if self._is_scheduled_workflow_context(resolved_ctx):
+                # Always discard any stale grants before live Control reauthorization.
+                self._clear_in_memory_grants(teams, run_id_str)
                 decision = await self._reauthorize_scheduled_team_run(record, resolved_ctx)
                 if not decision.allowed:
+                    self._clear_in_memory_grants(teams, run_id_str)
                     error_code = decision.deny_code or "workflow_schedule_denied"
                     if decision.transient:
                         if record["capacity"]["reason_code"] != error_code:
@@ -1153,15 +1208,81 @@ class RunAdmissionService:
                         teams, row, record, "failed", error_code=error_code
                     )
                     return
-                if decision.org_result_review_required is True and not resolved_ctx.get(
-                    "org_result_review_required"
+                fresh_grants, grant_err = validate_fresh_step_mcp_grants(
+                    decision.step_mcp_grants,
+                    required_step_ids=required_step_ids,
+                    workflow_step_ids=workflow_step_ids,
+                )
+                if grant_err is not None:
+                    self._clear_in_memory_grants(teams, run_id_str)
+                    await self._finalize_team_run(
+                        teams, row, record, "failed", error_code=grant_err
+                    )
+                    return
+                if (
+                    resolved_ctx.get("market_briefing_required")
+                    and not decision.target_session_date
                 ):
-                    tightened_ctx = {**resolved_ctx, "org_result_review_required": True}
+                    self._clear_in_memory_grants(teams, run_id_str)
+                    await self._finalize_team_run(
+                        teams,
+                        row,
+                        record,
+                        "failed",
+                        error_code="workflow_schedule_session_date_missing",
+                    )
+                    return
+                updated_ctx = dict(resolved_ctx)
+                updated_ctx.pop("step_mcp_grants", None)
+                updated_ctx.pop("read_grant", None)
+                if required_step_ids:
+                    updated_ctx["required_mcp_step_ids"] = sorted(required_step_ids)
+                if fresh_grants:
+                    updated_ctx["step_mcp_grants"] = fresh_grants
+                    installed_fresh_grants = True
+                if decision.target_session_date:
+                    updated_ctx["target_session_date"] = decision.target_session_date
+                if decision.org_result_review_required is True:
+                    updated_ctx["org_result_review_required"] = True
+                if callable(restore_policy):
+                    resolved_ctx = restore_policy(
+                        record,
+                        team,
+                        workflow,
+                        updated_ctx,
+                        force_refresh=True,
+                    )
+                else:
                     run_contexts = getattr(teams, "_run_contexts", None)
                     if isinstance(run_contexts, dict):
-                        run_contexts.pop(str(record["id"]), None)
-                    if callable(restore_policy):
-                        restore_policy(record, team, workflow, tightened_ctx)
+                        run_contexts[run_id_str] = updated_ctx
+                    resolved_ctx = updated_ctx
+            else:
+                requires_mcp = bool(
+                    required_step_ids
+                    or resolved_ctx.get("requires_fresh_mcp_grants")
+                    or (
+                        isinstance(persisted_exec_ctx, dict)
+                        and persisted_exec_ctx.get("requires_fresh_mcp_grants")
+                    )
+                )
+                if requires_mcp:
+                    live_grants = resolved_ctx.get("step_mcp_grants")
+                    validated_live, live_err = validate_fresh_step_mcp_grants(
+                        live_grants if isinstance(live_grants, dict) else None,
+                        required_step_ids=required_step_ids,
+                        workflow_step_ids=workflow_step_ids,
+                    )
+                    if live_err is not None or not validated_live:
+                        self._clear_in_memory_grants(teams, run_id_str)
+                        await self._finalize_team_run(
+                            teams,
+                            row,
+                            record,
+                            "failed",
+                            error_code="reauthorization_required",
+                        )
+                        return
             await teams._require_execution_budgets(team, workflow)
             from ..repositories.runtime_update_gate import WorkspaceActivity
 
@@ -1170,11 +1291,15 @@ class RunAdmissionService:
                 self.store.update(row["id"], "claiming", {**admission, "runtime_boot": BOOT_ID})
                 admission = await self.client.claim(admission)
                 if admission["state"] != "starting":
+                    if installed_fresh_grants:
+                        self._clear_in_memory_grants(teams, run_id_str)
                     self.store.update(row["id"], "waiting", admission)
                     return
                 self.store.update(row["id"], "starting", admission)
                 record = files.get_team_run(row["conversation"], row["id"])
                 if record["status"] != "pending":
+                    if installed_fresh_grants:
+                        self._clear_in_memory_grants(teams, run_id_str)
                     await self.client.receipt(admission, "cancelled")
                     return
                 record["capacity"]["state"] = "admitted"
@@ -1192,6 +1317,7 @@ class RunAdmissionService:
                 entry.task = asyncio.create_task(execute(), name="team-run-" + row["id"])
                 entry.task.add_done_callback(lambda _task: teams._deregister(row["id"]))
         except (ServiceError, StoreError) as error:
+            self._clear_in_memory_grants(teams, str(record["id"]))
             if error.status in {401, 403, 404, 422, 429}:
                 await self._finalize_team_run(teams, row, record, "failed", error_code=error.code)
             else:

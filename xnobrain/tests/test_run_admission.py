@@ -776,3 +776,170 @@ class TeamAdmissionTerminalizationTests(unittest.IsolatedAsyncioTestCase):
         self.r3_adapter.terminalize_execution.assert_awaited_once()
         _, kwargs = self.r3_adapter.terminalize_execution.await_args
         self.assertEqual(kwargs["status"], "failed")
+
+    async def test_enqueue_team_scrubs_credentials_nested_and_direct(self):
+        import json
+        import sqlite3
+
+        from xnobrain.repositories.base import StoreError
+
+        read_sentinel = "SENTINEL_READ_GRANT_TOKEN_9911"
+        mcp_sentinel = "SENTINEL_STEP_MCP_GRANT_TOKEN_8822"
+        nested_sentinel = "SENTINEL_NESTED_DOC_GRANT_7733"
+        exec_ctx = {
+            **self._execution_context(),
+            "read_grant": read_sentinel,
+            "step_mcp_grants": {
+                "step_1": {
+                    "grant": mcp_sentinel,
+                    "catalog_id": "xno-financial-statements",
+                    "allowed_tools": ["get_vnindex"],
+                    "expires_at": "2099-01-01T00:00:00Z",
+                }
+            },
+            "document_access_context": {
+                "organization_id": "org_acme",
+                "project_id": "prj_alpha",
+                "read_grant": nested_sentinel,
+            },
+        }
+        self._enqueue_team_run("run_scrub_1", exec_ctx)
+
+        with sqlite3.connect(self.capacity.store.path) as db:
+            raw_payload = db.execute(
+                "SELECT payload FROM pending_runs WHERE id=?", ("run_scrub_1",)
+            ).fetchone()[0]
+        self.assertNotIn(read_sentinel, raw_payload)
+        self.assertNotIn(mcp_sentinel, raw_payload)
+        self.assertNotIn(nested_sentinel, raw_payload)
+
+        parsed = json.loads(raw_payload)
+        persisted_ctx = parsed["execution_context"]
+        self.assertEqual(persisted_ctx["required_mcp_step_ids"], ["step_1"])
+        self.assertTrue(persisted_ctx["requires_fresh_mcp_grants"])
+        self.assertTrue(persisted_ctx["requires_fresh_read_grant"])
+        self.assertNotIn("read_grant", persisted_ctx)
+        self.assertNotIn("step_mcp_grants", persisted_ctx)
+        self.assertNotIn("read_grant", persisted_ctx["document_access_context"])
+
+        # Execution events and run state snapshots must also contain zero credential sentinels.
+        run_state_text = json.dumps(self.teams.execution_events.get_run_state("run_scrub_1"))
+        events_text = json.dumps(self.teams.execution_events.list_events(run_id="run_scrub_1"))
+        for blob in (run_state_text, events_text):
+            self.assertNotIn(read_sentinel, blob)
+            self.assertNotIn(mcp_sentinel, blob)
+            self.assertNotIn(nested_sentinel, blob)
+
+        # Direct repository enqueue must fail closed if raw credentials remain.
+        with self.assertRaises(StoreError) as err:
+            self.capacity.store.enqueue(
+                {"id": "run_raw_reject", "agent_id": "a1", "conversation_id": "c1"},
+                {
+                    "_kind": "team",
+                    "execution_context": {"step_mcp_grants": {"step_1": {"grant": "tok"}}},
+                },
+            )
+        self.assertEqual(err.exception.code, "admission_credential_persistence_blocked")
+
+    async def test_legacy_queue_credential_migration_is_atomic_idempotent_and_safe_on_error(self):
+        import json
+        import sqlite3
+
+        from xnobrain.repositories.base import StoreError
+
+        orch_id = self.team["orchestrator_id"]
+        legacy_token = "LEGACY_RAW_MCP_TOKEN_5544"
+        legacy_read = "LEGACY_RAW_READ_TOKEN_6655"
+        legacy_payload = {
+            "_kind": "team",
+            "_record": {
+                "id": "run_legacy_1",
+                "team_id": self.team["id"],
+                "orchestrator_id": orch_id,
+            },
+            "team": self.team,
+            "workflow": self.team["workflow"],
+            "execution_context": {
+                **self._execution_context(),
+                "read_grant": legacy_read,
+                "step_mcp_grants": {
+                    "step_1": {"grant": legacy_token, "allowed_tools": ["get_vnindex"]}
+                },
+            },
+        }
+        with sqlite3.connect(self.capacity.store.path) as db:
+            db.execute(
+                "INSERT INTO pending_runs VALUES (?,?,?,?,?,?,?)",
+                (
+                    "run_legacy_1",
+                    orch_id,
+                    self.team["id"],
+                    "waiting",
+                    json.dumps(legacy_payload),
+                    "{}",
+                    100.0,
+                ),
+            )
+            db.commit()
+
+        # First migration scrubs credentials and preserves required_mcp_step_ids.
+        changed_1 = self.capacity.store.migrate_scrub_team_credentials()
+        self.assertEqual(changed_1, 1)
+        rows_after_1 = self.capacity.store.pending()
+        self.assertEqual(len(rows_after_1), 1)
+        self.assertEqual(rows_after_1[0]["id"], "run_legacy_1")
+        self.assertEqual(rows_after_1[0]["state"], "waiting")
+        ctx_after_1 = rows_after_1[0]["payload"]["execution_context"]
+        self.assertEqual(ctx_after_1["required_mcp_step_ids"], ["step_1"])
+        self.assertNotIn("step_mcp_grants", ctx_after_1)
+        self.assertNotIn("read_grant", ctx_after_1)
+
+        # Second migration is a no-op and preserves required_mcp_step_ids.
+        changed_2 = self.capacity.store.migrate_scrub_team_credentials()
+        self.assertEqual(changed_2, 0)
+        rows_after_2 = self.capacity.store.pending()
+        self.assertEqual(
+            rows_after_2[0]["payload"]["execution_context"]["required_mcp_step_ids"], ["step_1"]
+        )
+
+        # Corrupt JSON row rolls back entire migration transaction without modifying valid rows.
+        with sqlite3.connect(self.capacity.store.path) as db:
+            db.execute(
+                "INSERT INTO pending_runs VALUES (?,?,?,?,?,?,?)",
+                ("run_legacy_2", orch_id, self.team["id"], "waiting", "{corrupt", "{}", 101.0),
+            )
+            db.commit()
+        with self.assertRaises(StoreError) as err:
+            self.capacity.store.migrate_scrub_team_credentials()
+        self.assertEqual(err.exception.code, "admission_migration_failed")
+
+    async def test_manual_run_missing_grants_after_restart_fails_closed_without_tool_execution(
+        self,
+    ):
+        exec_ctx = {
+            **self._execution_context(),
+            "run_kind": "manual",
+            "trigger": "manual",
+            "step_mcp_grants": {
+                "step_1": {
+                    "grant": "manual-token-lost-on-restart",
+                    "catalog_id": "xno-financial-statements",
+                    "allowed_tools": ["get_vnindex"],
+                    "expires_at": "2099-01-01T00:00:00Z",
+                }
+            },
+        }
+        self._enqueue_team_run("run_manual_restart_1", exec_ctx)
+        # Simulate restart: in-memory contexts cleared while SQLite has scrubbed payload.
+        self.teams._run_contexts.clear()
+        self.teams._drive = AsyncMock()
+        self.client.register.return_value = {**self.offer, "state": "offered", "nonce": "n1"}
+
+        row = self.capacity.store.pending()[0]
+        await self.capacity._tick_team(row, teams=self.teams)
+
+        self.teams._drive.assert_not_awaited()
+        self.client.claim.assert_not_awaited()
+        final = self.repository.get_team_run(self.team["id"], "run_manual_restart_1")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["error"], "reauthorization_required")

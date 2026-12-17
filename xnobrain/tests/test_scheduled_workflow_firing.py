@@ -108,6 +108,17 @@ def _insert_scheduled_task(
 
 class ScheduledWorkflowFiringTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "RUNTIME_CONTROL_URL": "",
+                "RUNTIME_WORKSPACE_ID": "",
+                "RUNTIME_INTERNAL_SERVICE_TOKEN": "",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.data_dir = root / "data"
@@ -1191,6 +1202,364 @@ class ScheduledWorkflowFiringTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(decision.allowed)
             self.assertFalse(decision.transient)
             self.assertEqual(decision.deny_code, "workflow_schedule_verification_unavailable")
+
+    async def test_recovery_fairness_101_occurrences_and_concurrent_cancel_cas(self) -> None:
+        from xnobrain.integrations.kanban_schedules import recover_claimed_workflow_schedules
+        from xnobrain.integrations.kanban_workflow_schedules import (
+            claim_workflow_schedule_occurrence,
+            invalidate_claimed_workflow_schedule_occurrences,
+            update_workflow_schedule_occurrence,
+        )
+
+        conn = _make_kanban_db()
+        kb = _SqliteKanbanModule()
+        binding = self._valid_binding()
+        for idx in range(101):
+            tid = f"sched-fair-{idx:03d}"
+            _insert_scheduled_task(conn, tid)
+            put_workflow_schedule_binding(conn, tid, binding)
+            claim_workflow_schedule_occurrence(
+                conn,
+                tid,
+                1_700_000_000 + idx,
+                occurrence_id=f"wfocc_fair_{idx:03d}",
+                run_id=f"wfsched_fair_{idx:03d}",
+            )
+        # Ensure all 101 start with the exact same updated_at so ordering is deterministic.
+        conn.execute("UPDATE xnobrain_workflow_schedule_occurrences SET updated_at = 1000")
+        conn.commit()
+
+        seen_sweep_1: list[str] = []
+        seen_sweep_2: list[str] = []
+        cancelled_target = "sched-fair-005"
+
+        with (
+            patch("xnobrain.integrations.kanban_schedules._module", return_value=kb),
+            patch("xnobrain.integrations.kanban_workflow_schedules._module", return_value=kb),
+            patch("xnobrain.integrations.project_document_kanban._module", return_value=kb),
+        ):
+            # Sweep 1 processes first 100 (all fail transiently -> remain claimed with newer updated_at).
+            def on_fire_1(**kwargs):
+                seen_sweep_1.append(str(kwargs["schedule_task_id"]))
+                if kwargs["schedule_task_id"] == "sched-fair-004":
+                    # Concurrently cancel sched-fair-005 before its CAS runs.
+                    invalidate_claimed_workflow_schedule_occurrences(conn, cancelled_target)
+
+            recover_claimed_workflow_schedules(
+                conn,
+                board="workflows",
+                on_schedule_fired=on_fire_1,
+                limit=100,
+            )
+            self.assertNotIn(cancelled_target, seen_sweep_1)
+            self.assertNotIn("sched-fair-100", seen_sweep_1)
+            occ_cancelled = get_workflow_schedule_occurrence(conn, cancelled_target, 1_700_000_005)
+            self.assertEqual(occ_cancelled["status"], "cancelled")
+
+            # Late callback must never overwrite cancelled status.
+            updated_late = update_workflow_schedule_occurrence(
+                conn, cancelled_target, 1_700_000_005, status="dispatched"
+            )
+            self.assertFalse(updated_late)
+            self.assertEqual(
+                get_workflow_schedule_occurrence(conn, cancelled_target, 1_700_000_005)["status"],
+                "cancelled",
+            )
+
+            # Sweep 2 MUST pick up sched-fair-100 first (oldest updated_at = 1000)!
+            def on_fire_2(**kwargs):
+                seen_sweep_2.append(str(kwargs["schedule_task_id"]))
+
+            recover_claimed_workflow_schedules(
+                conn,
+                board="workflows",
+                on_schedule_fired=on_fire_2,
+                limit=10,
+            )
+            self.assertIn("sched-fair-100", seen_sweep_2)
+            self.assertEqual(seen_sweep_2[0], "sched-fair-100")
+        conn.close()
+
+    async def test_sqlite_busy_after_start_and_lookup_error_reconcile_without_double_run(
+        self,
+    ) -> None:
+        from xnobrain.integrations.kanban_workflow_schedules import (
+            claim_workflow_schedule_occurrence,
+            deterministic_schedule_occurrence_id,
+            deterministic_schedule_run_id,
+        )
+        from xnobrain.repositories.base import StoreError
+
+        conn = _make_kanban_db()
+        kb = _SqliteKanbanModule()
+        _insert_scheduled_task(conn, "sched-busy-1")
+        binding = self._valid_binding()
+        put_workflow_schedule_binding(conn, "sched-busy-1", binding)
+        sched_epoch = 1_700_000_500
+        occ_id = deterministic_schedule_occurrence_id("sched-busy-1", sched_epoch)
+        run_id = deterministic_schedule_run_id("sched-busy-1", sched_epoch)
+        claim_workflow_schedule_occurrence(
+            conn, "sched-busy-1", sched_epoch, occurrence_id=occ_id, run_id=run_id
+        )
+
+        start_calls = 0
+        orig_start = self.service.team_runs.start_run
+
+        async def fake_start_run(team_id, body, **kwargs):
+            nonlocal start_calls
+            start_calls += 1
+            return await orig_start(team_id, body, **kwargs)
+
+        async def fake_chat(_agent_id, _req):
+            return {"response": "ok"}
+
+        @contextmanager
+        def fake_kanban_conn(_board):
+            yield conn
+
+        self.service.agents.chat = fake_chat  # type: ignore[method-assign]
+        self.service.team_runs.start_run = fake_start_run  # type: ignore[method-assign]
+
+        # 1. Fail status write (SQLite busy) right after start_run succeeds.
+        orig_update = self.service.scheduled_workflows._record_occurrence_status
+        fail_status_write = True
+
+        def flaky_record_status(board, tid, epoch, *, status, error_code=None):
+            if fail_status_write and status == "dispatched":
+                return False
+            return orig_update(board, tid, epoch, status=status, error_code=error_code)
+
+        self.service.scheduled_workflows._record_occurrence_status = flaky_record_status  # type: ignore[method-assign]
+
+        with (
+            patch("xnobrain.integrations.kanban_schedules._module", return_value=kb),
+            patch("xnobrain.integrations.kanban_workflow_schedules._module", return_value=kb),
+            patch("xnobrain.integrations.project_document_kanban._module", return_value=kb),
+            patch(
+                "xnobrain.services.scheduled_workflow_execution.kanban_connection",
+                fake_kanban_conn,
+            ),
+        ):
+            self.service.on_kanban_schedule_fired(
+                schedule_task_id="sched-busy-1",
+                occurrence_task_id=occ_id,
+                recurrence="once",
+                scheduled_for=sched_epoch,
+                board="workflows",
+                run_id=run_id,
+                workflow_binding=binding,
+                task_title="Daily briefing",
+            )
+            await self.service.scheduled_workflows.drain()
+
+            # start_run ran once; occurrence stayed claimed (NOT failed!); no false run.failed event!
+            self.assertEqual(start_calls, 1)
+            self.assertEqual(
+                get_workflow_schedule_occurrence(conn, "sched-busy-1", sched_epoch)["status"],
+                "claimed",
+            )
+            failed_events = [
+                ev
+                for ev in self.service.team_runs.execution_events.list_events(run_id=run_id)[
+                    "events"
+                ]
+                if ev["event_type"] == "run.failed"
+            ]
+            self.assertEqual(failed_events, [])
+
+            # 2. If durable store lookup fails transiently, defer without starting a second run.
+            with patch.object(
+                self.repository,
+                "get_team_run",
+                side_effect=StoreError("disk busy", status=503, code="store_busy"),
+            ):
+                self.service.on_kanban_schedule_fired(
+                    schedule_task_id="sched-busy-1",
+                    occurrence_task_id=occ_id,
+                    recurrence="once",
+                    scheduled_for=sched_epoch,
+                    board="workflows",
+                    run_id=run_id,
+                    workflow_binding=binding,
+                    task_title="Daily briefing",
+                )
+                await self.service.scheduled_workflows.drain()
+            self.assertEqual(start_calls, 1)
+            self.assertEqual(
+                get_workflow_schedule_occurrence(conn, "sched-busy-1", sched_epoch)["status"],
+                "claimed",
+            )
+
+            # 3. Once SQLite recovers, next sweep reconciles existing run to dispatched with NO second start_run!
+            fail_status_write = False
+            self.service.on_kanban_schedule_fired(
+                schedule_task_id="sched-busy-1",
+                occurrence_task_id=occ_id,
+                recurrence="once",
+                scheduled_for=sched_epoch,
+                board="workflows",
+                run_id=run_id,
+                workflow_binding=binding,
+                task_title="Daily briefing",
+            )
+            await self.service.scheduled_workflows.drain()
+            self.assertEqual(start_calls, 1)
+            self.assertEqual(
+                get_workflow_schedule_occurrence(conn, "sched-busy-1", sched_epoch)["status"],
+                "dispatched",
+            )
+        conn.close()
+
+    async def test_concurrent_callbacks_and_bounded_completed_cache_protect_in_flight(
+        self,
+    ) -> None:
+        from xnobrain.services.scheduled_workflow_execution import ScheduledWorkflowExecutionService
+
+        now = [1000.0]
+        svc = ScheduledWorkflowExecutionService(
+            self.service,
+            completed_cache_max_entries=16,
+            completed_cache_ttl_seconds=3600.0,
+            clock=lambda: now[0],
+        )
+        self.service.scheduled_workflows = svc
+        binding = self._valid_binding()
+
+        gate = asyncio.Event()
+        start_calls: list[str] = []
+
+        async def slow_start_run(team_id, body, **kwargs):
+            rid = str(kwargs["run_id"])
+            start_calls.append(rid)
+            if rid == "wfsched_inflight_1":
+                await gate.wait()
+            rec = {"id": rid, "team_id": team_id, "status": "completed"}
+            self.repository.put_team_run(rec)
+            return rec
+
+        self.service.team_runs.start_run = slow_start_run  # type: ignore[method-assign]
+
+        # 1. Two concurrent callbacks for the same occurrence produce exactly ONE logical run.
+        svc.fire_schedule(
+            schedule_task_id="sched-conc",
+            occurrence_task_id="wfocc_conc_1",
+            recurrence="once",
+            scheduled_for=1_700_001_000,
+            board="workflows",
+            run_id="wfsched_inflight_1",
+            workflow_binding=binding,
+            task_title="Inflight",
+        )
+        svc.fire_schedule(
+            schedule_task_id="sched-conc",
+            occurrence_task_id="wfocc_conc_1",
+            recurrence="once",
+            scheduled_for=1_700_001_000,
+            board="workflows",
+            run_id="wfsched_inflight_1",
+            workflow_binding=binding,
+            task_title="Inflight",
+        )
+        self.assertEqual(len(svc._in_flight), 1)
+
+        # 2. Flood 50 completed occurrences (exceeding max_entries=16): cache stays bounded AND in-flight stays protected!
+        for idx in range(50):
+            svc.fire_schedule(
+                schedule_task_id=f"sched-flood-{idx}",
+                occurrence_task_id=f"wfocc_flood_{idx}",
+                recurrence="once",
+                scheduled_for=1_700_002_000 + idx,
+                board="workflows",
+                run_id=f"wfsched_flood_{idx}",
+                workflow_binding=binding,
+                task_title=f"Flood {idx}",
+            )
+            await asyncio.sleep(0)
+
+        self.assertLessEqual(len(svc._dispatched), 16)
+        self.assertEqual(len(svc._in_flight), 1)
+
+        # Replay of an evicted completed occurrence reconciles via durable store without starting twice.
+        before_replay = start_calls.count("wfsched_flood_0")
+        svc.fire_schedule(
+            schedule_task_id="sched-flood-0",
+            occurrence_task_id="wfocc_flood_0",
+            recurrence="once",
+            scheduled_for=1_700_002_000,
+            board="workflows",
+            run_id="wfsched_flood_0",
+            workflow_binding=binding,
+            task_title="Flood 0",
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(start_calls.count("wfsched_flood_0"), before_replay)
+
+        gate.set()
+        await svc.drain()
+        self.assertEqual(start_calls.count("wfsched_inflight_1"), 1)
+        self.assertEqual(len(svc._in_flight), 0)
+        self.assertLessEqual(len(svc._dispatched), 16)
+
+
+class ScheduleResponseContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_scoped_success_authorizes_execution(self) -> None:
+        import httpx
+
+        from xnobrain.services.scheduled_workflow_execution import ControlWorkflowScheduleVerifier
+
+        verifier = ControlWorkflowScheduleVerifier(
+            base_url="http://control.test", workspace_id="ws", service_token="test"
+        )
+        binding = {
+            "organization_id": "org",
+            "workflow_id": "wf",
+            "workflow_version": 2,
+            "runtime_team_id": "team",
+            "delegator_user_id": "user",
+        }
+        data = {
+            "allowed": True,
+            "workflow_id": "wf",
+            "workflow_version": 2,
+            "schedule_task_id": "task",
+            "org_result_review_required": False,
+        }
+        valid = {"success": True, "data": data}
+        with patch.object(httpx.AsyncClient, "post") as post:
+            for when, run in (("", "run"), ("2026-12-11T08:00:00Z", "")):
+                decision = await verifier.authorize_fire(
+                    schedule_task_id="task", binding=binding, scheduled_for=when, run_id=run
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.deny_code, "workflow_schedule_binding_invalid")
+            post.assert_not_called()
+        cases = [
+            (200, valid, True),
+            (302, valid, False),
+            (200, data, False),
+            (200, {"data": data}, False),
+            (200, {**valid, "success": "false"}, False),
+            (200, {**valid, "ok": False}, False),
+            (200, {**valid, "data": {**data, "workflow_id": "other"}}, False),
+        ]
+        for field in data:
+            incomplete = data.copy()
+            del incomplete[field]
+            cases.append((200, {**valid, "data": incomplete}, False))
+        for status, body, expected in cases:
+            with (
+                self.subTest(status=status, body=body),
+                patch.object(
+                    httpx.AsyncClient, "post", return_value=httpx.Response(status, json=body)
+                ),
+            ):
+                result = await verifier.authorize_fire(
+                    schedule_task_id="task",
+                    binding=binding,
+                    scheduled_for="2026-12-11T08:00:00Z",
+                    run_id="run",
+                )
+                self.assertIs(result.allowed, expected)
 
 
 if __name__ == "__main__":

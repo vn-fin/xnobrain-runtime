@@ -446,25 +446,76 @@ def update_workflow_schedule_occurrence(
     *,
     status: str,
     error_code: str | None = None,
-) -> None:
-    """Update status/error_code for a claimed scheduled workflow occurrence."""
+) -> bool:
+    """Update status/error_code for a claimed scheduled workflow occurrence.
+
+    Never overwrites a ``cancelled`` occurrence with a late non-cancel callback.
+    """
     ensure_workflow_schedule_schema(conn)
     now = int(time.time())
+    target_status = str(status)
     with _module().write_txn(conn, allow_nested=True):
-        conn.execute(
+        if target_status == "cancelled":
+            cursor = conn.execute(
+                """
+                UPDATE xnobrain_workflow_schedule_occurrences
+                SET status = ?, error_code = ?, updated_at = MAX(updated_at + 1, ?)
+                WHERE schedule_task_id = ? AND scheduled_for = ?
+                """,
+                (
+                    target_status,
+                    str(error_code) if error_code else None,
+                    now,
+                    str(schedule_task_id),
+                    int(scheduled_for),
+                ),
+            )
+        else:
+            cursor = conn.execute(
+                """
+                UPDATE xnobrain_workflow_schedule_occurrences
+                SET status = ?, error_code = ?, updated_at = MAX(updated_at + 1, ?)
+                WHERE schedule_task_id = ? AND scheduled_for = ?
+                  AND status <> 'cancelled'
+                """,
+                (
+                    target_status,
+                    str(error_code) if error_code else None,
+                    now,
+                    str(schedule_task_id),
+                    int(scheduled_for),
+                ),
+            )
+    return cursor.rowcount == 1
+
+
+def touch_claimed_workflow_schedule_occurrence(
+    conn: Any,
+    schedule_task_id: str,
+    scheduled_for: int,
+    *,
+    expected_updated_at: int,
+    now: int | None = None,
+) -> bool:
+    """Conditionally advance updated_at for one claimed occurrence before recovery dispatch."""
+    ensure_workflow_schedule_schema(conn)
+    current = int(time.time()) if now is None else int(now)
+    with _module().write_txn(conn, allow_nested=True):
+        cursor = conn.execute(
             """
             UPDATE xnobrain_workflow_schedule_occurrences
-            SET status = ?, error_code = ?, updated_at = ?
+            SET updated_at = MAX(updated_at + 1, ?)
             WHERE schedule_task_id = ? AND scheduled_for = ?
+              AND status = 'claimed' AND updated_at = ?
             """,
             (
-                str(status),
-                str(error_code) if error_code else None,
-                now,
+                current,
                 str(schedule_task_id),
                 int(scheduled_for),
+                int(expected_updated_at),
             ),
         )
+    return cursor.rowcount == 1
 
 
 def invalidate_claimed_workflow_schedule_occurrences(
@@ -516,7 +567,7 @@ def list_pending_workflow_schedule_occurrences(
     *,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Return claimed workflow schedule occurrences awaiting durable dispatch recovery."""
+    """Return claimed workflow schedule occurrences ordered fairly by oldest last attempt."""
     ensure_workflow_schedule_schema(conn)
     rows = conn.execute(
         """
@@ -524,7 +575,7 @@ def list_pending_workflow_schedule_occurrences(
                status, error_code, created_at, updated_at
         FROM xnobrain_workflow_schedule_occurrences
         WHERE status = 'claimed'
-        ORDER BY scheduled_for ASC, schedule_task_id ASC
+        ORDER BY updated_at ASC, scheduled_for ASC, schedule_task_id ASC
         LIMIT ?
         """,
         (int(limit),),

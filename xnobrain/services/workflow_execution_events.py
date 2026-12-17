@@ -88,6 +88,8 @@ _SAFE_ERROR_MESSAGES: dict[str, str] = {
     "approval_revision_requested": "Delivery was blocked pending requested revisions",
     "review_policy_missing": "Review policy could not be verified during recovery",
     "review_intent_missing": "Review intent could not be verified after restart recovery",
+    "reauthorization_required": "Fresh authorization is required before resuming this execution",
+    "workflow_schedule_grants_invalid": "Scheduled workflow grants failed verification",
     "test_run_failed": "Workflow test run failed",
     "test_run_timeout": "Workflow test run timed out",
 }

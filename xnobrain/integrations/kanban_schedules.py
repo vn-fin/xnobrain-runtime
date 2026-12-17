@@ -396,7 +396,9 @@ def recover_claimed_workflow_schedules(
     """Resume workflow occurrences claimed and advanced before enqueue completed."""
     from .kanban_workflow_schedules import (
         get_workflow_schedule_binding,
+        get_workflow_schedule_occurrence,
         list_pending_workflow_schedule_occurrences,
+        touch_claimed_workflow_schedule_occurrence,
         update_workflow_schedule_occurrence,
         validate_workflow_schedule_binding,
     )
@@ -414,6 +416,7 @@ def recover_claimed_workflow_schedules(
         scheduled_for = int(occ["scheduled_for"])
         occurrence_id = str(occ["occurrence_id"])
         run_id = str(occ["run_id"])
+        observed_updated_at = int(occ["updated_at"])
 
         task = kb.get_task(conn, task_id)
         if task is None or str(task.status) == "archived":
@@ -472,6 +475,20 @@ def recover_claimed_workflow_schedules(
             continue
 
         if not callable(on_schedule_fired):
+            continue
+
+        # Conditional CAS under short write_txn: advances updated_at for round-robin fairness
+        # and prevents resurrecting occurrences cancelled or claimed concurrently.
+        if not touch_claimed_workflow_schedule_occurrence(
+            conn,
+            task_id,
+            scheduled_for,
+            expected_updated_at=observed_updated_at,
+        ):
+            continue
+
+        latest_occ = get_workflow_schedule_occurrence(conn, task_id, scheduled_for)
+        if latest_occ is None or str(latest_occ.get("status") or "") != "claimed":
             continue
 
         if not _has_schedule_fired_event(conn, task_id, occurrence_id=occurrence_id):

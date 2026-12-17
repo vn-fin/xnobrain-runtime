@@ -78,7 +78,20 @@ class _TerminalizeRecorderServer:
                     status = (
                         recorder.scripted_statuses.pop(0) if recorder.scripted_statuses else 200
                     )
-                body = json.dumps({"status": "ok" if status == 200 else "error"}).encode("utf-8")
+                if status == 200:
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "terminalized": True,
+                                "binding_id": payload.get("binding_id"),
+                                "run_id": payload.get("run_id"),
+                                "attempt": payload.get("attempt"),
+                            },
+                        }
+                    ).encode("utf-8")
+                else:
+                    body = json.dumps({"status": "error"}).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -326,6 +339,7 @@ class DurableChildBindingAndTerminalizeRecoveryTests(unittest.IsolatedAsyncioTes
             binding_id="bind_child_retry_7",
             delegation_id="bind_child_retry_7",
         )
+        now = [1000.0]
         with _TerminalizeRecorderServer([503, 502, 200]) as server:
             client1 = ControlProjectDocumentClient(
                 base_url=server.base_url,
@@ -333,6 +347,7 @@ class DurableChildBindingAndTerminalizeRecoveryTests(unittest.IsolatedAsyncioTes
                 service_token="tok_secret_1",
                 data_dir=self.data_dir,
                 terminalize_retry_delay_seconds=60.0,
+                clock=lambda: now[0],
             )
             ok = await client1.terminalize_execution(ctx, status="failed")
             self.assertFalse(ok)
@@ -346,19 +361,22 @@ class DurableChildBindingAndTerminalizeRecoveryTests(unittest.IsolatedAsyncioTes
                 with self.assertRaises(asyncio.CancelledError):
                     await client1._terminalize_retry_task
 
+            now[0] += 10.0
             client2 = ControlProjectDocumentClient(
                 base_url=server.base_url,
                 workspace_id="ws_1",
                 service_token="tok_secret_1",
                 data_dir=self.data_dir,
                 terminalize_retry_delay_seconds=60.0,
+                clock=lambda: now[0],
             )
             # First replay hits 502 -> stays durably queued.
             self.assertEqual(await client2.flush_pending_terminalizations(), 0)
             self.assertEqual(len(client2.pending_terminalizations()), 1)
             self.assertEqual(client2.pending_terminalizations()[0]["attempts"], 2)
 
-            # Idle startup must replay without another activation or explicit flush.
+            # Advance clock past backoff so idle startup replay drains immediately.
+            now[0] += 30.0
             replay = client2.resume_terminalizations()
             self.assertIsNotNone(replay)
             await asyncio.wait_for(replay, timeout=2.0)

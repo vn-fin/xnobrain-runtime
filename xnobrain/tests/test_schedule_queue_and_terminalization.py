@@ -180,6 +180,7 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
             "workflow_name": "Daily briefing",
             "schedule_id": "sched_task_1",
             "schedule_task_id": "sched_task_1",
+            "scheduled_at": "2026-12-18T16:30:00+07:00",
             "result_review": result_review,
             "org_result_review_required": org_result_review_required,
             "run_kind": "schedule",
@@ -334,11 +335,12 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
         def handler(path: str, payload: dict[str, object]):
             if path.endswith("/schedules/authorize-fire"):
                 return 200, {
+                    "success": True,
                     "data": {
                         "allowed": False,
                         "deny_code": "workflow_schedule_rebind_pending",
                         "workflow_id": payload.get("workflow_id", ""),
-                    }
+                    },
                 }
             return 404, {"error": "not_found"}
 
@@ -370,7 +372,7 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_durable_terminalization_intent_persisted_before_terminal_record(self) -> None:
         def handler(_path: str, _payload: dict[str, object]):
-            return 200, {"status": "ok"}
+            return 200, {"ok": True, "data": {"terminalized": True}}
 
         with _DynamicControlServer(handler) as server:
             doc_client = ControlProjectDocumentClient(
@@ -545,8 +547,8 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
             if idx < 50:
                 if auth_outage_active:
                     return (401 if idx % 2 == 0 else 403), {"error": "auth_outage"}
-                return 200, {"status": "ok"}
-            return 200, {"status": "ok"}
+                return 200, {"ok": True, "data": {"terminalized": True}}
+            return 200, {"ok": True, "data": {"terminalized": True}}
 
         with _DynamicControlServer(handler) as server:
             client = ControlProjectDocumentClient(
@@ -575,12 +577,14 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(len(client.pending_terminalizations()), 55)
 
-            # Flush #1 tries the first 50 (all 401/403) and preserves them for retry.
+            # Flush #1 tries the first 50 (all 401/403) and holds them for reconciliation.
             flushed_1 = await client.flush_pending_terminalizations(max_items=50)
             self.assertEqual(flushed_1, 0)
             self.assertEqual(len(client.pending_terminalizations()), 55)
+            held_count = sum(1 for item in client.pending_terminalizations() if item.get("held"))
+            self.assertEqual(held_count, 50)
 
-            # Flush #2 MUST NOT starve entries 50..54 (lower attempts go first!).
+            # Flush #2 MUST NOT starve entries 50..54 (held entries are paused).
             flushed_2 = await client.flush_pending_terminalizations(max_items=50)
             self.assertEqual(flushed_2, 5)
             remaining = client.pending_terminalizations()
@@ -588,21 +592,23 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
             remaining_ids = {item["run_id"] for item in remaining}
             self.assertFalse(any(f"run_{i:03d}" in remaining_ids for i in range(50, 55)))
 
-            # Once auth recovers, all 50 preserved auth-outage entries drain cleanly.
+            # Once auth recovers and held entries are released, all 50 drain cleanly.
             auth_outage_active = False
+            released = client.release_held_terminalizations()
+            self.assertEqual(released, 50)
             flushed_3 = await client.flush_pending_terminalizations(max_items=50)
             self.assertEqual(flushed_3, 50)
             self.assertEqual(client.pending_terminalizations(), [])
 
-    async def test_first_50_permanent_non_auth_4xx_dropped_without_starving_later_entries(
+    async def test_first_50_permanent_non_auth_4xx_held_without_starving_later_entries(
         self,
     ) -> None:
         def handler(_path: str, payload: dict[str, object]):
             run_id = str(payload.get("run_id") or "")
             idx = int(run_id.rsplit("_", 1)[-1])
             if idx < 50:
-                return (405 if idx % 2 == 0 else 422), {"error": "permanent_client_error"}
-            return 200, {"status": "ok"}
+                return (400 if idx % 2 == 0 else 422), {"error": "permanent_client_error"}
+            return 200, {"ok": True, "data": {"terminalized": True}}
 
         with _DynamicControlServer(handler) as server:
             client = ControlProjectDocumentClient(
@@ -630,12 +636,389 @@ class ScheduleQueueAndTerminalizationTests(unittest.IsolatedAsyncioTestCase):
                 client.record_pending_terminalization(ctx, status="completed")
 
             flushed_1 = await client.flush_pending_terminalizations(max_items=50)
-            self.assertEqual(flushed_1, 50)
-            self.assertEqual(len(client.pending_terminalizations()), 5)
+            self.assertEqual(flushed_1, 0)
+            self.assertEqual(len(client.pending_terminalizations()), 55)
+            self.assertEqual(
+                sum(1 for item in client.pending_terminalizations() if item.get("held")),
+                50,
+            )
 
+            # Entries 50..54 still drain cleanly without being starved by held 4xx entries.
             flushed_2 = await client.flush_pending_terminalizations(max_items=50)
             self.assertEqual(flushed_2, 5)
-            self.assertEqual(client.pending_terminalizations(), [])
+            remaining = client.pending_terminalizations()
+            self.assertEqual(len(remaining), 50)
+            self.assertTrue(all(item.get("held") is True for item in remaining))
+
+    async def test_terminalize_ack_classification_backoff_and_batch_concurrency(self) -> None:
+        import random
+
+        from xnobrain.integrations.project_document_access import TerminalizationJournalError
+
+        now = [10_000.0]
+        responses_by_run: dict[str, list[tuple[int, dict[str, object]]]] = {
+            "run_no_envelope": [(200, {"data": {"terminalized": True}})],
+            "run_bad_flag": [(200, {"success": "false", "data": {"terminalized": True}})],
+            "run_missing_ack": [(200, {"ok": True, "data": {}})],
+            "run_false_ack": [(200, {"ok": True, "data": {"terminalized": False}})],
+            "run_404_skew": [
+                (404, {"error": "not_found"}),
+                (200, {"ok": True, "data": {"terminalized": True}}),
+            ],
+            "run_429_rate": [
+                (429, {"error": "rate_limited"}),
+                (200, {"ok": True, "data": {"terminalized": True}}),
+            ],
+            "run_503_err": [
+                (503, {"error": "unavailable"}),
+                (200, {"ok": True, "data": {"terminalized": True}}),
+            ],
+            "run_400_perm": [(400, {"error": "bad_payload"})],
+            "run_ok": [(200, {"ok": True, "data": {"terminalized": True}})],
+        }
+
+        def handler(_path: str, payload: dict[str, object]):
+            rid = str(payload.get("run_id") or "")
+            queue = responses_by_run.get(rid)
+            if queue:
+                return queue.pop(0)
+            return 200, {"ok": True, "data": {"terminalized": True}}
+
+        with _DynamicControlServer(handler) as server:
+            client = ControlProjectDocumentClient(
+                base_url=server.base_url,
+                workspace_id="ws_1",
+                service_token="tok_1",
+                data_dir=self.data_dir,
+                clock=lambda: now[0],
+                rng=random.Random(42),
+            )
+            for rid in responses_by_run:
+                ctx = ProjectDocumentContext(
+                    organization_id="org_acme",
+                    project_id="prj_alpha",
+                    actor_user_id="u_mai",
+                    delegator_user_id="u_mai",
+                    agent_id=self.agent_id,
+                    trigger=ExecutionTrigger.WORKFLOW_RUN_MANUAL,
+                    run_id=rid,
+                    step_id="finalize",
+                    attempt=1,
+                    session_id=f"sess_{rid}",
+                    binding_id=f"bind_{rid}",
+                    delegation_id=f"bind_{rid}",
+                )
+                client.record_pending_terminalization(ctx, status="completed")
+
+            save_calls = 0
+            orig_save = client._save_pending_terminalizations_locked
+
+            def counting_save(pending):
+                nonlocal save_calls
+                save_calls += 1
+                return orig_save(pending)
+
+            client._save_pending_terminalizations_locked = counting_save  # type: ignore[method-assign]
+            flushed = await client.flush_pending_terminalizations(max_items=50)
+            self.assertEqual(flushed, 1)  # Only run_ok had data.terminalized=True
+            self.assertEqual(save_calls, 1)  # At most ONE atomic save per batch!
+
+            by_run = {item["run_id"]: item for item in client.pending_terminalizations()}
+            self.assertNotIn("run_ok", by_run)
+            self.assertEqual(by_run["run_missing_ack"]["last_error"], "missing_terminalize_ack")
+            self.assertFalse(by_run["run_missing_ack"].get("held", False))
+            self.assertEqual(by_run["run_false_ack"]["last_error"], "missing_terminalize_ack")
+            self.assertEqual(by_run["run_404_skew"]["last_error"], "http_404_version_skew")
+            self.assertFalse(by_run["run_404_skew"].get("held", False))
+            self.assertEqual(by_run["run_429_rate"]["last_error"], "http_429")
+            self.assertEqual(by_run["run_503_err"]["last_error"], "http_503")
+            self.assertTrue(by_run["run_400_perm"]["held"])
+            self.assertEqual(by_run["run_400_perm"]["held_reason"], "http_400")
+
+            # Backoff prevents immediate re-send before next_retry_at.
+            self.assertEqual(await client.flush_pending_terminalizations(max_items=50), 0)
+
+            # Advance clock past first-attempt backoff (cap=2s) -> retryable entries drain.
+            now[0] += 5.0
+            flushed_2 = await client.flush_pending_terminalizations(max_items=50)
+            self.assertEqual(flushed_2, 7)
+            remaining = client.pending_terminalizations()
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["run_id"], "run_400_perm")
+
+            # Corrupt journal file must NOT be wiped to empty.
+            journal_path = client._terminalization_store_path()
+            assert journal_path is not None
+            journal_path.write_text("{truncated-json", encoding="utf-8")
+            with self.assertRaises(TerminalizationJournalError):
+                client.pending_terminalizations()
+            self.assertEqual(journal_path.read_text(encoding="utf-8"), "{truncated-json")
+
+            # Symlink journal must be rejected.
+            target_file = self.data_dir / "other.json"
+            target_file.write_text('{"pending":{}}', encoding="utf-8")
+            journal_path.unlink()
+            journal_path.symlink_to(target_file)
+            with self.assertRaises(TerminalizationJournalError):
+                client.pending_terminalizations()
+            journal_path.unlink()
+
+            # Mid-flight revision update must be preserved when batch commits.
+            ctx_race = ProjectDocumentContext(
+                organization_id="org_acme",
+                project_id="prj_alpha",
+                actor_user_id="u_mai",
+                delegator_user_id="u_mai",
+                agent_id=self.agent_id,
+                trigger=ExecutionTrigger.WORKFLOW_RUN_MANUAL,
+                run_id="run_race",
+                step_id="finalize",
+                attempt=1,
+                session_id="sess_race",
+                binding_id="bind_race",
+                delegation_id="bind_race",
+            )
+            client.record_pending_terminalization(ctx_race, status="failed")
+            orig_send = client._send_terminalize_entry
+
+            async def send_with_concurrent_update(entry):
+                res = await orig_send(entry)
+                # Another writer updates the same key while HTTP is in flight.
+                client.record_pending_terminalization(ctx_race, status="completed")
+                return res
+
+            client._send_terminalize_entry = send_with_concurrent_update  # type: ignore[method-assign]
+            flushed_race = await client.flush_pending_terminalizations(max_items=10)
+            self.assertEqual(flushed_race, 0)
+            after_race = client.pending_terminalizations()
+            self.assertEqual(len(after_race), 1)
+            self.assertEqual(after_race[0]["status"], "completed")
+
+    async def test_friday_schedule_waiting_into_saturday_sends_original_scheduled_for_and_replaces_grants(
+        self,
+    ) -> None:
+        seen_calls: list[dict[str, object]] = []
+        fresh_grant = "fresh-saturday-grant-token-v2"
+        old_grant = "expired-friday-grant-token-v1"
+
+        async def verifier(
+            *,
+            schedule_task_id: str,
+            binding: dict[str, object],
+            scheduled_for: str = "",
+            run_id: str = "",
+        ):
+            seen_calls.append(
+                {
+                    "schedule_task_id": schedule_task_id,
+                    "binding": dict(binding),
+                    "scheduled_for": scheduled_for,
+                    "run_id": run_id,
+                }
+            )
+            return ScheduleFireDecision(
+                allowed=True,
+                org_result_review_required=True,
+                target_session_date="2026-12-18",
+                step_mcp_grants={
+                    "step_1": {
+                        "grant": fresh_grant,
+                        "catalog_id": "xno-financial-statements",
+                        "allowed_tools": ["get_vnindex"],
+                        "expires_at": "2099-12-19T10:00:00Z",
+                    }
+                },
+            )
+
+        _platform, teams, capacity, client, _adapter = self._build_stack(
+            schedule_fire_verifier=verifier
+        )
+        teams._drive = AsyncMock()
+        exec_ctx = {
+            **self._scheduled_context(project_id=None, org_result_review_required=False),
+            "scheduled_at": "2026-12-18T16:30:00+07:00",
+            "target_session_date": "2026-12-17",
+            "step_mcp_grants": {
+                "step_1": {
+                    "grant": old_grant,
+                    "catalog_id": "xno-financial-statements",
+                    "allowed_tools": ["get_vnindex"],
+                    "expires_at": "2026-12-18T09:50:00Z",
+                }
+            },
+        }
+        self._enqueue_team_run(capacity, teams, "tr_friday_to_saturday", exec_ctx)
+        # Simulate stale old grant still sitting in memory before reauth.
+        teams._run_contexts["tr_friday_to_saturday"] = {
+            **exec_ctx,
+            "step_mcp_grants": {"step_1": {"grant": old_grant}},
+        }
+
+        row = capacity.store.pending()[0]
+        await capacity._tick_team(row, teams=teams)
+        await asyncio.sleep(0)
+
+        self.assertEqual(len(seen_calls), 1)
+        self.assertEqual(seen_calls[0]["scheduled_for"], "2026-12-18T16:30:00+07:00")
+        self.assertEqual(seen_calls[0]["run_id"], "tr_friday_to_saturday")
+        self.assertEqual(seen_calls[0]["binding"]["scheduled_for"], "2026-12-18T16:30:00+07:00")
+        self.assertEqual(seen_calls[0]["binding"]["run_id"], "tr_friday_to_saturday")
+        client.claim.assert_awaited_once()
+
+        live_ctx = teams._run_contexts["tr_friday_to_saturday"]
+        self.assertEqual(live_ctx["target_session_date"], "2026-12-18")
+        self.assertEqual(live_ctx["step_mcp_grants"]["step_1"]["grant"], fresh_grant)
+        self.assertTrue(live_ctx["org_result_review_required"])
+        self.assertTrue(live_ctx["_require_result_review"])
+
+    async def test_reauth_rejects_expired_wrong_step_missing_grants_and_clears_on_claim_expiry(
+        self,
+    ) -> None:
+        # 1. Expired grant rejected; old grant never reused.
+        async def expired_verifier(*, schedule_task_id: str, binding: dict[str, object]):
+            del schedule_task_id, binding
+            return ScheduleFireDecision(
+                allowed=True,
+                step_mcp_grants={
+                    "step_1": {
+                        "grant": "expired-token",
+                        "expires_at": "2020-01-01T00:00:00Z",
+                    }
+                },
+            )
+
+        _p1, teams1, cap1, client1, _a1 = self._build_stack(schedule_fire_verifier=expired_verifier)
+        teams1._drive = AsyncMock()
+        ctx1 = {
+            **self._scheduled_context(project_id=None),
+            "step_mcp_grants": {"step_1": {"grant": "old-token"}},
+        }
+        self._enqueue_team_run(cap1, teams1, "tr_expired_grant", ctx1)
+        await cap1._tick_team(cap1.store.pending()[0], teams=teams1)
+        client1.claim.assert_not_awaited()
+        self.assertEqual(
+            self.repository.get_team_run(self.team["id"], "tr_expired_grant")["error"],
+            "workflow_schedule_grants_invalid",
+        )
+
+        # 2. Wrong step grant rejected.
+        async def wrong_step_verifier(*, schedule_task_id: str, binding: dict[str, object]):
+            del schedule_task_id, binding
+            return ScheduleFireDecision(
+                allowed=True,
+                step_mcp_grants={
+                    "wrong_step": {
+                        "grant": "wrong-step-token",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                },
+            )
+
+        _p2, teams2, cap2, client2, _a2 = self._build_stack(
+            schedule_fire_verifier=wrong_step_verifier
+        )
+        teams2._drive = AsyncMock()
+        self._enqueue_team_run(cap2, teams2, "tr_wrong_step", ctx1)
+        row2 = next(r for r in cap2.store.pending() if r["id"] == "tr_wrong_step")
+        await cap2._tick_team(row2, teams=teams2)
+        client2.claim.assert_not_awaited()
+        self.assertEqual(
+            self.repository.get_team_run(self.team["id"], "tr_wrong_step")["error"],
+            "workflow_schedule_grants_invalid",
+        )
+
+        # 3. Missing scheduled_at fails closed before verifier call.
+        verifier_called = False
+
+        async def should_not_call(*, schedule_task_id: str, binding: dict[str, object]):
+            nonlocal verifier_called
+            del schedule_task_id, binding
+            verifier_called = True
+            return ScheduleFireDecision(allowed=True)
+
+        _p3, teams3, cap3, client3, _a3 = self._build_stack(schedule_fire_verifier=should_not_call)
+        ctx_no_time = self._scheduled_context(project_id=None)
+        ctx_no_time.pop("scheduled_at", None)
+        self._enqueue_team_run(cap3, teams3, "tr_missing_sched_at", ctx_no_time)
+        row3 = next(r for r in cap3.store.pending() if r["id"] == "tr_missing_sched_at")
+        await cap3._tick_team(row3, teams=teams3)
+        self.assertFalse(verifier_called)
+        client3.claim.assert_not_awaited()
+        self.assertEqual(
+            self.repository.get_team_run(self.team["id"], "tr_missing_sched_at")["error"],
+            "workflow_schedule_binding_invalid",
+        )
+
+        # 4. Offer expired before claim -> fresh grants cleared from memory.
+        async def valid_verifier(*, schedule_task_id: str, binding: dict[str, object]):
+            del schedule_task_id, binding
+            return ScheduleFireDecision(
+                allowed=True,
+                step_mcp_grants={
+                    "step_1": {
+                        "grant": "ephemeral-offer-grant",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    }
+                },
+            )
+
+        _p4, teams4, cap4, client4, _a4 = self._build_stack(schedule_fire_verifier=valid_verifier)
+        client4.claim.return_value = {"id": "adm_expired", "state": "waiting"}
+        self._enqueue_team_run(cap4, teams4, "tr_offer_expired", ctx1)
+        row4 = next(r for r in cap4.store.pending() if r["id"] == "tr_offer_expired")
+        await cap4._tick_team(row4, teams=teams4)
+        self.assertNotIn("step_mcp_grants", teams4._run_contexts.get("tr_offer_expired", {}))
+
+    async def test_prefire_http_503_defers_then_200_deny_finalizes_and_404_blocks(self) -> None:
+        responses = [
+            (503, {"error": "mcp_unavailable"}),
+            (200, {"ok": True, "data": {"allowed": False, "deny_code": "non_trading_day"}}),
+            (404, {"error": "not_found"}),
+        ]
+
+        def handler(_path: str, payload: dict[str, object]):
+            self.assertEqual(payload.get("scheduled_for"), "2026-12-18T16:30:00+07:00")
+            self.assertTrue(payload.get("run_id"))
+            return responses.pop(0)
+
+        with _DynamicControlServer(handler) as server:
+            with patch.dict(
+                os.environ,
+                {
+                    "RUNTIME_CONTROL_URL": server.base_url,
+                    "RUNTIME_WORKSPACE_ID": "ws_live_1",
+                    "RUNTIME_INTERNAL_SERVICE_TOKEN": "tok_live_1",
+                },
+            ):
+                _p, teams, capacity, client, _a = self._build_stack(
+                    attach_scheduled_workflows=False
+                )
+                ctx = self._scheduled_context(project_id=None)
+                self._enqueue_team_run(capacity, teams, "tr_503_then_deny", ctx)
+                teams._run_contexts.clear()
+
+                # First tick: 503 -> stays pending/waiting, no claim.
+                await capacity._tick_team(capacity.store.pending()[0], teams=teams)
+                client.claim.assert_not_awaited()
+                rec_after_503 = self.repository.get_team_run(self.team["id"], "tr_503_then_deny")
+                self.assertEqual(rec_after_503["status"], "pending")
+
+                # Second tick: 200 allowed=false (non_trading_day) -> finalizes cleanly.
+                await capacity._tick_team(capacity.store.pending()[0], teams=teams)
+                client.claim.assert_not_awaited()
+                rec_after_deny = self.repository.get_team_run(self.team["id"], "tr_503_then_deny")
+                self.assertEqual(rec_after_deny["status"], "failed")
+                self.assertEqual(rec_after_deny["error"], "non_trading_day")
+
+                # Third tick on separate run: 404 on pre-fire -> blocks immediately.
+                self._enqueue_team_run(capacity, teams, "tr_404_prefire", ctx)
+                teams._run_contexts.clear()
+                pending_404 = [r for r in capacity.store.pending() if r["id"] == "tr_404_prefire"][
+                    0
+                ]
+                await capacity._tick_team(pending_404, teams=teams)
+                rec_404 = self.repository.get_team_run(self.team["id"], "tr_404_prefire")
+                self.assertEqual(rec_404["status"], "failed")
 
 
 if __name__ == "__main__":

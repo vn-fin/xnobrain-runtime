@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from ..integrations.conversation_runner import sanitize_cli_output
@@ -1966,20 +1967,46 @@ class TeamRunService:
                     await self._verify_step_document_access(
                         record, step, run_ctx, doc_context=doc_context
                     )
+                    step_id_str = str(step["id"])
                     raw_step_mcp = (
-                        (run_ctx.get("step_mcp_grants") or {}).get(str(step["id"]))
+                        (run_ctx.get("step_mcp_grants") or {}).get(step_id_str)
                         if isinstance(run_ctx.get("step_mcp_grants"), Mapping)
                         else None
                     )
+                    required_mcp_steps = {
+                        str(sid).strip()
+                        for sid in (run_ctx.get("required_mcp_step_ids") or ())
+                        if str(sid).strip()
+                    }
                     step_mcp_scope: WorkflowStepMCPScope | None = None
                     if (
                         isinstance(raw_step_mcp, Mapping)
                         and str(raw_step_mcp.get("grant") or "").strip()
                     ):
+                        expires_at_raw = str(raw_step_mcp.get("expires_at") or "").strip()
+                        if expires_at_raw:
+                            try:
+                                exp_dt = datetime.fromisoformat(
+                                    expires_at_raw.replace("Z", "+00:00")
+                                )
+                                if exp_dt.tzinfo is None:
+                                    exp_dt = exp_dt.replace(tzinfo=UTC)
+                                if exp_dt <= datetime.now(UTC):
+                                    raise ServiceError(
+                                        "Step MCP grant is expired; fresh authorization required",
+                                        status=403,
+                                        code="reauthorization_required",
+                                    )
+                            except ValueError as exc:
+                                raise ServiceError(
+                                    "Step MCP grant expiration is invalid",
+                                    status=403,
+                                    code="reauthorization_required",
+                                ) from exc
                         step_mcp_scope = WorkflowStepMCPScope(
                             run_id=run_id,
                             attempt=int(run_ctx.get("attempt") or 1),
-                            step_id=str(step["id"]),
+                            step_id=step_id_str,
                             catalog_id=str(
                                 raw_step_mcp.get("catalog_id") or "xno-financial-statements"
                             ),
@@ -1990,9 +2017,15 @@ class TeamRunService:
                                 if str(t).strip()
                             ),
                             max_rows=int(raw_step_mcp.get("max_rows") or 500),
-                            expires_at=str(raw_step_mcp.get("expires_at") or ""),
+                            expires_at=expires_at_raw,
                             session_id=f"wf:{run_id}:{step['id']}",
                             agent_id=str(step["agent_id"]),
+                        )
+                    elif step_id_str in required_mcp_steps:
+                        raise ServiceError(
+                            "Step requires fresh MCP authorization before tool execution",
+                            status=403,
+                            code="reauthorization_required",
                         )
                     extra_step_tools: list[str] = []
                     if doc_context is not None:
@@ -2621,7 +2654,14 @@ class TeamRunService:
 
         restored = dict(source_ctx)
         restored.pop("read_grant", None)
-        org_required = bool(restored.get("org_result_review_required", False))
+        prior_org_required = bool(
+            isinstance(existing, Mapping) and existing.get("org_result_review_required", False)
+        )
+        prior_require_review = bool(
+            isinstance(existing, Mapping) and existing.get("_require_result_review", False)
+        )
+        org_required = bool(restored.get("org_result_review_required", False) or prior_org_required)
+        restored["org_result_review_required"] = org_required
         external_actions = (
             list(restored.get("external_actions") or [])
             if isinstance(restored.get("external_actions"), list)
@@ -2642,6 +2682,7 @@ class TeamRunService:
         # Never weaken a persisted review requirement during queued recovery.
         restored["_require_result_review"] = bool(
             require_review
+            or prior_require_review
             or restored.get("_require_result_review", False)
             or (isinstance(intent, Mapping) and intent.get("require_result_review", False))
         )
