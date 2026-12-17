@@ -182,6 +182,17 @@ class WebExtractFallbackTests(unittest.IsolatedAsyncioTestCase):
             wrapped.search("gia bds", 3), {"success": True, "query": "gia bds", "limit": 3}
         )
 
+    def test_failed_search_asks_the_other_engines(self) -> None:
+        failed = {"success": False, "error": "No results found."}
+        hits = [{"title": "FPT", "url": "https://fpt.com", "description": "", "position": 1}]
+        with patch.object(module, "_run_clean_url_ddgs_fallback", return_value=hits):
+            self.assertEqual(
+                module._normalize_search_result("fpt", 5, failed),
+                {"success": True, "data": {"web": hits}},
+            )
+        with patch.object(module, "_run_clean_url_ddgs_fallback", return_value=[]):
+            self.assertEqual(module._normalize_search_result("fpt", 5, failed), failed)
+
     def test_normalize_search_result_filters_and_falls_back_on_relative_urls(self) -> None:
         valid_result = {
             "success": True,

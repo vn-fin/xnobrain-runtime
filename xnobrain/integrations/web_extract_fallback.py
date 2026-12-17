@@ -29,7 +29,7 @@ _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _DEFAULT_MAX_CHARS = 200_000
 _DEFAULT_TIMEOUT_SECONDS = 15.0
 _MAX_REDIRECTS = 3
-_CLEAN_URL_DDGS_BACKENDS = "yahoo,duckduckgo,mojeek,startpage,wikipedia"
+_CLEAN_URL_DDGS_BACKENDS = "google,bing,yandex,yahoo,duckduckgo,brave,mojeek"
 _CLEAN_URL_FALLBACK_TIMEOUT_SECONDS = 15.0
 _CLEAN_DDGS_WORKER_SCRIPT = """
 import json
@@ -40,7 +40,7 @@ from ddgs import DDGS
 payload = json.load(sys.stdin)
 query = str(payload.get("query") or "")
 limit = max(1, int(payload.get("limit") or 5))
-backends = str(payload.get("backends") or "yahoo,duckduckgo,mojeek,startpage,wikipedia")
+backends = str(payload.get("backends") or "google,bing,yandex")
 results = []
 with DDGS(timeout=10) as client:
     for hit in client.text(query, max_results=limit, backend=backends):
@@ -355,6 +355,11 @@ def _normalize_search_result(
 ) -> dict[str, Any]:
     """Ensure ``ddgs`` search results contain extractable absolute HTTP(S) URLs."""
     if not result.get("success"):
+        # One engine refusing this server (or having no hit) must not leave the
+        # agent without web search: ask the other engines before giving up.
+        fallback_hits = _run_clean_url_ddgs_fallback(query, limit)
+        if fallback_hits:
+            return {"success": True, "data": {"web": fallback_hits}}
         return result
     data = result.get("data")
     if not isinstance(data, dict):

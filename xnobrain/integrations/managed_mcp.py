@@ -255,6 +255,22 @@ def _profile_lock(scope: str) -> threading.RLock:
         return _PROFILE_LOCKS.setdefault(scope, threading.RLock())
 
 
+def connector_name(tool_name: str) -> str:
+    """Return the readable server name behind a managed ``mcp__xnb-…`` tool.
+
+    Managed servers are registered under an opaque id. People watching a run
+    should see which connection is in use, never that id.
+    """
+    match = re.match(r"mcp__xnb[-_]([0-9a-f]{32})__", str(tool_name or ""))
+    if match is None:
+        return ""
+    with _MANAGER_LOCK:
+        for task in _MANAGED_TASKS.values():
+            if str(task.name).endswith(match.group(1)):
+                return str(task.logical_name or "")
+    return ""
+
+
 def reconnect_control_tasks(scope: str) -> None:
     """Signal only this profile's control-proxied tasks parked on auth."""
     with _MANAGER_LOCK:

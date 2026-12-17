@@ -73,7 +73,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "team_runs_get": (
-            lambda: s.team_runs.get_run(p["team_id"], p["run_id"]),
+            lambda: s.team_runs.get_run_detail(p["team_id"], p["run_id"]),
             "team run retrieved successfully",
             200,
         ),

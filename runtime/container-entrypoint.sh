@@ -6,6 +6,11 @@ set -euo pipefail
 # a workspace or profile artifact.
 export PYTHONDONTWRITEBYTECODE=1
 
+# systemd does not inherit the image ENV, so name the bundled browser here.
+if [[ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" && -x /usr/local/bin/chromium ]]; then
+  export AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium
+fi
+
 # Validate operator paths before mkdir, template installation or skill sync.
 hermes_python="${HERMES_RUNTIME_PYTHON:-/usr/local/lib/hermes-agent/venv/bin/python}"
 if [[ ! -x "$hermes_python" ]]; then
