@@ -10,6 +10,8 @@ export PYTHONDONTWRITEBYTECODE=1
 if [[ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" && -x /usr/local/bin/chromium ]]; then
   export AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium
 fi
+# The container is the isolation boundary; Chromium cannot open a second one in it.
+export AGENT_BROWSER_ARGS="${AGENT_BROWSER_ARGS:---no-sandbox,--disable-dev-shm-usage}"
 
 # Validate operator paths before mkdir, template installation or skill sync.
 hermes_python="${HERMES_RUNTIME_PYTHON:-/usr/local/lib/hermes-agent/venv/bin/python}"

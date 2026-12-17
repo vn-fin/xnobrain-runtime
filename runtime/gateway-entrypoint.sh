@@ -43,6 +43,8 @@ fi
 if [ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" ] && [ -x /usr/local/bin/chromium ]; then
   export AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium
 fi
+# The container is the isolation boundary; Chromium cannot open a second one in it.
+export AGENT_BROWSER_ARGS="${AGENT_BROWSER_ARGS:---no-sandbox,--disable-dev-shm-usage}"
 
 # Under systemd the gateway shares the workspace with Runtime's own API port.
 export RUNTIME_INTERNAL_URL="${RUNTIME_INTERNAL_URL:-http://127.0.0.1:${API_SERVER_PORT:-3000}}"
