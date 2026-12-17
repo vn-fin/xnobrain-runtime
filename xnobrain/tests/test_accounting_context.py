@@ -108,6 +108,23 @@ class AccountingContextTests(unittest.IsolatedAsyncioTestCase):
                 sign_workspace_usage(headers)
             self.assertNotIn("X-XNOBrain-Workspace-Proof", headers)
 
+    def test_a_machine_without_a_cost_key_warns_once(self):
+        from xnobrain.integrations import accounting_context
+
+        env = {"RUNTIME_WORKSPACE_ID": "ws_test", "RUNTIME_ACCOUNTING_MODE": "router"}
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch.object(accounting_context, "_UNSIGNED_WARNED", False),
+            patch(
+                "xnobrain.integrations.workload_identity.resolve_service_identity",
+                return_value=None,
+            ),
+            self.assertLogs(accounting_context.__name__, "WARNING") as logs,
+        ):
+            accounting_context.sign_workspace_usage({})
+            accounting_context.sign_workspace_usage({})
+        self.assertEqual(len(logs.records), 1)
+
     def test_router_transport_signs_helper_requests_outside_accounting_scope(self):
         from xnobrain.integrations.llm_router import LLMRouterClient
 

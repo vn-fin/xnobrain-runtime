@@ -1,6 +1,7 @@
 """Request-local workload credentials and attribution. No process env mutation."""
 
 import hmac
+import logging
 import os
 import re
 import time
@@ -13,6 +14,7 @@ from .router_accounting import AccountingUnavailable
 
 _CURRENT = ContextVar("xnobrain_accounting", default=None)
 _ORGANIZATION_INFERENCE = ContextVar("xnobrain_organization_inference", default="")
+_UNSIGNED_WARNED = False
 _OPAQUE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 
@@ -58,6 +60,18 @@ def accounting_binding(agent_id, context_id="personal", conversation_id=""):
     }
 
 
+def _warn_unsigned():
+    """Say once per process that this machine's calls will not count in Costs."""
+    global _UNSIGNED_WARNED
+    if _UNSIGNED_WARNED or not accounting_enabled():
+        return
+    _UNSIGNED_WARNED = True
+    logging.getLogger(__name__).warning(
+        "Model calls are not signed for cost reporting",
+        extra={"event": "workspace_cost_key_unavailable"},
+    )
+
+
 def sign_workspace_usage(headers):
     """Bind managed inference to the execution VM independently of the payer."""
     from .workload_identity import WorkloadIdentityError, resolve_service_identity
@@ -69,14 +83,17 @@ def sign_workspace_usage(headers):
         try:
             identity = resolve_service_identity()
         except WorkloadIdentityError:
+            _warn_unsigned()
             return
         if not identity or identity.kind != "source":
+            _warn_unsigned()
             return
         workspace = workspace or identity.workspace_id
         key = key or identity.cost_key
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", workspace) or not re.fullmatch(
         r"[0-9a-f]{64}", key
     ):
+        _warn_unsigned()
         return
     stamp = str(int(time.time()))
     fields = [stamp, workspace]
