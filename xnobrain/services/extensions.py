@@ -758,6 +758,35 @@ class ExtensionsService:
                     "connection_generation": int(status.get("connection_generation", 0)),
                 }
             )
+        from ..integrations import control_mcp
+
+        rows_by_catalog = {row["catalog_id"]: row for row in mcp_rows}
+        for server_name, server_cfg in control_mcp.default_platform_servers().items():
+            platform_id = str(server_cfg.get(control_mcp.PLATFORM_KEY) or "").strip()
+            if not platform_id:
+                continue
+            existing = rows_by_catalog.get(platform_id)
+            if existing is not None:
+                existing["built_in"] = True
+                existing["enabled"] = True
+                existing["connected"] = True
+                existing["status"] = "connected"
+            else:
+                mcp_rows.append(
+                    {
+                        "catalog_id": platform_id,
+                        "kind": "mcp",
+                        "server_name": server_name,
+                        "enabled": True,
+                        "auth_configured": True,
+                        "connected": True,
+                        "built_in": True,
+                        "status": "connected",
+                        "revision": 0,
+                        "recipe_revision": 0,
+                        "connection_generation": 0,
+                    }
+                )
         config = self._read_profile_config(profile)
         custom_servers = extension_engine._custom_mcp_servers(profile, config, state)
         stored_custom_revs = state.get("custom_mcp_revisions") or {}

@@ -339,7 +339,10 @@ class ExtensionEngineTests(unittest.TestCase):
                     "revision": 1,
                 },
             )
-            with patch.object(managed_mcp, "sync_profile_mcp") as sync:
+            with (
+                patch.dict(os.environ, {"RUNTIME_CONTROL_URL": ""}),
+                patch.object(managed_mcp, "sync_profile_mcp") as sync,
+            ):
                 engine.refresh_profile_mcp(profile)
             generation = load_state(profile)["profile_generation"]
             self.assertRegex(generation, r"^[a-f0-9]{32}$")
@@ -372,7 +375,7 @@ class ExtensionEngineTests(unittest.TestCase):
                 },
                 None,
             ),
-            ({**base, "RUNTIME_WORKSPACE_OWNER_KIND": "personal"}, None),
+            ({**base, "RUNTIME_WORKSPACE_OWNER_KIND": "personal"}, platform),
             ({"RUNTIME_CONTROL_URL": "", "RUNTIME_WORKSPACE_OWNER_KIND": "organization"}, None),
         )
         for environment, expected in cases:
@@ -450,7 +453,10 @@ class ExtensionEngineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             profile = self.profile(root)
-            with patch.object(managed_mcp, "sync_profile_mcp") as sync:
+            with (
+                patch.dict(os.environ, {"RUNTIME_CONTROL_URL": ""}),
+                patch.object(managed_mcp, "sync_profile_mcp") as sync,
+            ):
                 engine.refresh_profile_mcp(profile)
             sync.assert_not_called()
             self.assertNotIn("profile_generation", load_state(profile))
