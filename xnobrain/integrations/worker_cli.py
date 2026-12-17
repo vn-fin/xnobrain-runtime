@@ -8,7 +8,12 @@ import logging
 import os
 import sys
 
-from .accounting_context import accounting_binding, accounting_enabled, inference_accounting
+from .accounting_context import (
+    accounting_binding,
+    accounting_enabled,
+    inference_accounting,
+    sign_workspace_usage,
+)
 from .conversation_runner import ConversationRunnerMixin
 
 
@@ -48,6 +53,7 @@ def install_worker_agent(binding, run_id, parent_run_id="", *, wait_for_mcp=Fals
             "X-GoRouter-Conversation-Id": conversation,
             "X-GoRouter-Run-Id": run_id,
         }
+        sign_workspace_usage(headers)
         if parent_run_id:
             headers["X-GoRouter-Parent-Run-Id"] = parent_run_id
         for client in (getattr(agent, "client", None), getattr(agent, "async_client", None)):

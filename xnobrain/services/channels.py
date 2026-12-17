@@ -34,6 +34,7 @@ from ..integrations import (
     whatsapp_channels,
     zalo_channels,
 )
+from ..integrations.channel_bot_workspace import BOT_FILE, blocked_bot_profile
 from ..integrations.channel_platforms import (
     PLATFORMS,
     ChannelCredential,
@@ -1313,6 +1314,10 @@ class ChannelsService:
         request = self._validated_turn(body)
         agent_id = request["agent_id"]
         profile = self._profile(agent_id)
+        if blocked_bot_profile(profile):
+            raise ServiceError(
+                "channel bot workspace is unavailable", status=403, code="channel_owner_mismatch"
+            )
         self._require_enabled_channel(profile, request["platform"])
         binding = self._require_owner_binding(agent_id, profile)
         group_turn = request["thread_type"] == "group"
@@ -2737,6 +2742,10 @@ class ChannelsService:
         )
         if enabled:
             return False
+        if (Path(profile) / BOT_FILE).is_file():
+            # A paused channel bot still belongs to its organization. Without
+            # the binding it would look like a legacy personal bot and be blocked.
+            return False
         return self.repository.delete_owner(profile)
 
     @staticmethod
@@ -2839,7 +2848,7 @@ class ChannelsService:
                 if entry.name in {root_name, "default"}:
                     continue
                 try:
-                    if entry.resolve() == root:
+                    if entry.resolve() == root or blocked_bot_profile(entry):
                         continue
                     config = self.repository.config(entry)
                 except Exception:

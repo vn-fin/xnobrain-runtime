@@ -28,7 +28,9 @@ from .accounting_context import (
     accounting_binding,
     accounting_enabled,
     inference_accounting,
+    sign_workspace_usage,
 )
+from .channel_bot_workspace import blocked_bot_profile
 from .channel_platforms import get_platform, group_platform_ids, platform_ids
 from .credential_guard import (
     install as install_credential_guard,
@@ -271,8 +273,10 @@ def install_gateway_group_approval() -> None:
         return
 
     def is_user_authorized(runner, source, *args, **kwargs):
+        profile_home = _profile_home_for(runner, source)
+        if profile_home is not None and blocked_bot_profile(profile_home):
+            return False
         if _is_group_source(source):
-            profile_home = _profile_home_for(runner, source)
             platform = _source_platform(source)
             group_id = _group_id(source)
             if profile_home is not None and _group_is_approved(profile_home, platform, group_id):
@@ -327,9 +331,13 @@ def _apply_headers(agent, binding, conversation_id, run_id):
         "X-GoRouter-Conversation-Id": conversation_id,
         "X-GoRouter-Run-Id": run_id,
     }
+    sign_workspace_usage(headers)
     for client in (getattr(agent, "client", None), getattr(agent, "async_client", None)):
         if client is not None and hasattr(client, "_custom_headers"):
-            client._custom_headers = {**(client._custom_headers or {}), **headers}
+            merged = {**(client._custom_headers or {}), **headers}
+            if "X-XNOBrain-Workspace-Proof" not in headers:
+                merged.pop("X-XNOBrain-Workspace-Proof", None)
+            client._custom_headers = merged
 
 
 def _gateway_model_router():
@@ -621,6 +629,32 @@ def install_gateway_platform_credential_gate() -> None:
     def guarded_load_gateway_config(*args, **kwargs):
         config = current(*args, **kwargs)
         try:
+            profile = _current_profile()
+        except ImportError:
+            profile = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+        # Existing personal deployments can still have a saved multiplex list.
+        # Empty lists may mean "all", so turn multiplexing off if none remain.
+        names = getattr(config, "multiplex_profile_allowlist", None)
+        if names and getattr(config, "multiplex_profiles", False):
+            root = Path(os.getenv("HERMES_PROFILES_ROOT") or profile / "profiles")
+            allowed = [
+                name
+                for name in names
+                if isinstance(name, str)
+                and name not in {"", ".", ".."}
+                and Path(name).name == name
+                and not (root / name).is_symlink()
+                and not blocked_bot_profile(root / name)
+            ]
+            if len(allowed) != len(names):
+                config.multiplex_profile_allowlist = allowed
+                config.multiplex_profiles = bool(allowed)
+        if blocked_bot_profile(profile):
+            # Keep the profile intact for recovery, but never start its adapters.
+            for platform in config.platforms.values():
+                platform.enabled = False
+            return config
+        try:
             return apply_gateway_platform_credential_gate(config)
         except Exception:
             _LOGGER.warning("Gateway channel credential gate failed", exc_info=True)
@@ -698,6 +732,8 @@ def install_gateway_turns():
 
     def initialize(agent, *args, **kwargs):
         profile = _current_profile()
+        if blocked_bot_profile(profile):
+            raise PermissionError("channel bot workspace is unavailable")
         binding = _binding_for_profile(profile)
         router_url = os.environ.get("RUNTIME_LLM_ROUTER_URL", "").strip()
         if binding is not None and router_url:
@@ -885,7 +921,10 @@ def _profile_home_for(runner, source) -> Path | None:
         return None
     from hermes_constants import get_default_hermes_root
 
-    profiles_root = (Path(get_default_hermes_root()) / "profiles").resolve()
+    configured_root = os.getenv("HERMES_PROFILES_ROOT", "").strip()
+    profiles_root = (
+        Path(configured_root) if configured_root else Path(get_default_hermes_root()) / "profiles"
+    ).resolve()
     home = (profiles_root / name).resolve()
     try:
         home.relative_to(profiles_root)

@@ -219,12 +219,37 @@ def platform(tmp_path):
 
 @pytest.fixture
 def service(platform):
-    return ChannelBotsService(platform)
+    """Act as the signed organization admin unless a test names another actor."""
+    bots = ChannelBotsService(platform)
+
+    def as_admin(method):
+        def call(bot_id, *args, **kwargs):
+            kwargs["trusted"] = kwargs.get("trusted") or TrustedRequestContext(
+                subject=USER,
+                tenant_id=TENANT,
+                organization_id=ORGANIZATION,
+                channel_manage_agent_id=bot_id,
+            )
+            return method(bot_id, *args, **kwargs)
+
+        return call
+
+    for name in (
+        "patch_bot",
+        "delete_bot",
+        "put_credential",
+        "delete_credential",
+        "start_zalo_qr",
+    ):
+        setattr(bots, name, as_admin(getattr(bots, name)))
+    return bots
 
 
 @pytest.fixture(autouse=True)
 def _reset_store(monkeypatch):
     monkeypatch.setenv("FT_ENABLE_AGENT_CHANNELS", "true")
+    monkeypatch.setenv("RUNTIME_WORKSPACE_OWNER_TENANT_ID", TENANT)
+    monkeypatch.setenv("RUNTIME_WORKSPACE_ORGANIZATION_ID", ORGANIZATION)
     store.reset_for_tests()
     yield
     store.reset_for_tests()
@@ -280,6 +305,9 @@ def _create(service, name="Bot Uu Viet", channel="Telegram", trusted=None, **kwa
         "model": "gpt-4o",
     }
     body.update(kwargs)
+    trusted = trusted or TrustedRequestContext(
+        subject=USER, tenant_id=TENANT, organization_id=ORGANIZATION
+    )
     return service.create_bot(body, trusted=trusted)
 
 
@@ -470,9 +498,7 @@ def test_v2_channels_round_trip():
 
 def test_new_channels_create_and_keep_their_name(service):
     for name in ("ZaloCN", "Slack"):
-        bot = service.create_bot(
-            {"name": f"Bot {name}", "channel": name, "model": "gpt-4o"}
-        )
+        bot = _create(service, name=f"Bot {name}", channel=name)
         assert bot["channel"] == name
         assert bot["connection"]["state"] == "needs_token"
         assert service.get_bot(bot["id"])["channel"] == name
@@ -1034,6 +1060,7 @@ def test_paused_and_delete_credential(service, platform, monkeypatch):
     cleared = service.delete_credential("bot-uu-viet")
     assert cleared["status"] == "paused"
     assert cleared["key_masked"] == ""
+    assert [item["id"] for item in service.list_bots()["items"]] == ["bot-uu-viet"]
     final = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8"))
     assert final["platforms"]["telegram"]["enabled"] is False
 
@@ -1189,36 +1216,33 @@ def test_chat_requires_stored_model(service, platform):
     assert platform.agent_api.calls == []
 
 
-def test_personal_activation_binds_owner_and_rejects_another_subject(
+def test_activation_binds_organization_owner_and_rejects_personal_subject(
     service, platform, monkeypatch
 ):
-    personal = TrustedRequestContext(subject=USER, tenant_id=PERSONAL_TENANT)
-    bot = _create(service, trusted=personal)
-    _activate(service, bot["id"], monkeypatch, trusted=personal)
-    profile = platform.repository.profile_path(bot["id"])
-    owner = platform.channels.repository.read_owner(profile)
-    assert owner["user_id"] == USER
-    assert owner["tenant_id"] == PERSONAL_TENANT
-    assert owner["organization_id"] == ""
-    assert platform.channels._require_owner_binding(bot["id"], profile)["user_id"] == USER
-
-    other = TrustedRequestContext(subject="user-2", tenant_id=PERSONAL_TENANT)
-    with pytest.raises(ServiceError) as raised:
-        service.patch_bot(bot["id"], {"status": "active"}, trusted=other)
-    assert raised.value.status == 403
-    assert raised.value.code == "channel_owner_mismatch"
-
-
-def test_organization_activation_writes_no_personal_owner(service, platform, monkeypatch):
     bot = _create(service)
     _activate(service, bot["id"], monkeypatch)
-    profile = platform.repository.profile_path(bot["id"])
-    assert platform.channels.repository.read_owner(profile) is None
+    owner = platform.channels.repository.read_owner(platform.repository.profile_path(bot["id"]))
+    assert owner["owner_kind"] == "organization"
+    assert owner["tenant_id"] == TENANT
+    assert owner["organization_id"] == ORGANIZATION
+
+    personal = TrustedRequestContext(subject="user-2", tenant_id=PERSONAL_TENANT)
+    with pytest.raises(ServiceError) as raised:
+        service.patch_bot(bot["id"], {"status": "active"}, trusted=personal)
+    assert raised.value.status == 403
 
 
-def test_personal_zalo_qr_start_binds_owner(service, platform, monkeypatch):
-    personal = TrustedRequestContext(subject=USER, tenant_id=PERSONAL_TENANT)
-    bot = _create(service, name="Bot Zalo Personal", channel="ZaloCN", trusted=personal)
+def test_personal_workspace_hides_saved_bots(service, monkeypatch):
+    bot = _create(service)
+    monkeypatch.setenv("RUNTIME_WORKSPACE_OWNER_KIND", "user")
+    assert service.list_bots()["items"] == []
+    with pytest.raises(ServiceError) as raised:
+        service.get_bot(bot["id"])
+    assert raised.value.status == 404
+
+
+def test_zalo_qr_start_binds_organization_owner(service, platform, monkeypatch):
+    bot = _create(service, name="Bot Zalo", channel="ZaloCN")
     monkeypatch.setattr(
         service.channels, "zalo_bridge_health", lambda _agent_id: {"status": "needs_login"}
     )
@@ -1230,33 +1254,13 @@ def test_personal_zalo_qr_start_binds_owner(service, platform, monkeypatch):
         }
 
     monkeypatch.setattr(service.channels, "channel_qr", channel_qr)
-    started = asyncio.run(service.start_zalo_qr(bot["id"], trusted=personal))
+    started = asyncio.run(service.start_zalo_qr(bot["id"]))
     assert started["session_id"]
     profile = platform.repository.profile_path(bot["id"])
     owner = platform.channels.repository.read_owner(profile)
-    assert owner["user_id"] == USER
-    assert owner["tenant_id"] == PERSONAL_TENANT
-    assert owner["organization_id"] == ""
-    assert platform.channels._require_owner_binding(bot["id"], profile)["user_id"] == USER
-
-
-def test_personal_chat_uses_the_personal_trusted_context(service, platform):
-    personal = TrustedRequestContext(subject=USER, tenant_id=PERSONAL_TENANT)
-    _create(service)
-    result = asyncio.run(
-        service.chat(
-            "bot-uu-viet",
-            {"content": "Xin chao"},
-            USER,
-            trusted=personal,
-        )
-    )
-    assert result == {"content": "Tra loi thu", "source": "test"}
-    call = platform.agent_api.calls[-1]
-    assert call["trusted"] == personal
-    assert call["trusted"].subject == USER
-    assert call["trusted"].tenant_id == PERSONAL_TENANT
-    assert call["trusted"].organization_id == ""
+    assert owner["owner_kind"] == "organization"
+    assert owner["tenant_id"] == TENANT
+    assert owner["organization_id"] == ORGANIZATION
 
 
 # -- routes ---------------------------------------------------------------
@@ -1374,18 +1378,16 @@ def test_routes_require_signature_and_expose_v2_shape(app, service):
     asyncio.run(scenario())
 
 
-def test_personal_route_accepted_with_env_tenant(app, service, monkeypatch):
+def test_personal_route_rejected_with_env_tenant(app, service, monkeypatch):
     _use_personal_workspace(monkeypatch)
     path = f"{API_PREFIX}/channel-bots"
-    response = _get_channel_bots(app, _personal_headers("GET", path))
-    assert response.status_code == 200
+    _assert_personal_rejected(app, _personal_headers("GET", path))
 
 
-def test_personal_route_accepted_without_env_tenant(app, service, monkeypatch):
+def test_personal_route_rejected_without_env_tenant(app, service, monkeypatch):
     _use_personal_workspace(monkeypatch, owner_tenant=None)
     path = f"{API_PREFIX}/channel-bots"
-    response = _get_channel_bots(app, _personal_headers("GET", path))
-    assert response.status_code == 200
+    _assert_personal_rejected(app, _personal_headers("GET", path))
 
 
 def _assert_personal_rejected(app, headers):
@@ -1486,8 +1488,7 @@ def test_organization_route_accepts_org_signature_and_rejects_personal_signature
     assert rejected.json()["error"]["code"] == "org_admin_signature_required"
 
 
-def test_personal_route_forwards_trusted_context(app, service, platform, monkeypatch):
-    _use_personal_workspace(monkeypatch)
+def test_organization_route_forwards_trusted_context(app, service, platform, monkeypatch):
     _patch_get_me(monkeypatch)
     _patch_control(monkeypatch, _FakeControl())
     path = f"{API_PREFIX}/channel-bots"
@@ -1503,37 +1504,37 @@ def test_personal_route_forwards_trusted_context(app, service, platform, monkeyp
                     "model": "gpt-4o",
                     "prompt": "Hỗ trợ khách hàng",
                 },
-                headers=_personal_headers("POST", path),
+                headers=_sign("POST", path),
             )
             assert created.status_code == 201
             credential = await client.put(
                 f"{bot_path}/credential",
                 json={"key": BOT_TOKEN},
-                headers=_personal_headers("PUT", f"{bot_path}/credential"),
+                headers=_sign("PUT", f"{bot_path}/credential"),
             )
             assert credential.status_code == 200
             active = await client.patch(
                 bot_path,
                 json={"status": "active"},
-                headers=_personal_headers("PATCH", bot_path),
+                headers=_sign("PATCH", bot_path),
             )
             assert active.status_code == 200
             chat = await client.post(
                 f"{bot_path}/chat",
                 json={"content": "Xin chao"},
-                headers=_personal_headers("POST", f"{bot_path}/chat"),
+                headers=_sign("POST", f"{bot_path}/chat"),
             )
             assert chat.status_code == 200
 
     asyncio.run(scenario())
     profile = platform.repository.profile_path("bot-ca-nhan")
     owner = platform.channels.repository.read_owner(profile)
-    assert owner["user_id"] == USER
-    assert owner["tenant_id"] == PERSONAL_TENANT
+    assert owner["organization_id"] == ORGANIZATION
+    assert owner["tenant_id"] == TENANT
     call = platform.agent_api.calls[-1]
     assert call["trusted"].subject == USER
-    assert call["trusted"].tenant_id == PERSONAL_TENANT
-    assert call["trusted"].organization_id == ""
+    assert call["trusted"].tenant_id == TENANT
+    assert call["trusted"].organization_id == ORGANIZATION
 
 
 def test_routes_create_and_patch_require_model(app, service):

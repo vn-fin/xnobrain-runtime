@@ -29,12 +29,14 @@ class LLMRouterTransportMixin:
         headers = {
             "Accept": "application/json",
         }
-        from .accounting_context import current_accounting
+        from .accounting_context import current_accounting, sign_workspace_usage
 
         accounting = current_accounting()
         workload_token = accounting["binding"]["user_key"] if accounting else self._workload_token()
         if accounting:
             headers.update(accounting["headers"])
+        else:
+            sign_workspace_usage(headers)
         if workload_token:
             headers["Authorization"] = f"Bearer {workload_token}"
         return headers

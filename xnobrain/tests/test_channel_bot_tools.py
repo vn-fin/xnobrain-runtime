@@ -59,12 +59,12 @@ class FakeChannelBotsService:
         self._raise()
         return {"items": [{"kind": "reply"}], "next_cursor": ""}
 
-    def create_bot(self, body):
+    def create_bot(self, body, *, trusted=None):
         self.calls.append(("create_bot", body))
         self._raise()
         return _dto(name=body.get("name") or "Hỗ trợ")
 
-    def patch_bot(self, bot_id, body):
+    def patch_bot(self, bot_id, body, *, trusted=None):
         self.calls.append(("patch_bot", bot_id, body))
         self._raise()
         return self.bot

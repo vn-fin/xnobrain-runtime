@@ -3114,3 +3114,17 @@ internal `/execute` endpoint and legacy resource reads use `/read`;
 `kiotviet_write` is unavailable unless the installed package declares it. An
 uncertain write returns `provider_write_outcome_unknown` for read-back
 reconciliation.
+
+## Organization channel bots
+
+All `/xnobrain/api/runtime/v1/channel-bots` operations require a Control-signed
+organization owner or administrator. The signature binds HTTP method, path,
+actor, owner tenant and organization to the workspace service token. A
+personal or unbound workspace returns 401. Control validates model selections
+against the organization workspace catalog. Runtime creates the channel owner
+binding with the allocated bot profile ID.
+
+After a gateway restart, a profile containing `channel_bot.json` only starts
+adapters when its saved organization binding matches this workspace. Personal
+profiles retain their files for recovery. Stop legacy gateways and rotate or
+revoke credentials before connecting a replacement in the organization.
