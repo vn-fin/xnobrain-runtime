@@ -242,6 +242,41 @@ class TeamRunLifecycleTests(_TeamRunBase):
             for call in chat.await_args_list:
                 self.assertEqual(call.args[1]["parent_run_id"], run["id"])
 
+    async def test_run_detail_lists_the_tools_each_step_really_used(self):
+        async with self.client() as client:
+            team_id, ids = await self._make_team(client)
+            self._mock_completing_chat(ids)
+
+            def call(name, arguments="{}"):
+                return {"function": {"name": name, "arguments": arguments}}
+
+            def transcript(agent_id, session_id):
+                calls = {
+                    "c-research": [
+                        call("web_search"),
+                        call("web_search"),
+                        call("skill_view", '{"name": "docx"}'),
+                        call("skill_view", '{"name": "docx creation guidance please"}'),
+                    ]
+                }.get(session_id, [])
+                return {"messages": [{"role": "assistant", "tool_calls": calls}]}
+
+            self.composition.service.agents.get_conversation = transcript
+            response = await client.post(
+                f"/xnobrain/api/runtime/v1/teams/{team_id}/runs", json=self._dag_body()
+            )
+            run = await self._poll_until_terminal(client, team_id, response.json()["data"]["id"])
+            self.assertEqual(
+                [step.get("tools") for step in run["steps"]],
+                [
+                    [
+                        {"name": "web_search", "count": 2},
+                        {"name": "skill_view", "count": 1, "skill": "docx"},
+                    ],
+                    [],
+                ],
+            )
+
     async def test_budget_is_checked_once_per_participant_before_team_task_starts(self):
         async with self.client() as client:
             team_id, ids = await self._make_team(client)

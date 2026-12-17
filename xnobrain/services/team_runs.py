@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -611,6 +613,61 @@ class TeamRunService:
     def get_run(self, team_id: str, run_id: str) -> dict[str, Any]:
         record = self.repository.get_team_run(team_id, run_id)
         return self._heal_if_stale(record)
+
+    def get_run_detail(self, team_id: str, run_id: str) -> dict[str, Any]:
+        """Return one run with the tools, skills and connections each step really used."""
+        record = self.get_run(team_id, run_id)
+        steps = []
+        for step in record.get("steps") or []:
+            session_id = str(step.get("conversation_id") or "").strip()
+            agent_id = str(step.get("agent_id") or "").strip()
+            steps.append(
+                {**step, "tools": self._step_tools(agent_id, session_id)}
+                if session_id and agent_id
+                else step
+            )
+        return {**record, "steps": steps}
+
+    def _step_tools(self, agent_id: str, session_id: str) -> list[dict[str, Any]]:
+        from ..integrations.managed_mcp import connector_name
+
+        try:
+            messages = self.agents.get_conversation(agent_id, session_id).get("messages") or []
+        except EXPECTED_ERRORS:
+            # The activity view is extra detail; a removed session must not hide the run.
+            return []
+        used: dict[tuple[str, str], dict[str, Any]] = {}
+        for message in messages:
+            calls = message.get("tool_calls") if isinstance(message, Mapping) else None
+            if isinstance(calls, str):
+                try:
+                    calls = json.loads(calls)
+                except ValueError:
+                    calls = None
+            for call in calls if isinstance(calls, list) else []:
+                function = call.get("function") if isinstance(call, Mapping) else None
+                if not isinstance(function, Mapping):
+                    continue
+                name = str(function.get("name") or "").strip()
+                if not name:
+                    continue
+                skill = ""
+                if name == "skill_view":
+                    try:
+                        arguments = json.loads(function.get("arguments") or "{}")
+                    except (TypeError, ValueError):
+                        arguments = {}
+                    skill = str(arguments.get("name") or "") if isinstance(arguments, dict) else ""
+                    if not re.fullmatch(r"[\w.-]{1,80}", skill):
+                        continue
+                entry = used.setdefault((name, skill), {"name": name, "count": 0})
+                entry["count"] += 1
+                if skill:
+                    entry["skill"] = skill
+                connector = connector_name(name)
+                if connector:
+                    entry["connector"] = connector
+        return list(used.values())[:24]
 
     async def get_run_session(
         self, team_id: str, run_id: str, session_id: str, principal: Any = None
