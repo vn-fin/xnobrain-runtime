@@ -70,6 +70,8 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             profile = Path(directory)
             agents = SimpleNamespace(
+                root_profile=profile,
+                _read_config=lambda path: {},
                 skill_usage_repository=self.activity_repository,
                 _agent_name=lambda name: "big-brother",
                 profile_path=lambda name: profile,
@@ -94,6 +96,7 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
             kb = SimpleNamespace(
                 kanban_db_path=lambda **kw: profile / "kanban.db",
                 workspaces_root=lambda **kw: profile,
+                attachments_root=lambda **kw: profile,
                 worker_logs_dir=lambda **kw: profile,
                 _worker_terminal_timeout_env=lambda *args: "30",
                 _resolve_worker_cli_toolsets=lambda *args: ["file"],
@@ -103,6 +106,9 @@ class WorkerAccountingTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.dict(os.environ, {"RUNTIME_ACCOUNTING_MODE": "router"}),
                 patch("xnobrain.integrations.kanban_workers._module", return_value=kb),
+                patch.object(
+                    KanbanWorkerSpawner, "_load_persisted_task_bindings", return_value=(None, None)
+                ),
                 patch(
                     "xnobrain.integrations.kanban_workers.accounting_binding",
                     return_value={"user_key": "synthetic"},

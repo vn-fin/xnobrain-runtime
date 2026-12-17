@@ -1,6 +1,11 @@
 """Teams API route declarations."""
 
 from ..models import TeamAssistRequest, TeamCreate, TeamRun, TeamTestRunRequest
+from ..models.workflow_execution import (
+    DeliveryApprovalCommand,
+    DeliveryReconciliationRequest,
+    TeamRunRetryRequest,
+)
 from .definition import route
 
 ROUTES = (
@@ -68,6 +73,45 @@ ROUTES = (
         "/teams/{team_id}/runs/{run_id}/events",
         "team_run_event_stream",
         special="team_run_stream",
+        tags=("Teams",),
+    ),
+    route(
+        "GET",
+        "/teams/{team_id}/runs/{run_id}/execution",
+        "team_runs_execution_get",
+        tags=("Teams",),
+    ),
+    route(
+        "POST",
+        "/teams/{team_id}/runs/{run_id}/retry",
+        "team_runs_retry",
+        TeamRunRetryRequest,
+        tags=("Teams",),
+    ),
+    route(
+        "POST",
+        "/teams/{team_id}/runs/{run_id}/deliveries/execute",
+        "team_runs_delivery_execute",
+        DeliveryApprovalCommand,
+        tags=("Teams",),
+    ),
+    route(
+        "POST",
+        "/teams/{team_id}/runs/{run_id}/deliveries/reconcile",
+        "team_runs_delivery_reconcile",
+        DeliveryReconciliationRequest,
+        tags=("Teams",),
+    ),
+    route(
+        "GET",
+        "/workflow-executions/events",
+        "workflow_execution_events_list",
+        tags=("Teams",),
+    ),
+    route(
+        "GET",
+        "/workflow-executions/capabilities",
+        "workflow_execution_capabilities",
         tags=("Teams",),
     ),
 )

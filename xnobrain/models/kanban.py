@@ -1,8 +1,10 @@
 """Kanban board, task, scheduling, and transition contracts."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+from .project_documents import DocumentReference
 
 
 class KanbanBoardCreate(BaseModel):
@@ -35,6 +37,19 @@ class KanbanTaskCreate(BaseModel):
     goal_mode: bool = False
     idempotency_key: str | None = Field(default=None, max_length=512)
     schedule: KanbanTaskSchedule | None = None
+    organization_id: str | None = Field(default=None, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
+    project_task_id: str | None = Field(default=None, max_length=128)
+    actor_user_id: str | None = Field(default=None, max_length=128)
+    delegator_user_id: str | None = Field(default=None, max_length=128)
+    delegation_id: str | None = Field(default=None, max_length=128)
+    binding_id: str | None = Field(default=None, max_length=128)
+    attempt: int | None = Field(default=None, ge=1, le=1000)
+    execution_kind: Literal["brain_task", "workflow_run_manual", "workflow_run_schedule"] | None = (
+        None
+    )
+    document_references: list[DocumentReference] | None = Field(default=None, max_length=100)
+    execution_context: dict[str, Any] | None = None
 
 
 class KanbanTaskPatch(BaseModel):

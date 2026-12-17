@@ -19,9 +19,14 @@ class _PersonalAdmission:
         self.store = capacity.store
         self.repository = repository
 
-    def enqueue_team(self, record, team, workflow):
+    def enqueue_team(self, record, team, workflow, *, execution_context=None):
         return self.capacity.enqueue_team(
-            record, team, workflow, repository=self.repository, personal_execution=True
+            record,
+            team,
+            workflow,
+            repository=self.repository,
+            personal_execution=True,
+            execution_context=execution_context,
         )
 
 

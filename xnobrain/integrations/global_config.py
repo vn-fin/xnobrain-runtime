@@ -6,7 +6,6 @@ from .config_support import (
     _SAFE_ID_RE,
     DEFAULT_SOUL,
     LLM_ROUTER_API_BASE_URL,
-    LLM_ROUTER_DEFAULT_MODEL,
     LLM_ROUTER_PROVIDER,
     LLM_ROUTER_PROVIDER_KEY,
     MAX_CONFIG_STRING_CHARS,
@@ -23,6 +22,7 @@ from .config_support import (
     time,
     yaml,
 )
+from .llm_router_support import inherits_model
 
 
 class GlobalConfigMixin:
@@ -172,9 +172,11 @@ class GlobalConfigMixin:
             self._get_nested(
                 normalized,
                 ("model", "default"),
-                LLM_ROUTER_DEFAULT_MODEL,
+                "",
             )
         )
+        if inherits_model(public_model):
+            public_model = ""
         self._set_nested(normalized, ("model", "default"), public_model)
         provider_config = normalized.get("providers", {}).get(LLM_ROUTER_PROVIDER_KEY)
         if isinstance(provider_config, dict):
@@ -218,7 +220,7 @@ class GlobalConfigMixin:
             "router": {
                 "provider": LLM_ROUTER_PROVIDER,
                 "base_url": LLM_ROUTER_API_BASE_URL,
-                "default_model": LLM_ROUTER_DEFAULT_MODEL,
+                "default_model": public_model,
             },
             "config": normalized,
             "updated_at": time.time(),

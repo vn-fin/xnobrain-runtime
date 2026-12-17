@@ -12,7 +12,7 @@ from .conversation_stream import ConversationStreamMixin
 from .conversations import ConversationsMixin
 from .default_skills import DefaultSkillsMixin
 from .hermes_commands import HermesCommandsMixin
-from .hermes_support import *  # noqa: F401,F403
+from .hermes_support import *  # noqa: F403
 from .hermes_support import (
     DEFAULT_PROFILES_ROOT,
     DEFAULT_ROOT_PROFILE,
@@ -81,6 +81,7 @@ class AgentManager(
             configured_template if configured_template.is_dir() else bundled_template
         )
         self.llm_router = LLMRouterClient()
+        self.llm_router.root_profile = self.root_profile
         self._active_runs: dict[str, dict[str, Any]] = {}
         self._active_agent_counts: dict[str, int] = {}
         self._stopped_runs: set[str] = set()

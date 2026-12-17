@@ -2,52 +2,40 @@
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import json
-import logging
-import os
 import re
-import time
 import uuid
-from datetime import timedelta
-from pathlib import Path
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
-import yaml
-
-from ..defaults import (
-    BRAIN_AGENT_ID,
-    BRAIN_APPROVAL_DEFAULT_MARKER,
-    BRAIN_DESCRIPTION,
-    BRAIN_DISPLAY_NAME,
-    BRAIN_MODEL_DEFAULT_MARKER,
-    BRAIN_NATIVE_TOOLSETS,
-    BRAIN_SKILL_CATEGORY,
-    BRAIN_SKILL_ID,
-    CUSTOM_SKILL_CATEGORY,
-    DEFAULT_PROFILE_MODEL,
-    LEGACY_BRAIN_TOOLSET,
-)
-from ..integrations import AgentAPIError, ConfigAPIError, LLMRouterAPIError
+from ..defaults import BRAIN_AGENT_ID
+from ..integrations import AgentAPIError
+from ..integrations.llm_router_support import inherits_model
 from ..repositories import StoreError
-from .base import ServiceError, iso, utc_now
+from .base import ServiceError, iso
 from .constants import (
-    API_KEY_PROVIDERS,
     DEFAULT_TEAM_COORDINATOR_PROMPT,
     DEFAULT_TEAM_SYNTHESIS_PROMPT,
-    EVERY_SCHEDULE,
-    FREE_MODEL_PROVIDERS,
-    NO_AUTH_PROVIDERS,
-    OPENAI_COMPATIBLE_PROVIDER_DEFINITIONS,
-    PROVIDER_DEFINITIONS,
     SAFE_TOOLSETS,
-    SUPPORTED_PROVIDERS,
 )
-from .cron import CronServiceError
-from .helpers import cached_method
-from .workspace_preview import WorkspacePreview, WorkspacePreviewError
-from .workspace_upload import WorkspaceUploadError
+
+
+def _is_scoped_read_only_mcp_tool(tool: str) -> bool:
+    from ..integrations.workflow_mcp_tools import (
+        WORKFLOW_MCP_TOOLSET,
+        is_read_only_catalog_tool,
+    )
+
+    cleaned = str(tool or "").strip()
+    if not cleaned:
+        return False
+    if cleaned == WORKFLOW_MCP_TOOLSET:
+        return True
+    lower = cleaned.lower()
+    if lower.startswith(
+        ("xno_mcp__", "xno-data:", "xno_data:", "xno-financial-statements:", "vn-")
+    ):
+        return is_read_only_catalog_tool(cleaned)
+    return False
 
 
 def enabled_team_agent_ids(team: Mapping[str, Any]) -> list[str]:
@@ -101,7 +89,7 @@ class TeamsServiceMixin:
             raise ServiceError(
                 "stage model must be at most 200 characters", code="validation_failed"
             )
-        return value.strip() or None
+        return None if inherits_model(value) else value.strip()
 
     @staticmethod
     def _team_with_description(team: Mapping[str, Any]) -> dict[str, Any]:
@@ -222,7 +210,9 @@ class TeamsServiceMixin:
                 "agent_id": str(item["agent_id"]),
                 "role": str(item["role"]),
                 "allowed_tools": [
-                    tool for tool in item.get("allowed_tools", []) if tool in SAFE_TOOLSETS
+                    tool
+                    for tool in item.get("allowed_tools", [])
+                    if tool in SAFE_TOOLSETS or _is_scoped_read_only_mcp_tool(str(tool))
                 ],
             }
             for item in members
@@ -257,10 +247,12 @@ class TeamsServiceMixin:
         self._validate_team_workflow(workflow)
         return workflow
 
-    async def run_team(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def run_team(
+        self, team_id: str, body: Mapping[str, Any], *, trusted_context: Any = None
+    ) -> dict[str, Any]:
         """Legacy synchronous run: execute the DAG inline via the shared engine and
         return the historical response dict. Sync runs also persist a run record."""
-        record = await self.team_runs.run_sync(team_id, body)
+        record = await self.team_runs.run_sync(team_id, body, trusted_context=trusted_context)
         results = [self._legacy_step_result(step) for step in record["steps"]]
         return {
             "team_id": team_id,
@@ -271,9 +263,11 @@ class TeamsServiceMixin:
             "completed_at": record["ended_at"],
         }
 
-    async def test_run_team(self, team_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def test_run_team(
+        self, team_id: str, body: Mapping[str, Any], *, trusted_context: Any = None
+    ) -> dict[str, Any]:
         """Run an ephemeral team verification test and return signed citations."""
-        return await self.team_runs.test_run(team_id, body)
+        return await self.team_runs.test_run(team_id, body, trusted_context=trusted_context)
 
     @staticmethod
     def _legacy_step_result(step: Mapping[str, Any]) -> dict[str, Any]:
@@ -340,19 +334,44 @@ class TeamsServiceMixin:
             if requested_tools is not None:
                 if not isinstance(requested_tools, list):
                     raise ServiceError("allowed_tools must be a list", code="invalid_workflow")
-                if any(str(tool) not in SAFE_TOOLSETS for tool in requested_tools):
-                    raise ServiceError(
-                        "workflow step contains a privileged toolset", code="invalid_workflow_tools"
-                    )
-                if allowed and any(str(tool) not in allowed for tool in requested_tools):
+                safe_non_mcp: list[str] = []
+                scoped_mcp: list[str] = []
+                for tool_item in requested_tools:
+                    tool_str = str(tool_item).strip()
+                    if not tool_str:
+                        continue
+                    if _is_scoped_read_only_mcp_tool(tool_str):
+                        scoped_mcp.append(tool_str)
+                    elif tool_str in SAFE_TOOLSETS:
+                        safe_non_mcp.append(tool_str)
+                    else:
+                        raise ServiceError(
+                            "workflow step contains a privileged toolset",
+                            code="invalid_workflow_tools",
+                        )
+                if allowed and any(tool not in allowed for tool in safe_non_mcp):
                     raise ServiceError(
                         "workflow step exceeds its assigned tool policy",
                         code="invalid_workflow_tools",
                     )
-                allowed = sorted({str(tool) for tool in requested_tools})
+                allowed = sorted({*safe_non_mcp, *scoped_mcp})
             needs = raw.get("needs") or []
             if not isinstance(needs, list):
                 raise ServiceError("workflow needs must be a list", code="invalid_workflow")
+            raw_timeout = raw.get("timeout_seconds")
+            timeout_seconds: int | None = None
+            if raw_timeout is not None:
+                try:
+                    timeout_seconds = int(raw_timeout)
+                except (TypeError, ValueError) as error:
+                    raise ServiceError(
+                        "timeout_seconds must be an integer", code="invalid_workflow"
+                    ) from error
+                if timeout_seconds < 1 or timeout_seconds > 1800:
+                    raise ServiceError(
+                        "timeout_seconds must be between 1 and 1800", code="invalid_workflow"
+                    )
+            raw_branch_key = str(raw.get("branch_key") or "").strip()[:64] or None
             workflow.append(
                 {
                     "id": step_id,
@@ -370,7 +389,9 @@ class TeamsServiceMixin:
                         if raw.get("skills") is None
                         else self._team_step_skills(raw.get("skills"))
                     ),
-                    "needs": [str(item).strip() for item in needs],
+                    "needs": [str(item).strip() for item in needs if str(item).strip()],
+                    "timeout_seconds": timeout_seconds,
+                    "branch_key": raw_branch_key,
                 }
             )
         return workflow
@@ -534,6 +555,14 @@ class TeamsServiceMixin:
             "created_at": created_at,
             "updated_at": iso(),
         }
+        if body.get("result_review") is not None:
+            policy = str(body.get("result_review") or "").strip().casefold()
+            if policy not in {"required", "inherit"}:
+                raise ServiceError(
+                    "result_review must be 'required' or 'inherit'",
+                    code="invalid_workflow",
+                )
+            team["result_review"] = policy
         if not team["description"]:
             team["description"] = _default_team_description(team)
         raw_folder_id = (

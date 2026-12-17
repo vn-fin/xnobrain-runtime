@@ -40,12 +40,13 @@ class _ExecutionAdmission:
         self.repository = repository
         self.organization_id = organization_id
 
-    def enqueue_team(self, record, team, workflow):
+    def enqueue_team(self, record, team, workflow, *, execution_context=None):
         return self.capacity.enqueue_team(
             record,
             team,
             workflow,
             repository=self.repository,
+            execution_context=execution_context,
             organization_id=self.organization_id,
         )
 

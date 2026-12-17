@@ -1795,6 +1795,10 @@ def install_runtime_channel_delegation() -> None:
 
 
 def main():
+    # Runtime owns dispatch_once for every board. The native gateway would
+    # otherwise race it and spawn workers without the workspace policy hooks.
+    os.environ["HERMES_KANBAN_DISPATCH_IN_GATEWAY"] = "0"
+
     from ..runtime_limits import limit_model_silence
 
     limit_model_silence()

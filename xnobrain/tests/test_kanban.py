@@ -6,16 +6,17 @@ import os
 import re
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from xnobrain.app import XNOBrainApplication
 from xnobrain.integrations import AgentManager, GlobalConfigManager
-from xnobrain.services.kanban import _status
+from xnobrain.services.base import ServiceError
+from xnobrain.services.kanban import KanbanService, _status
 
 try:
     import hermes_cli.kanban_db  # type: ignore  # noqa: F401
@@ -34,6 +35,48 @@ class _Router:
 
 
 class KanbanProjectionTests(unittest.TestCase):
+    def test_attachment_is_bound_to_task_and_storage_directory(self):
+        service = Mock()
+        service._board.return_value = "qa"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("xnobrain.services.kanban.kb_adapter.connection"),
+            patch(
+                "xnobrain.services.kanban.project_doc_kanban.result_restriction", return_value=None
+            ) as restriction,
+            patch("xnobrain.services.kanban.kb_adapter.task_attachments") as attachments,
+        ):
+            root = Path(tmp).resolve()
+            service._ready.return_value.attachments_root.return_value = root
+            path = root / "t_1" / "qa.txt"
+            path.parent.mkdir()
+            path.write_bytes(b"qa")
+            item = Mock(id=1, task_id="t_1", stored_path=str(path), size=2)
+            attachments.return_value = [item]
+            read = KanbanService.attachment_file
+            self.assertEqual(read(service, "qa", "t_1", "1"), path)
+            restriction.return_value = "pending"
+            with self.assertRaises(ServiceError):
+                read(service, "qa", "t_1", "1")
+            restriction.return_value = None
+            for task, file_id in [("t_2", "1"), ("t_1", "2")]:
+                with self.assertRaises(ServiceError):
+                    read(service, "qa", task, file_id)
+            legacy = root / "kanban" / "attachments" / "t_1" / "qa.txt"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_bytes(b"qa")
+            item.stored_path = str(legacy)
+            with patch.dict(os.environ, RUNTIME_HERMES_HOME=str(root / "root")):
+                with self.assertRaises(ServiceError):
+                    read(service, "qa", "t_1", "1")
+                service._board.return_value = "xnobrain-brain-tasks"
+                self.assertEqual(read(service, "xnobrain-brain-tasks", "t_1", "1"), legacy)
+            item.stored_path = str(path)
+            path.rename(root / "other")
+            path.symlink_to(root / "other")
+            with self.assertRaises(ServiceError):
+                read(service, "qa", "t_1", "1")
+
     def test_native_states_map_to_product_columns(self):
         expected = {
             "triage": "backlog",
@@ -143,6 +186,35 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(done.json()["data"]["status"], "done")
             self.assertEqual(done.json()["data"]["kanban_status"], "done")
 
+            from xnobrain.integrations import project_document_kanban as checks
+
+            uri = f"/xnobrain/api/runtime/v1/kanban/boards/default/tasks/{task_id}"
+            with kanban_adapter.connection("default") as conn:
+                first = checks.begin_result_check(conn, task_id)
+            pending = (await client.get(uri)).json()["data"]
+            self.assertEqual(pending["status"], "running")
+            self.assertIsNone(pending["result"])
+            stats_uri = "/xnobrain/api/runtime/v1/kanban/boards/default/stats"
+            stats = (await client.get(stats_uri)).json()["data"]
+            self.assertEqual((stats["running"], stats["completed"]), (1, 0))
+            with kanban_adapter.connection("default") as conn:
+                self.assertTrue(checks.finish_result_check(conn, task_id, first, False))
+            blocked = (await client.get(uri)).json()["data"]
+            self.assertEqual(blocked["status"], "blocked")
+            stats = (await client.get(stats_uri)).json()["data"]
+            self.assertEqual((stats["blocked"], stats["completed"]), (1, 0))
+            self.assertEqual(blocked["events"], [])
+            self.assertEqual(blocked["comments"], [])
+            self.assertNotIn("Worker completed it", str(blocked))
+            with kanban_adapter.connection("default") as conn:
+                second = checks.begin_result_check(conn, task_id)
+                self.assertFalse(checks.finish_result_check(conn, task_id, first, True))
+                self.assertTrue(checks.finish_result_check(conn, task_id, second, True))
+            self.assertEqual(
+                (await client.get(uri)).json()["data"]["result"], "Worker completed it"
+            )
+
+            self.assertEqual((await client.get(stats_uri)).json()["data"]["completed"], 1)
             archived = await client.post(
                 f"/xnobrain/api/runtime/v1/kanban/boards/default/tasks/{task_id}/archive",
             )
@@ -337,6 +409,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
                     "deleted": True,
                     "recoverable": False,
                     "kanban_tasks_deleted": 2,
+                    "agent_id": agent_id,
                 },
             )
             self.assertFalse((self.profiles / agent_id).exists())
@@ -407,7 +480,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
                 native_task = kanban_db.get_task(conn, task_id)
             self.assertEqual(
                 Path(native_task.workspace_path),
-                self.profiles / reviewer_id / "workspace",
+                (self.profiles / reviewer_id / "workspace").resolve(),
             )
 
             promoted = await client.post(
@@ -845,7 +918,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cancelled.json()["data"]["summary"], "Task cancelled")
 
     async def test_sqlite_schedule_locks_moves_and_releases_without_claiming(self):
-        scheduled_at = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=0)
+        scheduled_at = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
         async with AsyncClient(
             transport=ASGITransport(app=self.app), base_url="http://test"
         ) as client:
@@ -922,7 +995,7 @@ class HermesKanbanAPITests(unittest.IsolatedAsyncioTestCase):
 
         from xnobrain.integrations import kanban as kanban_adapter
 
-        scheduled_at = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=0)
+        scheduled_at = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
         async with AsyncClient(
             transport=ASGITransport(app=self.app), base_url="http://test"
         ) as client:

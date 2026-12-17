@@ -183,6 +183,21 @@ class NativeAdmissionTests(unittest.TestCase):
             gate.abort()
         original.assert_called_once()
 
+        # No new claim while the failed attempt is still the same.
+        with dispatch_scope(kb, self.root, "board"):
+            self.assertIsNone(kb.claim_task(None, "task"))
+        task.consecutive_failures = 1
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = (10, "spawn_failed")
+        with dispatch_scope(kb, self.root, "board"):
+            self.assertIs(kb.claim_task(conn, "task"), task)
+            retry = take("task")
+            self.assertNotEqual(gate.id, retry.id)
+            retry.abort()
+        with dispatch_scope(kb, self.root, "board"):
+            self.assertIsNone(kb.claim_task(conn, "task"))
+        self.assertEqual(original.call_count, 2)
+
 
 class CPUNativeAdmissionTests(NativeAdmissionTests):
     pressure_reason = "pool_cpu_pressure"

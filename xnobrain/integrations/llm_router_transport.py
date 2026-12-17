@@ -8,6 +8,7 @@ from .llm_router_support import (
     Mapping,
     Path,
     aiohttp,
+    brain_model,
     os,
 )
 
@@ -47,13 +48,17 @@ class LLMRouterTransportMixin:
     ) -> dict[str, Any]:
         if not path.startswith(("/models", "/chat/completions")):
             raise LLMRouterAPIError("invalid provider runtime path", status=400)
-        # Titles and routing must answer fast. Only a request that asks for a long
-        # output gets more time, and those callers already set their own deadline.
-        long_output = int((body or {}).get("max_tokens") or 0) >= 4_096
-        timeout = aiohttp.ClientTimeout(total=180 if long_output else 30)
+        if path.startswith("/chat/completions") and body is not None:
+            body = {
+                **body,
+                "model": brain_model(getattr(self, "root_profile", None), body.get("model")),
+            }
+        # Non-streaming generation can take longer than a catalog lookup.
+        # Agent Maker and test callers enforce their own shorter deadlines.
+        timeout = aiohttp.ClientTimeout(total=120 if path == "/chat/completions" else 30)
         try:
             async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
-                for attempt in range(2):
+                for _ in range(2):
                     headers = self._request_headers()
                     async with session.request(
                         method,

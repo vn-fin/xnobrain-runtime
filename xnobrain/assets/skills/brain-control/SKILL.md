@@ -161,23 +161,12 @@ reasoning effort, `SOUL.md`, `workspace/AGENTS.md`, or enabled skills), use
 `brain_agent_inspect` and `brain_agent_update` directly rather than creating a
 duplicate agent.
 
-To list, create, update, run, organize, or delete Tasks (Teams shown in the sidebar
-`Task folders` section) and Task folders, use `brain_task_list`, `brain_task_save`,
-`brain_task_run`, `brain_task_delete`, `brain_task_folder_save`, and
-`brain_task_folder_delete`.
-Never place Brain (`big-brother`) inside any Task/Team (`members`, `orchestrator_id`,
-`synthesis_agent_id`, or `workflow` steps): assign specialist agents only and pick a
-specialist agent as lead (or omit `orchestrator_id` to pick one automatically). Users
-chat directly with teams without Brain, and Brain sits above teams and can run or
-collaborate with any Task/Team via `brain_task_run`.
-Every Task (team agent) must belong to a Task folder (`folder_id` is required):
-always inspect existing folders with `brain_task_list` and either reuse a matching
-folder or create a new Task folder first with `brain_task_folder_save` before
-calling `brain_task_save`.
-When the user asks to create a multi-step workflow for a Task/Team, always define
-ordered `workflow` stages with explicit `needs` dependencies in `brain_task_save`;
-Task chat automatically prioritizes running that saved multi-stage workflow on
-every non-`@mention` message.
+For reusable multi-step workflows, use `xnobrain_workflow_list`,
+`xnobrain_workflow_create`, and `xnobrain_workflow_update`.
+For organization departments (*phòng ban*), use `xnobrain_department_list` to
+check existing departments first (to avoid duplicates) and
+`xnobrain_department_create` to create a new department; if the user lacks
+organization Owner or Admin permissions, report the permission error honestly.
 
 ## Full XNOBrain Administration
 

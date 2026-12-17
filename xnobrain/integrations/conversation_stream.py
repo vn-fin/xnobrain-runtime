@@ -161,6 +161,7 @@ class ConversationStreamMixin:
         conversation_id = str(prepared.get("conversation_id") or "")
         model = str(prepared.get("model") or "")
         profile_dir = Path(prepared["profile_dir"])
+        session_profile_dir = Path(prepared.get("session_profile_dir") or profile_dir)
         room_isolated = prepared.get("_room_isolated") is True
         skill_ids_before_run = None if room_isolated else self._skill_ids_for_profile(profile_dir)
         created = int(time.time())
@@ -180,7 +181,9 @@ class ConversationStreamMixin:
             return
 
         title_task: asyncio.Task[str] | None = None
-        if not room_isolated and self._conversation_has_default_title(profile_dir, conversation_id):
+        if not room_isolated and self._conversation_has_default_title(
+            session_profile_dir, conversation_id
+        ):
             title_model = model
             smart_route_name = str(prepared.get("smart_route") or "").strip()
             if smart_route_name:
@@ -894,7 +897,7 @@ class ConversationStreamMixin:
                     conversation_title = None
                     if not room_isolated:
                         conversation_title = self._auto_title_conversation(
-                            profile_dir,
+                            session_profile_dir,
                             conversation_id,
                             prepared.get("message"),
                             suggested_title=suggested_title,

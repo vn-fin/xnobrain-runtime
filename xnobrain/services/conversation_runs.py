@@ -215,6 +215,24 @@ class ConversationRunService:
                 status=422,
                 code="invalid_capabilities",
             ) from exc
+        target_agent_id = ""
+        target_agent_name = ""
+        if selection.target_agent_id:
+            clean_target = selection.target_agent_id.strip()
+            if clean_target and clean_target != agent_id:
+                if room_isolated:
+                    raise ServiceError(
+                        "target_agent_id is not allowed in room sessions",
+                        status=422,
+                        code="invalid_target_agent",
+                    )
+                target_info = self.agents.describe_agent(clean_target)
+                target_agent_id = str(target_info.get("id") or clean_target)
+                target_agent_name = str(
+                    (target_info.get("config") or {}).get("name")
+                    or target_info.get("name")
+                    or target_agent_id
+                )
         try:
             raw_attachments: list[object] = []
             if "attachment" in body and body.get("attachment") is not None:
@@ -267,10 +285,7 @@ class ConversationRunService:
         ):
             clean_conv = self.repository._id(conversation_id, "conversation id")
             manifest_path = (
-                self.repository.data_dir
-                / "conversation-attachments"
-                / clean_conv
-                / "manifest.json"
+                self.repository.data_dir / "conversation-attachments" / clean_conv / "manifest.json"
             )
             with self.repository._lock:
                 try:
@@ -633,6 +648,11 @@ class ConversationRunService:
                 payload["_ui_assistance"] = ui_assistance
             payload["conversation_id"] = str(conversation_id)
             payload["ownership_context"] = context
+            payload.pop("target_agent_id", None)
+            payload.pop("target_agent_name", None)
+            if target_agent_id:
+                payload["target_agent_id"] = target_agent_id
+                payload["target_agent_name"] = target_agent_name
             # These fields are host-owned and remain in memory, outside the run
             # record. A channel turn supplies its grant explicitly because it
             # has no signed TrustedRequestContext.

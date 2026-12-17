@@ -43,8 +43,11 @@ request GET "$api_prefix/sandboxes/health" >/dev/null
 
 providers="$(request GET "$api_prefix/providers")"
 for provider in claude codex github cursor grok-cli antigravity openai anthropic gemini deepseek moonshot qwen openai-like; do
-  request GET "$api_prefix/providers/$provider/models" >/dev/null
-  request GET "$api_prefix/providers/$provider/models/auto/reasoning" >/dev/null
+  models="$(request GET "$api_prefix/providers/$provider/models")"
+  model="$(jq -r '.data.default_model // empty | @uri' <<<"$models")"
+  if [[ -n "$model" ]]; then
+    request GET "$api_prefix/providers/$provider/models/$model/reasoning" >/dev/null
+  fi
 done
 
 agent_id="$(jq -r '.data[0].id // empty' <<<"$agents")"

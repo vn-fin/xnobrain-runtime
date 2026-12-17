@@ -71,7 +71,7 @@ class AgentBlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.root.mkdir()
         self.profiles.mkdir()
         (self.root / "config.yaml").write_text(
-            yaml.safe_dump({"model": {"default": "auto"}}),
+            yaml.safe_dump({"model": {"default": "cc/test-default"}}),
             encoding="utf-8",
         )
         self.environment = patch.dict(
@@ -772,6 +772,46 @@ class AgentBlueprintTests(unittest.IsolatedAsyncioTestCase):
             self.service.agents.get_conversation("big-brother", launch["session_id"])["messages"],
             [],
         )
+
+    async def test_persisted_seven_todo_launch_remains_readable_and_replayable(self):
+        payload = {"idempotency_key": "settings-click-legacy-7"}
+        async with self.client() as client:
+            created = await client.post(
+                "/xnobrain/api/runtime/v1/agents/big-brother/agent-maker/launches",
+                json=payload,
+                headers=self.trusted_headers(),
+            )
+        self.assertEqual(created.status_code, 201, created.text)
+        launch = created.json()["data"]
+        key_hash = self.service._key_hash(payload["idempotency_key"])
+        launch_path = self.root / ".xnobrain" / "agent-blueprints" / "launches" / f"{key_hash}.json"
+        persisted = json.loads(launch_path.read_text(encoding="utf-8"))
+        persisted["todos"].append(
+            {
+                "id": "agent-maker-step-7",
+                "content": "Legacy certification step",
+                "status": "pending",
+                "depends_on": ["agent-maker-step-6"],
+                "evidence": None,
+            }
+        )
+        launch_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+        async with self.client() as client:
+            resumed = await client.get(
+                f"/xnobrain/api/runtime/v1/agents/big-brother/agent-maker/launches/"
+                f"{launch['session_id']}",
+                headers=self.trusted_headers(),
+            )
+            replayed = await client.post(
+                "/xnobrain/api/runtime/v1/agents/big-brother/agent-maker/launches",
+                json=payload,
+                headers=self.trusted_headers(),
+            )
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        self.assertEqual(len(resumed.json()["data"]["todos"]), 7)
+        self.assertEqual(replayed.status_code, 201, replayed.text)
+        self.assertEqual(replayed.json()["data"], resumed.json()["data"])
 
     async def test_child_certification_activation_and_rollback_are_digest_bound(self):
         scaffolded = await self.approved_scaffold()

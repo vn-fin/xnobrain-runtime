@@ -13,9 +13,10 @@ import copy
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 
@@ -689,7 +690,7 @@ class AnalyticsService:
                     "severity": "normal",
                 }
         profile_dir = self._profile_dir(item or {})
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         week_start = _sunday_start(now)
         week_end = week_start + timedelta(days=7)
         if profile_dir is None:
@@ -802,7 +803,7 @@ class AnalyticsService:
         profile_dir = self._profile_dir(item)
         if profile_dir is None:
             return 0.0
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         week_start = _sunday_start(now)
         rows = await asyncio.to_thread(
             profile_model_usage,
@@ -855,7 +856,7 @@ class AnalyticsService:
         return {
             "available": False,
             "provider": "",
-            "model": "auto",
+            "model": "",
             "plan": "",
             "message": "Central limits are available from Control.",
             "quotas": [],
@@ -1193,15 +1194,15 @@ def _decode_skill_cursor(cursor: str) -> tuple[str, str]:
 
 
 def _iso(value: datetime | None = None) -> str:
-    return (value or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
+    return (value or datetime.now(UTC)).isoformat().replace("+00:00", "Z")
 
 
 def _epoch_iso(value: float) -> str:
-    return _iso(datetime.fromtimestamp(value, tz=timezone.utc))
+    return _iso(datetime.fromtimestamp(value, tz=UTC))
 
 
 def _sunday_start(value: datetime) -> datetime:
-    current = value.astimezone(timezone.utc)
+    current = value.astimezone(UTC)
     midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
     return midnight - timedelta(days=(midnight.weekday() + 1) % 7)
 
@@ -1348,16 +1349,16 @@ def _fold_bucket(label: str, bucket: str) -> str:
     except ValueError:
         # Accept legacy labels while old cached/runtime data drains out.
         try:
-            stamp = datetime.strptime(label, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            stamp = datetime.strptime(label, "%Y-%m-%d").replace(tzinfo=UTC)
         except ValueError:
             return label
-    return bucket_start_iso(stamp, bucket, timezone.utc)
+    return bucket_start_iso(stamp, bucket, UTC)
 
 
 def _dense_buckets(start_epoch: float, end_epoch: float, bucket: str) -> list[str]:
-    zone = timezone.utc
-    start_utc = datetime.fromtimestamp(start_epoch, tz=timezone.utc)
-    end_utc = datetime.fromtimestamp(end_epoch, tz=timezone.utc)
+    zone = UTC
+    start_utc = datetime.fromtimestamp(start_epoch, tz=UTC)
+    end_utc = datetime.fromtimestamp(end_epoch, tz=UTC)
     start = start_utc.astimezone(zone)
     end = end_utc.astimezone(zone)
     labels: list[str] = []

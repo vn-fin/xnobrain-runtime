@@ -221,6 +221,22 @@ class _TeamRunBase(unittest.IsolatedAsyncioTestCase):
 
 
 class TeamRunLifecycleTests(_TeamRunBase):
+    async def test_unexecuted_tool_markup_never_counts_as_output(self):
+        async with self.client() as client:
+            team_id, ids = await self._make_team(client)
+            chat = self._mock_completing_chat(ids)
+            chat.side_effect = None
+            chat.return_value = {
+                "response": '<invoke name="read_file">test</invoke>',
+                "exit_code": 0,
+            }
+            response = await client.post(
+                f"/xnobrain/api/runtime/v1/teams/{team_id}/runs", json=self._dag_body()
+            )
+            run = await self._poll_until_terminal(client, team_id, response.json()["data"]["id"])
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["error"], "worker_failed")
+
     async def test_failed_worker_prevents_successful_final_synthesis(self):
         async with self.client() as client:
             team_id, ids = await self._make_team(client)
@@ -723,9 +739,10 @@ class TeamRunStreamAndStoreTests(_TeamRunBase):
             run_id = start.json()["data"]["id"]
 
         class FakeRequest:
-            path_params = {"team_id": team_id, "run_id": run_id}
-            query_params: dict = {}
-            headers: dict = {}
+            def __init__(self):
+                self.path_params = {"team_id": team_id, "run_id": run_id}
+                self.query_params: dict = {}
+                self.headers: dict = {}
 
             async def is_disconnected(self):
                 return False
@@ -745,7 +762,23 @@ class TeamRunStreamAndStoreTests(_TeamRunBase):
         revisions = [record["revision"] for record in records]
         self.assertEqual(revisions, sorted(revisions))
         self.assertGreater(revisions[-1], 0)
-        self.assertEqual(set(records[-1]), _RUN_SCHEMA_KEYS)
+        self.assertEqual(
+            set(records[-1]),
+            _RUN_SCHEMA_KEYS
+            | {
+                "actor_id",
+                "actor_kind",
+                "attempt",
+                "delegator_user_id",
+                "execution_team_id",
+                "project_id",
+                "project_task_id",
+                "run_kind",
+                "trigger",
+            },
+        )
+        self.assertEqual(records[-1]["attempt"], 1)
+        self.assertEqual(records[-1]["actor_kind"], "user")
         self.assertIn("event: done", text[-1])
 
     async def test_restart_staleness(self):
@@ -809,7 +842,7 @@ class TeamRunStreamAndStoreTests(_TeamRunBase):
 
         self.composition.service.agents.chat = AsyncMock(side_effect=recording_chat)
         async with self.client() as client:
-            team_id, ids = await self._make_team(client)
+            team_id, _ids = await self._make_team(client)
             start = await client.post(
                 f"/xnobrain/api/runtime/v1/teams/{team_id}/runs", json=self._dag_body()
             )

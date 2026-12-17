@@ -12,29 +12,24 @@ from ..defaults import (
     pin_api_server_disabled,
 )
 from ..integrations import (
-    AgentAPIError,
     AgentManager,
-    ConfigAPIError,
     GlobalConfigManager,
-    LLMRouterAPIError,
     LLMRouterClient,
 )
-from ..repositories import FileRepository, StoreError
+from ..repositories import FileRepository
 from .agent_api import AgentAPIService
 from .agent_blueprints import AgentBlueprintsServiceMixin
 from .agent_projects import AgentProjectsService
 from .agents import AgentsServiceMixin
 from .analytics import AnalyticsService
 from .automation import AutomationServiceMixin
-from .base import ServiceError
 from .blends import BlendService
 from .channels import ChannelsService
 from .checkpoints import CheckpointService, CheckpointsServiceMixin
 from .conversation_runs import ConversationRunService
 from .conversations import ConversationsServiceMixin
-from .cron import CronService, CronServiceError
+from .cron import CronService
 from .custom_page import CustomPageService
-from .errors import EXPECTED_ERRORS
 from .helpers import MemoryCache
 from .hosted import HostedRuntimeService
 from .kanban import KanbanService
@@ -43,6 +38,7 @@ from .mcp import MCPService
 from .organization_artifacts import OrganizationArtifactsServiceMixin
 from .organization_connector import OrganizationConnector
 from .portability import PortabilityService, PortabilityServiceMixin
+from .project_documents import ProjectDocumentAccessService
 from .providers import ProvidersServiceMixin
 from .runtime_rebalances import RuntimeRebalanceService
 from .runtime_updates import RuntimeUpdateService
@@ -57,8 +53,8 @@ from .team_rooms import TeamRoomService
 from .team_runs import TeamRunService
 from .teams import TeamsServiceMixin
 from .time_control import TimeControlService
-from .workspace_preview import WorkspacePreviewError, WorkspacePreviewService
-from .workspace_upload import WorkspaceUploadError, WorkspaceUploadService
+from .workspace_preview import WorkspacePreviewService
+from .workspace_upload import WorkspaceUploadService
 from .workspaces import WorkspacesServiceMixin
 
 
@@ -90,6 +86,7 @@ class PlatformService(
         self.agents.skill_usage_repository = repository
         self.config = config
         self.router = router
+        self.router.root_profile = config.root_profile
         self.runtime = runtime
         self.agent_projects = AgentProjectsService(self)
         self.task_folders = TaskFoldersService(self)
@@ -112,19 +109,16 @@ class PlatformService(
         )
         self.workspace_uploads = WorkspaceUploadService(repository.data_dir / "workspace-uploads")
         self.checkpoints = CheckpointService(agents)
-        from .kanban import KanbanService
 
         self.kanban = KanbanService(agents, repository)
         self.portability.agent_manager = agents
         self.portability.active_kanban_agents = self.kanban.active_agent_ids
         self.cron.kanban = self.kanban
-        from .analytics import AnalyticsService
 
         self.analytics = AnalyticsService(agents, router, repository)
         self.agent_api = AgentAPIService(self)
         self.skill_optimizations = SkillOptimizationService(self)
         self.skill_doctor = SkillDoctorService(self)
-        from .blends import BlendService
 
         self.blends = BlendService(router)
         self.conversation_runs = ConversationRunService(repository, agents, self.analytics)
@@ -140,9 +134,22 @@ class PlatformService(
         self.agents.team_chat_service = self.team_chat
 
         self.agents.workflow_platform = self
-        from .team_runs import TeamRunService
+        self.project_documents = ProjectDocumentAccessService()
+        from ..integrations.workflow_r3_adapter import WorkflowR3DocumentAdapter
 
-        self.team_runs = TeamRunService(repository, agents, self, self.analytics)
+        self.team_runs = TeamRunService(
+            repository,
+            agents,
+            self,
+            self.analytics,
+            r3_adapter=WorkflowR3DocumentAdapter(service=self.project_documents),
+        )
+        self.event_loop = None
+        from .scheduled_workflow_execution import ScheduledWorkflowExecutionService
+
+        self.scheduled_workflows = ScheduledWorkflowExecutionService(self)
+        self._install_scheduled_workflow_kanban_bridge()
+        self.kanban.on_schedule_fired = self.on_kanban_schedule_fired
         self.team_rooms = TeamRoomService(self)
         self.team_room_workspace = TeamRoomWorkspaceService(self)
         from .organization_team_executions import OrganizationTeamExecutions
@@ -210,6 +217,112 @@ class PlatformService(
         self.extensions = ExtensionsService(repository, agents)
         self.agents.extensions = self.extensions
 
+    def _install_scheduled_workflow_kanban_bridge(self) -> None:
+        """Persist Control-signed frozen workflow schedule bindings before schedule activation."""
+        orig_create_task = self.kanban.create_task
+
+        def create_task_with_workflow_schedule(
+            board: str,
+            body: Any,
+            *,
+            created_by: str = "user",
+            trusted_context: Any = None,
+        ) -> dict[str, Any]:
+            binding = self.scheduled_workflows.extract_create_task_binding(
+                board,
+                body,
+                trusted_context=trusted_context,
+            )
+            if binding is None:
+                return orig_create_task(
+                    board,
+                    body,
+                    created_by=created_by,
+                    trusted_context=trusted_context,
+                )
+
+            from ..integrations.kanban_workflow_schedules import put_workflow_schedule_binding
+
+            published = False
+
+            def persist_before_schedule_publish(conn: Any, task_id: str) -> None:
+                nonlocal published
+                put_workflow_schedule_binding(conn, task_id, binding)
+                published = True
+
+            result = orig_create_task(
+                board,
+                body,
+                created_by=created_by,
+                trusted_context=trusted_context,
+                before_schedule_publish=persist_before_schedule_publish,
+            )
+            if not published and isinstance(result, dict) and result.get("id"):
+                self.scheduled_workflows.persist_binding(board, str(result["id"]), binding)
+            return result
+
+        self.kanban.create_task = create_task_with_workflow_schedule
+
+    def on_kanban_schedule_fired(
+        self,
+        *,
+        schedule_task_id: str,
+        occurrence_task_id: str,
+        recurrence: str,
+        scheduled_for: Any,
+        board: str | None = None,
+        run_id: str | None = None,
+        workflow_binding: dict[str, Any] | None = None,
+        task_title: str | None = None,
+        task_body: str | None = None,
+    ) -> dict[str, Any]:
+        """Bridge Kanban schedule firings into canonical run_event.v1 and frozen workflow runs."""
+        return self.scheduled_workflows.fire_schedule(
+            schedule_task_id=str(schedule_task_id),
+            occurrence_task_id=str(occurrence_task_id),
+            recurrence=str(recurrence),
+            scheduled_for=scheduled_for,
+            board=board,
+            run_id=run_id,
+            workflow_binding=workflow_binding,
+            task_title=task_title,
+            task_body=task_body,
+        )
+
+    def on_kanban_task_event(
+        self,
+        *,
+        event: str,
+        task_id: str,
+        runtime_task_id: str | None = None,
+        run_id: str | None = None,
+        board: str | None = None,
+        agent_id: str | None = None,
+        tenant: str | None = None,
+        created_by: str | None = None,
+        attempt: int = 1,
+        error_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Bridge actual Kanban worker lifecycle into canonical run_event.v1."""
+        del board, agent_id
+        is_schedule = str(created_by or "").strip() == "xnobrain-schedule"
+        actor_id = None if is_schedule else (str(created_by).strip() or None)
+        run_kind = "retry" if int(attempt or 1) > 1 else ("schedule" if is_schedule else "manual")
+        trigger = "retry" if int(attempt or 1) > 1 else ("schedule" if is_schedule else "manual")
+        emitted, _ = self.team_runs.execution_events.emit_kanban_task_event(
+            task_id=str(task_id),
+            runtime_task_id=str(runtime_task_id or task_id),
+            status=str(event),
+            run_id=run_id,
+            attempt=int(attempt or 1),
+            org_id=getattr(self, "organization_id", None) or tenant,
+            actor_id=actor_id,
+            run_kind=run_kind,
+            trigger=trigger,
+            error_code=error_code,
+        )
+        return emitted
+
     def _ensure_existing_write_approval_defaults(self) -> None:
         """Backfill automatic execution defaults without replacing user choices."""
         for profile in self.repository.profiles_root.iterdir():
@@ -233,7 +346,7 @@ class PlatformService(
                 if not isinstance(model, dict):
                     model = {}
                     config["model"] = model
-                model["default"] = DEFAULT_PROFILE_MODEL
+                model.setdefault("default", DEFAULT_PROFILE_MODEL)
                 xnobrain_config[BRAIN_MODEL_DEFAULT_MARKER] = True
                 changed = True
             approvals = config.get("approvals")

@@ -35,7 +35,7 @@ from .hermes_support import AgentAPIError
 
 _LOGGER = logging.getLogger(__name__)
 _GENERATION = re.compile(r"^[a-f0-9]{32}$")
-_MANAGED_TASKS: dict[tuple[str, str, str], "ManagedMCPServerTask"] = {}
+_MANAGED_TASKS: dict[tuple[str, str, str], ManagedMCPServerTask] = {}
 _PROFILE_LOCKS: dict[str, threading.RLock] = {}
 _MANAGER_LOCK = threading.RLock()
 # Profile-defined servers use a separate logical namespace from catalog
@@ -302,7 +302,7 @@ def reconnect_profile_mcp(profile: Path, catalog_id: str | None = None) -> str:
 
 def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
     """Prepare and swap catalog sessions for one profile under its gate."""
-    from .control_mcp import organization_platform_servers
+    from .control_mcp import platform_servers
     from .extension_engine import active_catalog_servers, read_config
 
     state = load_state(profile)
@@ -315,7 +315,7 @@ def _reconnect_profile_mcp_locked(profile: Path, catalog_id: str | None) -> str:
         return "unavailable"
     if not isinstance(configured, dict):
         return "unavailable"
-    servers = {**organization_platform_servers(), **configured}
+    servers = {**platform_servers(), **configured}
     target = f"xnobrain-{catalog_id}" if catalog_id else None
     if target is not None:
         raw_config = servers.get(target)
@@ -516,7 +516,6 @@ class _PinnedHTTPSMCPServerTask:
 
     async def _run_http(self, config: dict[str, Any]):
         """Run the native session lifecycle over DNS-pinned public HTTPS."""
-        import httpx
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
         from tools import mcp_tool
@@ -616,14 +615,14 @@ class ManagedMCPServerTask(_PinnedHTTPSMCPServerTask, MCPServerTask):
     """Native MCP task with profile-scoped tool registration and ownership."""
 
     __slots__ = (
-        "profile_scope",
-        "profile_generation",
-        "logical_name",
-        "_registration_previous",
-        "_registration_current",
         "_config_digest",
         "_control_proxy",
         "_profile_home",
+        "_registration_current",
+        "_registration_previous",
+        "logical_name",
+        "profile_generation",
+        "profile_scope",
     )
 
     def __init__(self, server_id: str, scope: str, generation: str, logical_name: str):
@@ -861,7 +860,7 @@ def sync_profile_mcp(
     desired set because stale tasks in the profile scope are stopped.
     """
     profile = Path(profile)
-    profile_identity = _require_generation(profile, generation)
+    _require_generation(profile, generation)
     scope = _profile_scope(profile)
     lock = _profile_lock(scope)
     custom_servers = {} if custom_servers is None else custom_servers

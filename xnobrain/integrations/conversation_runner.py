@@ -10,6 +10,7 @@ import sys
 import threading
 import uuid
 from contextlib import nullcontext
+from typing import ClassVar
 
 from pydantic import ValidationError
 
@@ -35,8 +36,6 @@ from .hermes_support import (
     Mapping,
     Path,
     json,
-    re,
-    route_llm_model,
     time,
 )
 from .kanban_workers import WORKER_CLI_ARGV
@@ -47,6 +46,16 @@ from .llm_router_support import brain_model, inherits_model
 # are expected, carry internal alias ids, and must not reach the answer.
 _ALIAS_REPAIR_NOTICE = re.compile(
     r"^[^\n]*\U0001f527 Auto-repaired tool name: 'xno_[0-9a-f]{24}' -> '[^'\n]+'[ \t]*$\n?",
+    re.MULTILINE,
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CLI_WARNING_LINE_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"\u26a0\ufe0f?\s*[^\n]*"
+    r"|(?:WARNING|Warning|DeprecationWarning|UserWarning|FutureWarning|RuntimeWarning)\s*:[^\n]*"
+    r"|\[(?:mcp|hermes|cli)\]\s*(?:warning|notice)\s*:?[^\n]*"
+    r"|[│┌└├]\s*(?:Warning|WARN)\b[^\n]*"
+    r")[ \t]*$\n?",
     re.MULTILINE,
 )
 _CHANNEL_BOT_TURN_CONTEXT_HEADER = (
@@ -97,6 +106,16 @@ def _install_channel_bot_history_filter(session_db: Any) -> None:
 
 def strip_tool_alias_notices(text: str) -> str:
     return _ALIAS_REPAIR_NOTICE.sub("", text)
+
+
+def sanitize_cli_output(text: str) -> tuple[str, bool]:
+    """Strip ANSI codes, alias-repair notices, and raw CLI warning banners."""
+    raw = str(text or "")
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw)
+    cleaned = strip_tool_alias_notices(cleaned)
+    after_warnings, n_warnings = _CLI_WARNING_LINE_RE.subn("", cleaned)
+    had_warnings = n_warnings > 0
+    return after_warnings.strip(), had_warnings
 
 
 def final_answer(output: str, messages: list[Mapping[str, Any]]) -> str:
@@ -330,7 +349,7 @@ def _bind_social_channel_tools(
 
 
 class ConversationRunnerMixin:
-    _FEATURE_PROMPTS = {
+    _FEATURE_PROMPTS: ClassVar[dict[str, str]] = {
         "custom_page": (
             "The user explicitly requested an Agent custom page. Call custom_page_inspect "
             "for the approved schema and current app. Prepare a validated private draft "
@@ -388,12 +407,12 @@ class ConversationRunnerMixin:
         from .accounting_context import accounting_binding, accounting_enabled, inference_accounting
 
         effective_body = dict(body)
+        parent_run_id = str(effective_body.get("parent_run_id") or "")
         if not effective_body.get("conversation_id") and (
             effective_body.get("_team_execution") is True
-            or str(effective_body.get("parent_run_id") or "").startswith("tr_")
+            or parent_run_id.startswith(("tr_", "trun_", "wfsched_"))
         ):
             isolated_id = TEAM_EXEC_SESSION_PREFIX + uuid.uuid4().hex
-            parent_run_id = str(effective_body.get("parent_run_id") or "")
             # One run calls the same agent more than once (coordinator and
             # synthesis), and session titles are unique per profile.
             title = (
@@ -437,8 +456,91 @@ class ConversationRunnerMixin:
 
             started = time.time()
             self._mark_agent_active(name)
+            from ..models.project_documents import DocumentAccessError, ProjectDocumentContext
+            from ..services.workflow_delivery_gate import WorkflowInvocationGate
+            from .project_document_access import (
+                ENV_PROJECT_DOCUMENT_CONTEXT,
+                current_project_document_context,
+                serialize_worker_context,
+            )
+            from .project_document_tools import (
+                ENV_PROJECT_DOCUMENT_IPC,
+                create_worker_ipc_channel,
+            )
+            from .workflow_delivery_guard import (
+                ENV_WORKFLOW_INVOCATION_IPC,
+                ENV_WORKFLOW_INVOCATION_POLICY,
+                WorkflowInvocationGuardError,
+                create_worker_invocation_ipc_channel,
+                current_invocation_gate,
+                merge_invocation_report_into_gate,
+            )
+            from .workflow_mcp_tools import (
+                ENV_WORKFLOW_MCP_IPC,
+                ENV_WORKFLOW_MCP_SCOPE,
+                WorkflowMCPToolError,
+                WorkflowStepMCPScope,
+                create_worker_mcp_ipc_channel,
+            )
+
+            raw_doc_ctx = effective_body.get("_project_document_context")
+            doc_ctx = (
+                raw_doc_ctx
+                if isinstance(raw_doc_ctx, ProjectDocumentContext)
+                else current_project_document_context()
+            )
+            raw_wf_gate = effective_body.get("_workflow_invocation_gate")
+            wf_gate = (
+                raw_wf_gate
+                if isinstance(raw_wf_gate, WorkflowInvocationGate)
+                else current_invocation_gate()
+            )
+            if wf_gate is not None and not wf_gate.policy_active:
+                wf_gate = None
+
+            worker_extra_env: dict[str, str] = {}
+            ipc_channel = None
+            ipc_report: dict[str, Any] | None = None
+            ipc_error: DocumentAccessError | None = None
+            if doc_ctx is not None:
+                worker_session_id = str(prepared.get("conversation_id") or doc_ctx.session_id)
+                worker_doc_ctx = doc_ctx.model_copy(update={"session_id": worker_session_id})
+                ipc_channel = create_worker_ipc_channel(worker_doc_ctx)
+                worker_extra_env[ENV_PROJECT_DOCUMENT_CONTEXT] = serialize_worker_context(
+                    worker_doc_ctx
+                )
+                worker_extra_env[ENV_PROJECT_DOCUMENT_IPC] = ipc_channel.env_value()
+
+            wf_ipc_channel = None
+            wf_ipc_report: dict[str, Any] | None = None
+            wf_ipc_error: WorkflowInvocationGuardError | None = None
+            if wf_gate is not None:
+                wf_session_id = str(prepared.get("conversation_id") or "")
+                wf_ipc_channel = create_worker_invocation_ipc_channel(
+                    wf_gate, session_id=wf_session_id
+                )
+                worker_extra_env[ENV_WORKFLOW_INVOCATION_POLICY] = wf_ipc_channel.policy_env_value()
+                worker_extra_env[ENV_WORKFLOW_INVOCATION_IPC] = wf_ipc_channel.env_value()
+
+            raw_wf_mcp_scope = effective_body.get("_workflow_mcp_scope")
+            wf_mcp_scope = (
+                raw_wf_mcp_scope if isinstance(raw_wf_mcp_scope, WorkflowStepMCPScope) else None
+            )
+            wf_mcp_ipc_channel = None
+            wf_mcp_ipc_report: dict[str, Any] | None = None
+            wf_mcp_ipc_error: WorkflowMCPToolError | None = None
+            if wf_mcp_scope is not None:
+                wf_mcp_session_id = str(
+                    prepared.get("conversation_id") or wf_mcp_scope.session_id or ""
+                )
+                scoped_for_worker = wf_mcp_scope.model_copy(
+                    update={"session_id": wf_mcp_session_id, "agent_id": name}
+                )
+                wf_mcp_ipc_channel = create_worker_mcp_ipc_channel(scoped_for_worker)
+                worker_extra_env[ENV_WORKFLOW_MCP_SCOPE] = wf_mcp_ipc_channel.scope_env_value()
+                worker_extra_env[ENV_WORKFLOW_MCP_IPC] = wf_mcp_ipc_channel.env_value()
             try:
-                if binding:
+                if binding or worker_extra_env:
                     # The child has its own memory, so the run grant travels on
                     # stdin with the message: never in argv, env, or a file.
                     grant = str(prepared.get("_mcp_grant") or "")
@@ -457,6 +559,7 @@ class ConversationRunnerMixin:
                         timeout_seconds=prepared["timeout_seconds"],
                         input_bytes=(f"{grant}\n" if grant else "").encode("ascii")
                         + prepared["message"].encode("utf-8"),
+                        extra_env=worker_extra_env or None,
                     )
                 else:
                     result = await self._run_profile_command(
@@ -465,8 +568,70 @@ class ConversationRunnerMixin:
                         engine=str(prepared.get("engine") or "xnobrain"),
                         timeout_seconds=prepared["timeout_seconds"],
                     )
+                if ipc_channel is not None:
+                    try:
+                        ipc_report = ipc_channel.read_and_validate()
+                    except DocumentAccessError as error:
+                        ipc_error = error
+                if wf_ipc_channel is not None:
+                    try:
+                        wf_ipc_report = wf_ipc_channel.read_and_validate()
+                    except WorkflowInvocationGuardError as error:
+                        wf_ipc_error = error
+                if wf_mcp_ipc_channel is not None:
+                    try:
+                        wf_mcp_ipc_report = wf_mcp_ipc_channel.read_and_validate()
+                    except WorkflowMCPToolError as error:
+                        wf_mcp_ipc_error = error
             finally:
+                if ipc_channel is not None:
+                    ipc_channel.cleanup()
+                if wf_ipc_channel is not None:
+                    wf_ipc_channel.cleanup()
+                if wf_mcp_ipc_channel is not None:
+                    wf_mcp_ipc_channel.cleanup()
                 self._mark_agent_idle(name)
+        if ipc_channel is not None:
+            if ipc_report is not None and ipc_report.get("authorization_failure") is not None:
+                failure = ipc_report["authorization_failure"]
+                raise AgentAPIError(
+                    str(failure.get("message") or "Project document verification failed"),
+                    code=str(failure.get("code") or "document_access_verification_failed"),
+                    status=503 if failure.get("retryable") else 403,
+                )
+            if ipc_error is not None:
+                raise AgentAPIError(
+                    ipc_error.message,
+                    code=ipc_error.code.value,
+                    status=503 if ipc_error.retryable else 403,
+                )
+        if wf_ipc_channel is not None:
+            if wf_ipc_error is not None:
+                raise AgentAPIError(
+                    wf_ipc_error.message,
+                    code=wf_ipc_error.code,
+                    status=wf_ipc_error.status,
+                )
+            if wf_ipc_report is None:
+                raise AgentAPIError(
+                    "Workflow invocation guard IPC report is missing",
+                    code="workflow_invocation_ipc_failed",
+                    status=403,
+                )
+            merge_invocation_report_into_gate(wf_gate, wf_ipc_report)
+        if wf_mcp_ipc_channel is not None:
+            if wf_mcp_ipc_error is not None:
+                raise AgentAPIError(
+                    wf_mcp_ipc_error.message,
+                    code=wf_mcp_ipc_error.code,
+                    status=wf_mcp_ipc_error.status,
+                )
+            if wf_mcp_ipc_report is None:
+                raise AgentAPIError(
+                    "Workflow MCP IPC report is missing",
+                    code="workflow_mcp_ipc_failed",
+                    status=403,
+                )
         provider_error = self._provider_error(result["stdout"])
         if result["exit_code"] != 0 or provider_error:
             raise AgentAPIError(
@@ -477,15 +642,17 @@ class ConversationRunnerMixin:
         after = self._latest_session_ids(profile_dir)
         session_id = prepared.get("conversation_id") or self._detect_changed_session(before, after)
         session = self._session(profile_dir, session_id) if session_id else None
-        return {
+        sanitized_response, had_cli_warnings = sanitize_cli_output(result["stdout"])
+        response_payload: dict[str, Any] = {
             "object": "xnobrain.agent_chat",
             "agent": name,
             "conversation_id": session_id,
             "session": session,
             "response": final_answer(
-                result["stdout"],
+                sanitized_response,
                 self._messages(profile_dir, session_id) if session_id else [],
             ),
+            "had_cli_warnings": had_cli_warnings,
             "stderr": result["stderr"].strip(),
             "exit_code": result["exit_code"],
             "duration_seconds": round(time.time() - started, 3),
@@ -494,6 +661,21 @@ class ConversationRunnerMixin:
             "workspace_path": str(self._workspace_dir(name)),
             "profile_path": str(profile_dir),
         }
+        if ipc_report is not None:
+            response_payload["document_references"] = list(
+                ipc_report.get("accessed_references") or []
+            )
+        if wf_ipc_report is not None:
+            response_payload["workflow_invocations"] = list(wf_ipc_report.get("invocations") or [])
+            response_payload["blocked_invocations"] = list(
+                wf_ipc_report.get("blocked_actions") or []
+            )
+        if wf_mcp_ipc_report is not None:
+            response_payload["evidence_records"] = list(
+                wf_mcp_ipc_report.get("evidence_records") or []
+            )
+            response_payload["mcp_denials"] = list(wf_mcp_ipc_report.get("denials") or [])
+        return response_payload
 
     def chat_stream(self, raw_name: Any, body: Mapping[str, Any]):
         from .run_admission import require_admitted
@@ -518,8 +700,21 @@ class ConversationRunnerMixin:
         *,
         require_conversation: bool,
     ) -> dict[str, Any]:
-        name = self._agent_name(raw_name)
-        profile_dir = self._require_profile(name)
+        session_agent_name = self._agent_name(raw_name)
+        session_profile_dir = self._require_profile(session_agent_name)
+        raw_target = str(body.get("target_agent_id") or "").strip()
+        if raw_target and raw_target != session_agent_name:
+            name = self._agent_name(raw_target)
+            profile_dir = self._require_profile(name)
+            target_agent_id = name
+            target_agent_name = str(body.get("target_agent_name") or "").strip() or str(
+                self._read_config(profile_dir).get("name") or name
+            )
+        else:
+            name = session_agent_name
+            profile_dir = session_profile_dir
+            target_agent_id = ""
+            target_agent_name = ""
         self._ensure_router_profile(profile_dir, body.get("model"))
         workspace_dir = self._ensure_agent_workspace(name, profile_dir)
         message = self._text_value(
@@ -536,15 +731,15 @@ class ConversationRunnerMixin:
                 "conversation is required",
                 code="conversation_required",
             )
-        if require_conversation and self._session(profile_dir, conversation_id) is None:
+        if require_conversation and self._session(session_profile_dir, conversation_id) is None:
             raise AgentAPIError(
                 f"Conversation not found: {conversation_id}",
                 code="conversation_not_found",
                 status=404,
             )
-        if conversation_id:
+        if conversation_id and not target_agent_id:
             self._override_stored_runtime_help_guidance(
-                profile_dir,
+                session_profile_dir,
                 conversation_id,
                 workspace_dir,
             )
@@ -588,8 +783,15 @@ class ConversationRunnerMixin:
             command.extend(["--skills", ",".join(normalized_skills)])
         toolsets = body.get("toolsets")
         normalized_toolsets = self._normalize_skill_list(toolsets) if toolsets else []
+        deny_all_tools = bool(body.get("_deny_all_tools")) or (
+            "toolsets" in body and toolsets is not None and not normalized_toolsets
+        )
         if normalized_toolsets:
             command.extend(["--toolsets", ",".join(normalized_toolsets)])
+        elif deny_all_tools:
+            from ..services.workflow_delivery_gate import DENY_ALL_TOOLSET_SENTINEL
+
+            command.extend(["--toolsets", DENY_ALL_TOOLSET_SENTINEL])
         if bool(body.get("yolo", False)):
             command.append("--yolo")
         if require_conversation:
@@ -629,6 +831,10 @@ class ConversationRunnerMixin:
         return {
             "name": name,
             "profile_dir": profile_dir,
+            "session_agent_name": session_agent_name,
+            "session_profile_dir": session_profile_dir,
+            "target_agent_id": target_agent_id,
+            "target_agent_name": target_agent_name,
             "workspace_dir": workspace_dir or self._workspace_dir(name),
             "conversation_id": conversation_id,
             "message": message,
@@ -659,7 +865,6 @@ class ConversationRunnerMixin:
             "_room_authorize": body.get("_room_authorize"),
             "work_context_id": str((body.get("ownership_context") or {}).get("id") or "personal"),
             "ownership_context": dict(body.get("ownership_context") or {}),
-            "_xno_data_grant": body.get("_xno_data_grant"),
             "_mcp_grant": body.get("_mcp_grant"),
             "_custom_page_principal": body.get("_custom_page_principal"),
             "_agent_maker_principal": body.get("_agent_maker_principal"),
@@ -668,10 +873,15 @@ class ConversationRunnerMixin:
             "_channel_host_authority": body.get("_channel_host_authority"),
             "_channel_bot_prompt": body.get("_channel_bot_prompt"),
             "_target_agent_prompt": body.get("_target_agent_prompt"),
-            "target_agent_id": str(body.get("target_agent_id") or "").strip(),
-            "target_agent_name": str(body.get("target_agent_name") or "").strip(),
             "_ui_assistance": body.get("_ui_assistance"),
             "_reasoning_snapshot": body.get("_reasoning_snapshot"),
+            "_project_document_context": body.get("_project_document_context"),
+            "_project_document_client": body.get("_project_document_client"),
+            "_project_document_content_transport": body.get("_project_document_content_transport"),
+            "_project_document_cache": body.get("_project_document_cache"),
+            "_workflow_invocation_gate": body.get("_workflow_invocation_gate"),
+            "_workflow_mcp_scope": body.get("_workflow_mcp_scope"),
+            "_workflow_mcp_transport": body.get("_workflow_mcp_transport"),
         }
 
     async def _resolve_prepared_model_route(self, prepared: dict[str, Any]) -> None:
@@ -1442,6 +1652,10 @@ class ConversationRunnerMixin:
                             return native_run(*run_args, **run_kwargs)
 
                     agent.run_conversation = run_room
+                    from .project_document_tools import install_tools as install_project_doc_tools
+
+                    install_project_doc_tools(agent, conversation_id)
+
                     from .run_tool_policy import keep_run_tool_surface
 
                     keep_run_tool_surface(agent)
@@ -1659,6 +1873,8 @@ class ConversationRunnerMixin:
                             tool_name: str | None = None,
                             preview: str | None = None,
                             event_args: Any = None,
+                            *,
+                            index_map=index_map,
                             **event_kwargs: Any,
                         ) -> None:
                             if not callable(original_callback):
@@ -1881,6 +2097,9 @@ class ConversationRunnerMixin:
                 from .workflow_tools import install_tools as install_workflow_tools
 
                 install_workflow_tools(agent, conversation_id)
+                from .department_tools import install_tools as install_department_tools
+
+                install_department_tools(agent, conversation_id)
                 if integration_connect:
                     from .integration_connect_tools import install_tools as install_connect_tools
 
@@ -1892,9 +2111,6 @@ class ConversationRunnerMixin:
                     from .channel_bot_tools import install_tools as install_channel_bot_tools
 
                     install_channel_bot_tools(agent, conversation_id, profile_dir)
-                from .xno_data_tools import install_tools as install_xno_data_tools
-
-                install_xno_data_tools(agent, conversation_id)
                 from .channel_tools import install_tools as install_channel_tools
 
                 install_channel_tools(agent, conversation_id, profile_dir)
@@ -1914,6 +2130,25 @@ class ConversationRunnerMixin:
                     )
 
                     install_layout_tools(agent, conversation_id)
+                from .project_document_tools import install_tools as install_project_doc_tools
+
+                install_project_doc_tools(agent, conversation_id)
+                from .workflow_mcp_tools import install_tools as install_workflow_mcp_tools
+
+                install_workflow_mcp_tools(agent, conversation_id)
+                from .workflow_delivery_guard import (
+                    current_invocation_gate,
+                    enforce_agent_tool_policy,
+                    install_handle_function_call_guard,
+                )
+
+                active_wf_gate = prepared.get(
+                    "_workflow_invocation_gate"
+                ) or current_invocation_gate(session_id=conversation_id)
+                if active_wf_gate is not None and getattr(active_wf_gate, "policy_active", False):
+                    install_handle_function_call_guard()
+                    enforce_agent_tool_policy(agent, active_wf_gate)
+
                 from .run_tool_policy import (
                     assemble_run_tool_surface,
                     keep_run_tool_surface,
@@ -1927,6 +2162,10 @@ class ConversationRunnerMixin:
                 agent._kanban_worker_guidance = ""
                 return agent
 
+        session_profile_dir = Path(prepared.get("session_profile_dir") or profile_dir)
+        session_agent_name = str(prepared.get("session_agent_name") or prepared["name"])
+        target_agent_id = str(prepared.get("target_agent_id") or "").strip()
+        target_agent_name = str(prepared.get("target_agent_name") or target_agent_id).strip()
         adapter = RunScopedAPIServerAdapter(PlatformConfig(enabled=True))
         room_db = None
         if room_isolated:
@@ -1937,7 +2176,7 @@ class ConversationRunnerMixin:
             room_db = TemporaryDirectory(prefix="xnobrain-team-room-")
             session_db = SessionDB(Path(room_db.name) / "state.db")
         else:
-            session_db = self._session_db(profile_dir)
+            session_db = self._session_db(session_profile_dir)
         adapter._session_db = session_db
         # XNOBrain may also expose legacy agent directories. Pin the native
         # adapter to the already validated profile path instead of resolving
@@ -1945,8 +2184,10 @@ class ConversationRunnerMixin:
         from contextlib import contextmanager
 
         from .accounting_context import current_accounting, inference_accounting
+        from .control_mcp import personal_brain_mcp
 
         accounting = current_accounting()
+        personal_brain = personal_brain_mcp(prepared)
 
         @contextmanager
         def scoped_profile(_profile):
@@ -1965,7 +2206,7 @@ class ConversationRunnerMixin:
                     )
                 if pages and prepared.get("_custom_page_principal"):
                     record = pages.platform.repository.get_conversation_run(
-                        str(prepared["name"]), conversation_id, run_id
+                        session_agent_name, conversation_id, run_id
                     )
                     if record["status"] not in {"queued", "running"} or (
                         record.get("cancellation") or {}
@@ -1993,11 +2234,11 @@ class ConversationRunnerMixin:
                             headers.get("X-GoRouter-Run-Id", ""),
                             headers.get("X-GoRouter-Parent-Run-Id", ""),
                         ),
-                        conversation_profile_scope(profile_dir),
+                        conversation_profile_scope(profile_dir, personal_brain=personal_brain),
                     ):
                         yield
                 else:
-                    with conversation_profile_scope(profile_dir):
+                    with conversation_profile_scope(profile_dir, personal_brain=personal_brain):
                         yield
             finally:
                 if lease is not None:
@@ -2008,11 +2249,7 @@ class ConversationRunnerMixin:
 
         page_scope = ExitStack()
         from .control_grants import bind_run as bind_control_mcp_grant
-        from .xno_data_tools import bind_run as bind_xno_data_run
 
-        page_scope.enter_context(
-            bind_xno_data_run(conversation_id, run_id, prepared.get("_xno_data_grant"))
-        )
         page_scope.enter_context(bind_control_mcp_grant(profile_dir, prepared.get("_mcp_grant")))
         _bind_social_channel_tools(
             page_scope,
@@ -2063,7 +2300,11 @@ class ConversationRunnerMixin:
                     prepared["_agent_maker_principal"],
                 )
             )
-        session = {} if room_isolated else (self._session(profile_dir, conversation_id) or {})
+        workflow_guidance = None
+        department_guidance = None
+        session = (
+            {} if room_isolated else (self._session(session_profile_dir, conversation_id) or {})
+        )
         from .run_admission import current_admission
 
         active_admission = current_admission()
@@ -2117,14 +2358,39 @@ class ConversationRunnerMixin:
             and getattr(manager, "workflow_platform", None)
         ):
             from .workflow_tools import bind_run as bind_workflow_run
+            from .workflow_tools import discovery_prompt
 
             page_scope.enter_context(
                 bind_workflow_run(
                     manager.workflow_platform,
                     str(prepared["name"]),
                     conversation_id,
+                    organization=getattr(
+                        prepared.get("_agent_maker_principal"), "workflow_catalog_org", ""
+                    ),
                 )
             )
+            workflow_guidance = await asyncio.to_thread(
+                discovery_prompt, conversation_id, str(prepared["message"])
+            )
+        if (
+            not room_isolated
+            and prepared.get("_team_execution") is not True
+            and str(prepared["name"]) == BRAIN_AGENT_ID
+        ):
+            from .department_tools import DEPARTMENT_TOOLS_GUIDANCE
+            from .department_tools import bind_run as bind_department_run
+
+            if page_scope.enter_context(
+                bind_department_run(
+                    str(prepared["name"]),
+                    conversation_id,
+                    organization=getattr(
+                        prepared.get("_agent_maker_principal"), "workflow_catalog_org", ""
+                    ),
+                )
+            ):
+                department_guidance = DEPARTMENT_TOOLS_GUIDANCE
         if integration_connect and getattr(manager, "extensions", None):
             from .integration_connect_tools import bind_run as bind_connect_run
 
@@ -2149,6 +2415,74 @@ class ConversationRunnerMixin:
                     connect_principal,
                 )
             )
+        from ..models.project_documents import ProjectDocumentContext
+        from .project_document_access import (
+            current_project_document_client,
+            current_project_document_content_transport,
+            current_project_document_context,
+        )
+        from .project_document_tools import bind_run as bind_project_doc_run
+
+        raw_doc_ctx = prepared.get("_project_document_context")
+        verified_doc_ctx = (
+            raw_doc_ctx
+            if isinstance(raw_doc_ctx, ProjectDocumentContext)
+            else current_project_document_context()
+        )
+        if verified_doc_ctx is not None:
+            session_doc_ctx = verified_doc_ctx.model_copy(update={"session_id": conversation_id})
+            page_scope.enter_context(
+                bind_project_doc_run(
+                    session_doc_ctx,
+                    client=(
+                        prepared.get("_project_document_client")
+                        or current_project_document_client()
+                    ),
+                    content_transport=(
+                        prepared.get("_project_document_content_transport")
+                        or current_project_document_content_transport()
+                    ),
+                    cache=prepared.get("_project_document_cache"),
+                )
+            )
+        from ..services.workflow_delivery_gate import WorkflowInvocationGate
+        from .workflow_delivery_guard import (
+            bind_invocation_gate,
+            current_invocation_gate,
+            install_handle_function_call_guard,
+        )
+        from .workflow_mcp_tools import (
+            WorkflowStepMCPScope,
+            current_workflow_mcp_scope,
+        )
+        from .workflow_mcp_tools import bind_run as bind_workflow_mcp_run
+
+        raw_wf_mcp_scope = prepared.get("_workflow_mcp_scope")
+        stream_wf_mcp_scope = (
+            raw_wf_mcp_scope
+            if isinstance(raw_wf_mcp_scope, WorkflowStepMCPScope)
+            else current_workflow_mcp_scope(session_id=conversation_id)
+        )
+        if stream_wf_mcp_scope is not None:
+            page_scope.enter_context(
+                bind_workflow_mcp_run(
+                    stream_wf_mcp_scope,
+                    session_id=conversation_id,
+                    transport=prepared.get("_workflow_mcp_transport"),
+                )
+            )
+
+        raw_stream_gate = prepared.get("_workflow_invocation_gate")
+        stream_wf_gate = (
+            raw_stream_gate
+            if isinstance(raw_stream_gate, WorkflowInvocationGate)
+            else current_invocation_gate(session_id=conversation_id)
+        )
+        if stream_wf_gate is not None and stream_wf_gate.policy_active:
+            install_handle_function_call_guard()
+            page_scope.enter_context(
+                bind_invocation_gate(stream_wf_gate, session_id=conversation_id)
+            )
         profile_token = _api_request_profile.set(str(prepared["name"]))
         register_gateway_notify(run_id, approval_notify_callback)
         try:
@@ -2166,12 +2500,14 @@ class ConversationRunnerMixin:
 
             from .conversation_goals import _goal_payload, ensure_composer_goal
 
+            goal_profile_dir = session_profile_dir if not room_isolated else profile_dir
+
             def read_goal():
-                return _run_goal_call(profile_dir, lambda: GoalManager(conversation_id).state)
+                return _run_goal_call(goal_profile_dir, lambda: GoalManager(conversation_id).state)
 
             def judge_goal(response: str, user_initiated: bool):
                 return _run_goal_call(
-                    profile_dir,
+                    goal_profile_dir,
                     lambda: GoalManager(conversation_id).evaluate_after_turn(
                         response,
                         user_initiated=user_initiated,
@@ -2192,11 +2528,11 @@ class ConversationRunnerMixin:
                 capabilities = [str(prepared.get("feature") or "")]
             if "goal" in capabilities:
                 await _run_goal_call(
-                    profile_dir,
+                    goal_profile_dir,
                     lambda: ensure_composer_goal(
                         GoalManager(conversation_id),
                         str(prepared["message"]),
-                        self._goal_max_turns(profile_dir),
+                        self._goal_max_turns(goal_profile_dir),
                     ),
                 )
             initial_goal = None if room_isolated else await read_goal()
@@ -2260,6 +2596,7 @@ class ConversationRunnerMixin:
                     shared_thread_agent_guidance = (
                         f'You are currently responding as the specialist agent "{target_agent_name}" '
                         f"(profile ID: `{target_agent_id}`) inside a shared conversation thread hosted by Brain. "
+                        f'Follow your own SOUL.md persona, identity, name ("{target_agent_name}"), tone, and instructions strictly. '
                         f'When asked who you are or what your name is, answer as "{target_agent_name}", never as Brain. '
                         "Prior assistant messages prefixed with `[Phản hồi từ Brain]` or `[Phản hồi từ agent ...]` "
                         "were spoken by other participants in this shared thread, not by you."
@@ -2274,6 +2611,8 @@ class ConversationRunnerMixin:
                             connect_guidance,
                             brain_workspace_guidance,
                             team_chat_guidance,
+                            workflow_guidance,
+                            department_guidance,
                         ),
                     )
                 )
@@ -2288,7 +2627,7 @@ class ConversationRunnerMixin:
                 tool_progress_callback, skill_tool_start, skill_tool_complete
             )
             before_msg_id = (
-                _latest_session_message_id(profile_dir / "state.db", conversation_id)
+                _latest_session_message_id(session_profile_dir / "state.db", conversation_id)
                 if (not room_isolated and target_agent_id)
                 else 0
             )
@@ -2302,7 +2641,7 @@ class ConversationRunnerMixin:
                 )
                 if not room_isolated and history:
                     history = _annotate_shared_history(
-                        profile_dir / "state.db",
+                        session_profile_dir / "state.db",
                         conversation_id,
                         list(history),
                         current_speaker_id,
@@ -2397,7 +2736,7 @@ class ConversationRunnerMixin:
                     "context_limit": context["limit"],
                 }
             )
-            self._persist_conversation_context(profile_dir, conversation_id, context)
+            self._persist_conversation_context(session_profile_dir, conversation_id, context)
             return result, usage
         finally:
             try:
@@ -2410,7 +2749,7 @@ class ConversationRunnerMixin:
                     close()
                 if not room_isolated and target_agent_id:
                     _stamp_turn_speaker_metadata(
-                        profile_dir / "state.db",
+                        session_profile_dir / "state.db",
                         conversation_id,
                         before_msg_id,
                         target_agent_id,
