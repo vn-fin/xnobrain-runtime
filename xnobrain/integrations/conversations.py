@@ -28,6 +28,86 @@ _ALLOWED_TIE_COLUMNS = frozenset({"id", "rowid"})
 _ROWID_ALIAS = "__xnobrain_rowid"
 
 
+def _tool_describe_target(raw_args: Any) -> str:
+    args = raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            args = json.loads(raw_args)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return ""
+    if not isinstance(args, Mapping):
+        return ""
+    for key in ("name", "tool", "tool_name"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _enrich_tool_connectors(row_dict: dict[str, Any], profile_dir: Path) -> dict[str, Any]:
+    """Attach readable ``connector`` names to persisted ``mcp__xnb...`` tool records."""
+    tool_name = row_dict.get("tool_name")
+    raw_calls = row_dict.get("tool_calls")
+    needs_tool_name = isinstance(tool_name, str) and tool_name.lower().startswith("mcp__xnb")
+    needs_calls = bool(raw_calls) and (
+        ("mcp__xnb" in raw_calls.lower())
+        if isinstance(raw_calls, str)
+        else isinstance(raw_calls, list)
+    )
+    if not needs_tool_name and not needs_calls:
+        return row_dict
+
+    from .managed_mcp import connector_name
+
+    if needs_tool_name:
+        connector = connector_name(tool_name, profile=profile_dir)
+        if connector:
+            row_dict["connector"] = connector
+
+    if needs_calls:
+        was_str = isinstance(raw_calls, str)
+        calls: Any = raw_calls
+        if was_str:
+            try:
+                calls = json.loads(raw_calls)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                calls = None
+        if isinstance(calls, list):
+            changed = False
+            enriched: list[Any] = []
+            for item in calls:
+                if not isinstance(item, Mapping):
+                    enriched.append(item)
+                    continue
+                fn = item.get("function")
+                name = str(
+                    (fn.get("name") if isinstance(fn, Mapping) else None) or item.get("name") or ""
+                ).strip()
+                target = ""
+                if name.lower().startswith("mcp__xnb"):
+                    target = name
+                elif name == "tool_describe":
+                    raw_args = (
+                        fn.get("arguments") if isinstance(fn, Mapping) else item.get("arguments")
+                    )
+                    candidate = _tool_describe_target(raw_args)
+                    if candidate.lower().startswith("mcp__xnb"):
+                        target = candidate
+                connector = connector_name(target, profile=profile_dir) if target else ""
+                if connector and not item.get("connector"):
+                    copied = dict(item)
+                    copied["connector"] = connector
+                    enriched.append(copied)
+                    changed = True
+                else:
+                    enriched.append(item)
+            if changed:
+                row_dict["tool_calls"] = (
+                    json.dumps(enriched, separators=(",", ":")) if was_str else enriched
+                )
+    return row_dict
+
+
 def _has_tool_calls(value: Any) -> bool:
     if value is None:
         return False
@@ -1201,7 +1281,7 @@ class ConversationsMixin:
                 row_dict.update(patches.get(row_dict.get("id"), {}))
                 if row_dict.get("id") in questions:
                     row_dict["question_id"] = questions[row_dict["id"]]
-                result.append(display_message(row_dict))
+                result.append(_enrich_tool_connectors(display_message(row_dict), profile_dir))
             return result
         except sqlite3.Error:
             return []
@@ -1359,7 +1439,10 @@ class ConversationsMixin:
 
             from ..chat_images import display_message
 
-            messages = [display_message(row_dict) for _, row_dict in reversed(collected_desc)]
+            messages = [
+                _enrich_tool_connectors(display_message(row_dict), profile_dir)
+                for _, row_dict in reversed(collected_desc)
+            ]
             next_cursor: str | None = None
             if has_older_visible and collected_desc:
                 oldest_primary, oldest_tie = collected_desc[-1][0]

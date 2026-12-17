@@ -255,19 +255,69 @@ def _profile_lock(scope: str) -> threading.RLock:
         return _PROFILE_LOCKS.setdefault(scope, threading.RLock())
 
 
-def connector_name(tool_name: str) -> str:
+def _profile_connector_candidates(profile: Path, state: dict[str, Any]) -> list[str]:
+    """Return logical server names that may have been hashed for ``profile``."""
+    from .control_mcp import XNO_FINANCIAL_STATEMENTS
+    from .extension_engine import read_config
+
+    candidates: list[str] = [f"xnobrain-{XNO_FINANCIAL_STATEMENTS}"]
+    seen: set[str] = set(candidates)
+
+    def add(name: Any) -> None:
+        if isinstance(name, str) and name and name not in seen:
+            seen.add(name)
+            candidates.append(name)
+
+    try:
+        config = read_config(profile)
+    except Exception:
+        config = {}
+    mcp_servers = config.get("mcp_servers") if isinstance(config, dict) else None
+    if isinstance(mcp_servers, dict):
+        for name in mcp_servers:
+            if isinstance(name, str) and name.strip():
+                add(name)
+                add(f"{CUSTOM_PREFIX}{name}")
+    plugins = state.get("plugins") if isinstance(state, dict) else None
+    if isinstance(plugins, dict):
+        for plugin_id, record in plugins.items():
+            if isinstance(plugin_id, str) and plugin_id:
+                add(f"xnobrain-{plugin_id}")
+            if isinstance(record, dict):
+                catalog_id = record.get("catalog_id")
+                if isinstance(catalog_id, str) and catalog_id:
+                    add(f"xnobrain-{catalog_id}")
+                for srv in record.get("mcp_servers") or ():
+                    if isinstance(srv, str) and srv.strip():
+                        add(srv)
+                        add(f"{PLUGIN_PREFIX}{srv}")
+    return candidates
+
+
+def connector_name(tool_name: str, *, profile: Path | None = None) -> str:
     """Return the readable server name behind a managed ``mcp__xnb-…`` tool.
 
     Managed servers are registered under an opaque id. People watching a run
     should see which connection is in use, never that id.
     """
-    match = re.match(r"mcp__xnb[-_]([0-9a-f]{32})__", str(tool_name or ""))
+    match = re.match(r"mcp__xnb[-_]([0-9a-f]{32})__", str(tool_name or ""), re.IGNORECASE)
     if match is None:
         return ""
+    digest = match.group(1).lower()
     with _MANAGER_LOCK:
         for task in _MANAGED_TASKS.values():
-            if str(task.name).endswith(match.group(1)):
+            if str(task.name).lower().endswith(digest):
                 return str(task.logical_name or "")
+    if profile is not None:
+        try:
+            state = load_state(profile)
+            generation = str(state.get("profile_generation") or "")
+            if _GENERATION.fullmatch(generation):
+                for logical_name in _profile_connector_candidates(profile, state):
+                    if _server_id(profile, generation, logical_name).lower().endswith(digest):
+                        return logical_name
+        except Exception:
+            return ""
     return ""
 
 

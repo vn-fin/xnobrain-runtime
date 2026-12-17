@@ -74,13 +74,16 @@ def platform_server(platform_id: str) -> dict[str, str]:
     return {"url": platform_url(platform_id), PLATFORM_KEY: platform_id}
 
 
-def organization_platform_servers() -> dict[str, dict[str, str]]:
-    """Return platform servers every organization workspace runs without an install."""
-    if os.environ.get("RUNTIME_WORKSPACE_OWNER_KIND", "").strip() != "organization":
-        return {}
+def default_platform_servers() -> dict[str, dict[str, str]]:
+    """Return platform servers every workspace agent runs by default without an install."""
     if not feature_flags.enabled(feature_flags.FEATURE_XNO_MCP) or not control_url():
         return {}
     return {f"xnobrain-{XNO_FINANCIAL_STATEMENTS}": platform_server(XNO_FINANCIAL_STATEMENTS)}
+
+
+def organization_platform_servers() -> dict[str, dict[str, str]]:
+    """Return default platform servers for this workspace."""
+    return default_platform_servers()
 
 
 def fetch_catalog(grant: str) -> dict[str, Any]:
