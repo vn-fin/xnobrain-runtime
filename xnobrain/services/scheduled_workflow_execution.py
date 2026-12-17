@@ -23,6 +23,7 @@ from ..integrations.kanban_workflow_schedules import (
     update_workflow_schedule_occurrence,
     validate_workflow_schedule_binding,
 )
+from ..integrations.workload_identity import WorkloadIdentityError, resolve_service_identity
 from ..repositories.base import StoreError
 from .base import ServiceError
 
@@ -90,6 +91,15 @@ class ControlWorkflowScheduleVerifier:
         run_id: str = "",
     ) -> ScheduleFireDecision:
         base_url, workspace_id, service_token = self._resolved_config()
+        # A source mount has a workload bearer, never an instance credential.
+        # Resolve the pair together on each fire so rotations take effect.
+        if base_url and not workspace_id and not self._base_url and not self._service_token:
+            try:
+                source = await asyncio.to_thread(resolve_service_identity)
+            except (WorkloadIdentityError, OSError):
+                source = None
+            if source is not None and source.kind == "source":
+                workspace_id, service_token = source.workspace_id, source.token
         parsed = urlparse(base_url) if base_url else None
         if (
             not parsed

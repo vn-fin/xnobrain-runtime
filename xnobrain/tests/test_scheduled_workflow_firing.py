@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -1127,6 +1128,69 @@ class ScheduledWorkflowFiringTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(occ_mis["status"], "failed")
             self.assertEqual(occ_mis["error_code"], "workflow_schedule_verification_unavailable")
         conn.close()
+
+    async def test_schedule_uses_source_pair_and_reloads_rotation(self) -> None:
+        from xnobrain.services.scheduled_workflow_execution import ControlWorkflowScheduleVerifier
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "identity.json"
+            env = {
+                "RUNTIME_CONTROL_URL": "http://control-api:3000",
+                "RUNTIME_WORKLOAD_IDENTITY_FILE": str(path),
+                "RUNTIME_INTERNAL_SERVICE_TOKEN": "shared",
+            }
+            verifier = ControlWorkflowScheduleVerifier()
+            with patch.dict(os.environ, env, clear=True), patch("httpx.AsyncClient.post") as post:
+                post.return_value = SimpleNamespace(status_code=403)
+                for token in ("first", "rotated"):
+                    path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "workspace_id": "source-id",
+                                "workload_id": "wid",
+                                "user_id": "user",
+                                "tenant_id": "tenant",
+                                "token": token,
+                            }
+                        )
+                    )
+                    path.chmod(0o600)
+                    await verifier.authorize_fire(
+                        schedule_task_id="schedule",
+                        binding=self._valid_binding(),
+                        scheduled_for="2026-12-18T16:30:00+07:00",
+                        run_id="run",
+                    )
+                    headers = post.call_args.kwargs["headers"]
+                    self.assertEqual(headers["Authorization"], f"Bearer {token}")
+                    self.assertEqual(headers["X-XNOBrain-Workspace-ID"], "source-id")
+                self.assertEqual(post.await_count, 2)
+
+    async def test_managed_env_missing_workspace_id_blocks_prefire_fail_closed(self) -> None:
+        from xnobrain.services.scheduled_workflow_execution import ControlWorkflowScheduleVerifier
+
+        with patch.dict(
+            os.environ,
+            {
+                "RUNTIME_CONTROL_URL": "http://control-api:3000",
+                "RUNTIME_WORKSPACE_ID": "",
+                "RUNTIME_INTERNAL_SERVICE_TOKEN": "tok-managed",
+                "RUNTIME_WORKLOAD_IDENTITY_FILE": "/missing-test-identity.json",
+            },
+            clear=False,
+        ):
+            verifier = ControlWorkflowScheduleVerifier()
+            self.assertTrue(verifier.is_managed_env())
+            decision = await verifier.authorize_fire(
+                schedule_task_id="sched-no-ws",
+                binding=self._valid_binding(),
+                scheduled_for="2026-12-18T16:30:00+07:00",
+                run_id="wfsched_no_ws",
+            )
+            self.assertFalse(decision.allowed)
+            self.assertFalse(decision.transient)
+            self.assertEqual(decision.deny_code, "workflow_schedule_verification_unavailable")
 
 
 if __name__ == "__main__":
