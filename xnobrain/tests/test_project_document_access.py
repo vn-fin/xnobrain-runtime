@@ -875,6 +875,99 @@ class ProjectDocumentAccessTests(unittest.IsolatedAsyncioTestCase):
             await service.search()
         self.assertEqual(err.exception.code, DocumentDenyCode.VERIFICATION_FAILED)
 
+    async def test_restart_after_control_ack_before_journal_commit(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+
+            def new_client() -> ControlProjectDocumentClient:
+                return ControlProjectDocumentClient(
+                    base_url="http://control.test",
+                    workspace_id="ws",
+                    service_token="test",
+                    data_dir=directory,
+                )
+
+            first = new_client()
+            entry = {
+                "organization_id": "org",
+                "project_id": "project",
+                "execution_kind": "workflow_run_manual",
+                "binding_id": "binding",
+                "run_id": "run",
+                "attempt": 2,
+                "status": "completed",
+            }
+            first._upsert_pending_terminalization(entry)
+            ack = httpx.Response(200, json={"success": True, "data": {"terminalized": True}})
+            with patch.object(httpx.AsyncClient, "post", return_value=ack) as send:
+                with (
+                    patch.object(
+                        first, "_save_pending_terminalizations_locked", side_effect=OSError
+                    ),
+                    self.assertRaises(OSError),
+                ):
+                    await first.flush_pending_terminalizations()
+                restarted = new_client()
+                self.assertEqual(await restarted.flush_pending_terminalizations(), 1)
+                self.assertEqual(new_client().pending_terminalizations(), [])
+                self.assertEqual(
+                    [call.kwargs["json"] for call in send.await_args_list], [entry, entry]
+                )
+
+    async def test_terminalize_backoff_retry_after_and_journal_error_guards(self) -> None:
+        import errno
+        import random
+        import tempfile
+        from pathlib import Path
+
+        from xnobrain.integrations.project_document_access import TerminalizationJournalError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            now = [1000.0]
+            client = ControlProjectDocumentClient(
+                base_url="http://control.internal",
+                workspace_id="ws_1",
+                service_token="tok_1",
+                data_dir=data_dir,
+                clock=lambda: now[0],
+                rng=random.Random(7),
+            )
+            # Verify exact backoff bounds cap = min(300, 2 * 2^min(n-1, 8)) and Retry-After floor.
+            for n in (1, 2, 5, 9, 12):
+                expected_cap = min(300.0, float(2 * (2 ** min(n - 1, 8))))
+                delay = client._compute_terminalize_backoff(n)
+                self.assertGreaterEqual(delay, expected_cap / 2.0)
+                self.assertLessEqual(delay, expected_cap)
+            self.assertEqual(client._compute_terminalize_backoff(1, retry_after_seconds=45.0), 45.0)
+
+            # Non-existent journal initializes cleanly as empty.
+            self.assertEqual(client.pending_terminalizations(), [])
+
+            # Malformed pending structure must raise TerminalizationJournalError and preserve file.
+            journal_path = client._terminalization_store_path()
+            assert journal_path is not None
+            journal_path.write_text('{"pending":["not-a-dict"]}', encoding="utf-8")
+            with self.assertRaises(TerminalizationJournalError):
+                client.pending_terminalizations()
+            self.assertEqual(journal_path.read_text(encoding="utf-8"), '{"pending":["not-a-dict"]}')
+
+            # Malformed entry inside pending map must raise TerminalizationJournalError.
+            journal_path.write_text('{"pending":{"k1":{"organization_id":""}}}', encoding="utf-8")
+            with self.assertRaises(TerminalizationJournalError):
+                client.pending_terminalizations()
+            journal_path.unlink()
+
+            # ENOSPC during atomic save must propagate and never falsely succeed.
+            ctx = _context().model_copy(
+                update={"binding_id": "bind_enospc_1", "delegation_id": "bind_enospc_1"}
+            )
+            with patch("os.replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                with self.assertRaises(OSError):
+                    client.record_pending_terminalization(ctx, status="completed")
+            self.assertEqual(client.pending_terminalizations(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
