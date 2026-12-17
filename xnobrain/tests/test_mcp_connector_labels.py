@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from xnobrain.integrations import conversations, managed_mcp
 from xnobrain.integrations.extension_policy import save_state
@@ -66,6 +67,16 @@ class McpConnectorLabelsTest(unittest.TestCase):
             tool_row = {"role": "tool", "tool_name": mcp_tool, "content": "{}"}
             enriched_tool = conversations._enrich_tool_connectors(dict(tool_row), profile)
             self.assertEqual(enriched_tool["connector"], "xnobrain-xno-financial-statements")
+
+    def test_a_conversation_looks_up_each_server_once(self) -> None:
+        tool = f"mcp__xnb_{'c' * 32}__vn_latest_price_board"
+        names: dict[str, str] = {}
+        with patch.object(managed_mcp, "connector_name", return_value="xnobrain-x") as lookup:
+            for _ in range(5):
+                row = {"role": "tool", "tool_name": tool, "content": "{}"}
+                enriched = conversations._enrich_tool_connectors(row, Path("/unused"), names)
+                self.assertEqual(enriched["connector"], "xnobrain-x")
+        lookup.assert_called_once()
 
 
 if __name__ == "__main__":
