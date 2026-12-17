@@ -6,13 +6,17 @@ import asyncio
 import json
 import logging
 import os
+import random
 import tempfile
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
@@ -49,11 +53,44 @@ ENV_PROJECT_DOCUMENT_CONTEXT = "XNOBRAIN_PROJECT_DOCUMENT_CONTEXT_JSON"
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _DEFAULT_TIMEOUT_SECONDS = 15.0
 _DEFAULT_TERMINALIZE_RETRY_DELAY_SECONDS = 1.0
-_MAX_TERMINALIZE_RETRY_DELAY_SECONDS = 30.0
-_RETRYABLE_TERMINALIZE_4XX_STATUSES = frozenset({401, 403, 408, 429})
+_MAX_TERMINALIZE_RETRY_DELAY_SECONDS = 300.0
+_TERMINALIZE_WARN_ATTEMPTS_THRESHOLD = 5
 _TERMINALIZATION_JOURNAL_FILENAME = "project-document-terminalizations.json"
 _TERMINALIZATION_JOURNAL_LOCK = threading.RLock()
+_WORKSPACE_FLUSH_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+_WORKSPACE_FLUSH_LOCKS_GUARD = threading.Lock()
 _logger = logging.getLogger(__name__)
+
+
+class TerminalizationJournalError(RuntimeError):
+    """Raised when the durable terminalization journal is corrupt, unsafe, or unwritable."""
+
+
+@dataclass(frozen=True)
+class _TerminalizeResult:
+    outcome: str  # "ack" | "retry" | "hold"
+    error_code: str | None = None
+    retry_after_seconds: float | None = None
+    version_skew: bool = False
+
+
+def _parse_retry_after(raw: str | None, *, now: float) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+            seconds = dt.timestamp() - now
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if seconds <= 0:
+        return None
+    return seconds
+
+
 _DEFAULT_CACHE_MAX_ENTRIES = 256
 _DEFAULT_CACHE_TTL_SECONDS = 300.0
 _FORBIDDEN_DOWNLOAD_URL_MARKERS = (
@@ -325,6 +362,8 @@ class ControlProjectDocumentClient:
         service_token: str = "",
         data_dir: Path | str | None = None,
         terminalize_retry_delay_seconds: float = _DEFAULT_TERMINALIZE_RETRY_DELAY_SECONDS,
+        clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
         self._timeout_seconds = timeout_seconds
@@ -332,8 +371,40 @@ class ControlProjectDocumentClient:
         self._service_token = service_token.strip()
         self._data_dir = Path(data_dir) if data_dir is not None and str(data_dir).strip() else None
         self._terminalize_retry_delay_seconds = max(0.01, float(terminalize_retry_delay_seconds))
+        self._clock: Callable[[], float] = clock or time.time
+        self._rng: random.Random = rng or random.Random()
         self._memory_pending_terminalizations: dict[str, dict[str, Any]] = {}
         self._terminalize_retry_task: asyncio.Task[None] | None = None
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _get_flush_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        path = self._terminalization_store_path()
+        scope = str(path.resolve(strict=False)) if path is not None else f"memory:{id(self)}"
+        key = (id(loop), scope)
+        with _WORKSPACE_FLUSH_LOCKS_GUARD:
+            lock = _WORKSPACE_FLUSH_LOCKS.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                _WORKSPACE_FLUSH_LOCKS[key] = lock
+            return lock
+
+    def _compute_terminalize_backoff(
+        self, attempts: int, retry_after_seconds: float | None = None
+    ) -> float:
+        n = max(1, int(attempts))
+        base = (
+            self._terminalize_retry_delay_seconds * 2.0
+            if self._terminalize_retry_delay_seconds < 1.0
+            else 2.0
+        )
+        cap = min(_MAX_TERMINALIZE_RETRY_DELAY_SECONDS, base * (2 ** min(n - 1, 8)))
+        delay = float(self._rng.uniform(cap / 2.0, cap))
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            delay = max(delay, float(retry_after_seconds))
+        return delay
 
     def is_configured(self) -> bool:
         """Return True when a Control base URL is configured for live HTTP calls."""
@@ -544,7 +615,7 @@ class ControlProjectDocumentClient:
                 "Execution activation returned an invalid confirmation",
                 step_blocked=True,
             )
-        if self.pending_terminalizations():
+        if self._has_retryable_terminalizations():
             self._schedule_terminalize_retry()
         return context.model_copy(
             update={
@@ -580,23 +651,73 @@ class ControlProjectDocumentClient:
             )
         )
 
+    @staticmethod
+    def _is_valid_terminalize_entry(entry: Mapping[str, Any]) -> bool:
+        if not isinstance(entry, Mapping):
+            return False
+        for field in (
+            "organization_id",
+            "project_id",
+            "binding_id",
+            "run_id",
+            "execution_kind",
+            "status",
+        ):
+            val = entry.get(field)
+            if not isinstance(val, str) or not val.strip():
+                return False
+        attempt = entry.get("attempt")
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            return False
+        return True
+
     def _load_pending_terminalizations_locked(self) -> dict[str, dict[str, Any]]:
         path = self._terminalization_store_path()
         if path is None:
             return {k: dict(v) for k, v in self._memory_pending_terminalizations.items()}
-        if path.is_symlink() or not path.is_file():
-            return {}
+        if path.is_symlink():
+            raise TerminalizationJournalError("Refusing to read symlink terminalization journal")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
+            fd = os.open(str(path), flags)
+        except FileNotFoundError:
             return {}
-        items = raw.get("pending") if isinstance(raw, dict) else None
+        except OSError as exc:
+            raise TerminalizationJournalError(
+                f"Unable to open terminalization journal: {type(exc).__name__}"
+            ) from exc
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                raw_bytes = handle.read()
+        except OSError as exc:
+            raise TerminalizationJournalError(
+                f"Unable to read terminalization journal: {type(exc).__name__}"
+            ) from exc
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeError, ValueError, TypeError) as exc:
+            raise TerminalizationJournalError(
+                "Terminalization journal contains invalid JSON"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise TerminalizationJournalError("Terminalization journal root must be a JSON object")
+        items = raw.get("pending")
         if not isinstance(items, dict):
-            return {}
+            raise TerminalizationJournalError(
+                "Terminalization journal is missing a valid pending map"
+            )
         result: dict[str, dict[str, Any]] = {}
         for key, value in items.items():
-            if isinstance(key, str) and isinstance(value, dict):
-                result[key] = dict(value)
+            if (
+                not isinstance(key, str)
+                or not key.strip()
+                or not isinstance(value, dict)
+                or not self._is_valid_terminalize_entry(value)
+            ):
+                raise TerminalizationJournalError(
+                    "Terminalization journal contains a malformed pending entry"
+                )
+            result[key] = dict(value)
         return result
 
     def _save_pending_terminalizations_locked(self, pending: Mapping[str, dict[str, Any]]) -> None:
@@ -605,7 +726,9 @@ class ControlProjectDocumentClient:
             self._memory_pending_terminalizations = {k: dict(v) for k, v in pending.items()}
             return
         if path.is_symlink():
-            return
+            raise TerminalizationJournalError(
+                "Refusing to overwrite symlink terminalization journal"
+            )
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
         encoded = json.dumps(
             {"pending": dict(pending)},
@@ -637,8 +760,14 @@ class ControlProjectDocumentClient:
                 pass
             raise
 
-    def _upsert_pending_terminalization(self, entry: dict[str, Any]) -> str:
+    def _upsert_pending_terminalization_with_revision(
+        self, entry: dict[str, Any]
+    ) -> tuple[str, str]:
+        if not self._is_valid_terminalize_entry(entry):
+            raise ValueError("Terminalization entry is missing required fields")
         key = self._terminalization_key(entry)
+        revision = uuid.uuid4().hex
+        now = self._now()
         with _TERMINALIZATION_JOURNAL_LOCK:
             pending = self._load_pending_terminalizations_locked()
             existing = pending.get(key)
@@ -648,40 +777,184 @@ class ControlProjectDocumentClient:
             entry_last_attempt = float(entry.get("last_attempt_at") or 0.0)
             existing_last_attempt = float((existing or {}).get("last_attempt_at") or 0.0)
             merged["last_attempt_at"] = max(entry_last_attempt, existing_last_attempt)
-            merged["updated_at"] = time.time()
+            merged["next_retry_at"] = float(entry.get("next_retry_at") or 0.0)
+            merged["held"] = False
+            merged.pop("held_reason", None)
+            merged["revision"] = revision
+            merged["updated_at"] = now
             pending[key] = merged
             self._save_pending_terminalizations_locked(pending)
+        return key, revision
+
+    def _upsert_pending_terminalization(self, entry: dict[str, Any]) -> str:
+        key, _revision = self._upsert_pending_terminalization_with_revision(entry)
         return key
 
-    def _remove_pending_terminalization(self, key: str) -> None:
+    def _remove_pending_terminalization(
+        self, key: str, *, expected_revision: str | None = None
+    ) -> None:
         with _TERMINALIZATION_JOURNAL_LOCK:
             pending = self._load_pending_terminalizations_locked()
-            if key in pending:
-                pending.pop(key, None)
-                self._save_pending_terminalizations_locked(pending)
+            current = pending.get(key)
+            if current is None:
+                return
+            if expected_revision is not None and current.get("revision") != expected_revision:
+                return
+            pending.pop(key, None)
+            self._save_pending_terminalizations_locked(pending)
 
     def pending_terminalizations(self) -> list[dict[str, Any]]:
-        """Return durably queued execution terminalizations awaiting retry."""
+        """Return durably queued execution terminalizations awaiting retry or reconciliation."""
         with _TERMINALIZATION_JOURNAL_LOCK:
             pending = self._load_pending_terminalizations_locked()
         return [dict(item) for item in pending.values()]
 
-    async def _send_terminalize_entry(self, entry: Mapping[str, Any]) -> tuple[bool, str | None]:
-        """Attempt one idempotent terminalize HTTP POST. Returns (done, error_code)."""
+    def _has_retryable_terminalizations(self) -> bool:
+        try:
+            pending = self.pending_terminalizations()
+        except TerminalizationJournalError:
+            return False
+        return any(not bool(item.get("held")) for item in pending)
+
+    def _next_retry_delay_seconds(self) -> float | None:
+        try:
+            pending = self.pending_terminalizations()
+        except TerminalizationJournalError:
+            return None
+        retryable = [item for item in pending if not bool(item.get("held"))]
+        if not retryable:
+            return None
+        now = self._now()
+        earliest = min(float(item.get("next_retry_at") or 0.0) for item in retryable)
+        wait = max(0.0, earliest - now)
+        if wait == 0.0:
+            return 0.0
+        return min(_MAX_TERMINALIZE_RETRY_DELAY_SECONDS, wait)
+
+    def release_held_terminalizations(self, keys: Sequence[str] | None = None) -> int:
+        """Release held entries back to pending/due after payload or auth repair."""
+        target_keys = set(keys) if keys is not None else None
+        now = self._now()
+        released = 0
+        with _TERMINALIZATION_JOURNAL_LOCK:
+            pending = self._load_pending_terminalizations_locked()
+            for key, item in pending.items():
+                if target_keys is not None and key not in target_keys:
+                    continue
+                if bool(item.get("held")):
+                    item["held"] = False
+                    item.pop("held_reason", None)
+                    item["next_retry_at"] = 0.0
+                    item["revision"] = uuid.uuid4().hex
+                    item["updated_at"] = now
+                    released += 1
+            if released > 0:
+                self._save_pending_terminalizations_locked(pending)
+        return released
+
+    def _snapshot_due_terminalizations(
+        self, max_items: int
+    ) -> list[tuple[str, dict[str, Any], str | None]]:
+        now = self._now()
+        with _TERMINALIZATION_JOURNAL_LOCK:
+            pending = self._load_pending_terminalizations_locked()
+        due: list[tuple[str, dict[str, Any]]] = []
+        for key, item in pending.items():
+            if bool(item.get("held")):
+                continue
+            next_retry_at = float(item.get("next_retry_at") or 0.0)
+            if next_retry_at > now:
+                continue
+            due.append((key, dict(item)))
+        ordered = sorted(
+            due,
+            key=lambda pair: (
+                int(pair[1].get("attempts") or 0),
+                float(pair[1].get("last_attempt_at") or 0.0),
+                pair[0],
+            ),
+        )
+        return [
+            (key, entry, entry.get("revision")) for key, entry in ordered[: max(1, int(max_items))]
+        ]
+
+    def _apply_terminalize_batch_results(
+        self,
+        results: Sequence[tuple[str, str | None, _TerminalizeResult, float]],
+    ) -> int:
+        if not results:
+            return 0
+        now = self._now()
+        flushed = 0
+        dirty = False
+        with _TERMINALIZATION_JOURNAL_LOCK:
+            pending = self._load_pending_terminalizations_locked()
+            for key, snapshot_revision, result, attempt_time in results:
+                current = pending.get(key)
+                if current is None:
+                    continue
+                if current.get("revision") != snapshot_revision:
+                    continue
+                if result.outcome == "ack":
+                    pending.pop(key, None)
+                    flushed += 1
+                    dirty = True
+                elif result.outcome == "hold":
+                    current["held"] = True
+                    current["held_reason"] = result.error_code
+                    current["last_error"] = result.error_code
+                    current["attempts"] = int(current.get("attempts") or 0) + 1
+                    current["last_attempt_at"] = attempt_time
+                    current["next_retry_at"] = None
+                    current["updated_at"] = now
+                    dirty = True
+                else:
+                    new_attempts = int(current.get("attempts") or 0) + 1
+                    delay = self._compute_terminalize_backoff(
+                        new_attempts, result.retry_after_seconds
+                    )
+                    current["attempts"] = new_attempts
+                    current["last_attempt_at"] = attempt_time
+                    current["next_retry_at"] = attempt_time + delay
+                    current["last_error"] = result.error_code
+                    current["updated_at"] = now
+                    dirty = True
+                    if new_attempts >= _TERMINALIZE_WARN_ATTEMPTS_THRESHOLD:
+                        _logger.warning(
+                            "Execution terminalize repeated transient failure; keeping pending",
+                            extra={
+                                "event": "project_document_terminalize_repeated_failure",
+                                "run_id": current.get("run_id"),
+                                "binding_id": current.get("binding_id"),
+                                "attempts": new_attempts,
+                                "error_code": result.error_code,
+                            },
+                        )
+            if dirty:
+                self._save_pending_terminalizations_locked(pending)
+        return flushed
+
+    async def _send_terminalize_entry(self, entry: Mapping[str, Any]) -> _TerminalizeResult:
+        """Attempt one idempotent terminalize HTTP POST and classify per Contract A."""
         base = _control_url(self._base_url)
         service_token = (
             self._service_token or os.getenv("RUNTIME_INTERNAL_SERVICE_TOKEN", "")
         ).strip()
         workspace_id = (self._workspace_id or os.getenv("RUNTIME_WORKSPACE_ID", "")).strip()
-        if not base or not service_token or not workspace_id:
-            return False, "control_unconfigured"
+        if (
+            not base
+            or not service_token
+            or not workspace_id
+            or any(ch.isspace() for ch in service_token)
+        ):
+            return _TerminalizeResult(outcome="retry", error_code="control_unconfigured")
+        if not self._is_valid_terminalize_entry(entry):
+            return _TerminalizeResult(outcome="hold", error_code="invalid_terminalization_entry")
         org_id = str(entry.get("organization_id") or "").strip()
         project_id = str(entry.get("project_id") or "").strip()
         binding_id = str(entry.get("binding_id") or "").strip()
         run_id = str(entry.get("run_id") or "").strip()
         attempt = int(entry.get("attempt") or 0)
-        if not org_id or not project_id or not binding_id or not run_id or attempt < 1:
-            return True, None
         url = self._execution_lifecycle_endpoint(org_id, project_id, "/executions/terminalize")
         headers = {
             "Authorization": f"Bearer {service_token}",
@@ -690,13 +963,13 @@ class ControlProjectDocumentClient:
             "X-XNOBrain-Contract-Version": PROJECT_DOCUMENT_ACCESS_CONTRACT_VERSION,
         }
         payload = {
-            "execution_kind": str(entry.get("execution_kind") or "workflow_run_manual"),
+            "execution_kind": str(entry.get("execution_kind") or "").strip(),
             "organization_id": org_id,
             "project_id": project_id,
             "binding_id": binding_id,
             "run_id": run_id,
             "attempt": attempt,
-            "status": str(entry.get("status") or "completed").strip().lower(),
+            "status": str(entry.get("status") or "").strip().lower(),
         }
         try:
             async with httpx.AsyncClient(
@@ -715,30 +988,120 @@ class ControlProjectDocumentClient:
                     "error_type": type(exc).__name__,
                 },
             )
-            return False, type(exc).__name__
+            return _TerminalizeResult(outcome="retry", error_code=type(exc).__name__)
 
-        if 200 <= response.status_code < 300:
-            return True, None
-        if (
-            400 <= response.status_code < 500
-            and response.status_code not in _RETRYABLE_TERMINALIZE_4XX_STATUSES
-        ):
-            return True, None
-        error_code = f"http_{response.status_code}"
+        retry_after = _parse_retry_after(response.headers.get("Retry-After"), now=self._now())
+        status_code = response.status_code
+
+        if 200 <= status_code < 300:
+            try:
+                parsed = response.json()
+            except ValueError:
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="invalid_terminalize_json",
+                    retry_after_seconds=retry_after,
+                )
+            if not isinstance(parsed, dict):
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="missing_terminalize_ack",
+                    retry_after_seconds=retry_after,
+                )
+            if (
+                not ("success" in parsed or "ok" in parsed)
+                or parsed.get("ok", True) is not True
+                or parsed.get("success", True) is not True
+                or bool(parsed.get("error"))
+            ):
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="missing_terminalize_ack",
+                    retry_after_seconds=retry_after,
+                )
+            data = parsed.get("data")
+            if not isinstance(data, dict) or data.get("terminalized") is not True:
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="missing_terminalize_ack",
+                    retry_after_seconds=retry_after,
+                )
+            echo_binding = data.get("binding_id")
+            if echo_binding is not None and str(echo_binding).strip() != binding_id:
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="terminalize_ack_mismatch",
+                    retry_after_seconds=retry_after,
+                )
+            echo_run = data.get("run_id")
+            if echo_run is not None and str(echo_run).strip() != run_id:
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="terminalize_ack_mismatch",
+                    retry_after_seconds=retry_after,
+                )
+            echo_attempt = data.get("attempt")
+            if echo_attempt is not None and (
+                isinstance(echo_attempt, bool)
+                or not isinstance(echo_attempt, int)
+                or echo_attempt != attempt
+            ):
+                return _TerminalizeResult(
+                    outcome="retry",
+                    error_code="terminalize_ack_mismatch",
+                    retry_after_seconds=retry_after,
+                )
+            return _TerminalizeResult(outcome="ack")
+
+        if status_code == 404:
+            _logger.warning(
+                "Execution terminalize endpoint returned 404 (possible version skew); keeping pending",
+                extra={
+                    "event": "project_document_terminalize_version_skew",
+                    "run_id": run_id,
+                    "binding_id": binding_id,
+                    "http_status_code": 404,
+                },
+            )
+            return _TerminalizeResult(
+                outcome="retry",
+                error_code="http_404_version_skew",
+                retry_after_seconds=retry_after,
+                version_skew=True,
+            )
+
+        if status_code in {408, 429} or status_code >= 500:
+            error_code = f"http_{status_code}"
+            _logger.warning(
+                "Execution terminalize transient HTTP error; queued for retry",
+                extra={
+                    "event": "project_document_terminalize_retry",
+                    "run_id": run_id,
+                    "binding_id": binding_id,
+                    "http_status_code": status_code,
+                },
+            )
+            return _TerminalizeResult(
+                outcome="retry",
+                error_code=error_code,
+                retry_after_seconds=retry_after,
+            )
+
+        error_code = f"http_{status_code}"
         _logger.warning(
-            "Execution terminalize HTTP error; queued for retry",
+            "Execution terminalize permanent HTTP error; holding entry for reconciliation",
             extra={
-                "event": "project_document_terminalize_retry",
+                "event": "project_document_terminalize_held",
                 "run_id": run_id,
                 "binding_id": binding_id,
-                "http_status_code": response.status_code,
+                "http_status_code": status_code,
             },
         )
-        return False, error_code
+        return _TerminalizeResult(outcome="hold", error_code=error_code)
 
     def resume_terminalizations(self) -> asyncio.Task[None] | None:
         """Replay the durable journal on startup even when the workspace stays idle."""
-        if self.pending_terminalizations():
+        if self._has_retryable_terminalizations():
             self._schedule_terminalize_retry(immediate=True)
         return self._terminalize_retry_task
 
@@ -751,24 +1114,26 @@ class ControlProjectDocumentClient:
             return
 
         async def _retry_loop() -> None:
-            delay = 0.0 if immediate else self._terminalize_retry_delay_seconds
+            first_pass = True
             try:
                 while True:
-                    await asyncio.sleep(delay)
-                    if not self.pending_terminalizations():
-                        return
-                    flushed = await self.flush_pending_terminalizations()
-                    if not self.pending_terminalizations():
-                        return
-                    if flushed > 0:
-                        delay = self._terminalize_retry_delay_seconds
+                    if first_pass and immediate:
+                        delay: float | None = 0.0
                     else:
-                        delay = (
-                            min(_MAX_TERMINALIZE_RETRY_DELAY_SECONDS, delay * 2.0)
-                            if delay
-                            else self._terminalize_retry_delay_seconds
-                        )
-            except asyncio.CancelledError:
+                        delay = await asyncio.to_thread(self._next_retry_delay_seconds)
+                        if delay is None:
+                            return
+                        if delay == 0.0 and not first_pass:
+                            delay = self._terminalize_retry_delay_seconds
+                    first_pass = False
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    if not await asyncio.to_thread(self._has_retryable_terminalizations):
+                        return
+                    await self.flush_pending_terminalizations()
+                    if not await asyncio.to_thread(self._has_retryable_terminalizations):
+                        return
+            except (asyncio.CancelledError, TerminalizationJournalError):
                 return
 
         self._terminalize_retry_task = loop.create_task(
@@ -802,6 +1167,7 @@ class ControlProjectDocumentClient:
             "status": str(status or "completed").strip().lower(),
             "attempts": 0,
             "last_attempt_at": 0.0,
+            "next_retry_at": 0.0,
             "last_error": None,
         }
 
@@ -818,32 +1184,16 @@ class ControlProjectDocumentClient:
         return self._upsert_pending_terminalization(entry)
 
     async def flush_pending_terminalizations(self, *, max_items: int = 50) -> int:
-        """Idempotently replay durably queued execution terminalizations."""
-        with _TERMINALIZATION_JOURNAL_LOCK:
-            pending = self._load_pending_terminalizations_locked()
-        if not pending:
-            return 0
-        ordered = sorted(
-            pending.items(),
-            key=lambda item: (
-                int(item[1].get("attempts") or 0),
-                float(item[1].get("last_attempt_at") or 0.0),
-                item[0],
-            ),
-        )
-        flushed = 0
-        for key, entry in ordered[: max(1, int(max_items))]:
-            done, error_code = await self._send_terminalize_entry(entry)
-            if done:
-                self._remove_pending_terminalization(key)
-                flushed += 1
-            else:
-                updated = dict(entry)
-                updated["attempts"] = int(entry.get("attempts") or 0) + 1
-                updated["last_attempt_at"] = time.time()
-                updated["last_error"] = error_code
-                self._upsert_pending_terminalization(updated)
-        return flushed
+        """Idempotently replay durably queued execution terminalizations in batches."""
+        async with self._get_flush_lock():
+            snapshot = await asyncio.to_thread(self._snapshot_due_terminalizations, max_items)
+            if not snapshot:
+                return 0
+            batch_results: list[tuple[str, str | None, _TerminalizeResult, float]] = []
+            for key, entry, snapshot_revision in snapshot:
+                result = await self._send_terminalize_entry(entry)
+                batch_results.append((key, snapshot_revision, result, self._now()))
+            return await asyncio.to_thread(self._apply_terminalize_batch_results, batch_results)
 
     async def terminalize_execution(
         self,
@@ -855,18 +1205,22 @@ class ControlProjectDocumentClient:
         entry = self._build_terminalize_entry(context, status=status)
         if entry is None:
             return True
-        key = self._upsert_pending_terminalization(entry)
-        done, error_code = await self._send_terminalize_entry(entry)
-        if done:
-            self._remove_pending_terminalization(key)
-            if self.pending_terminalizations():
+        key, revision = await asyncio.to_thread(
+            self._upsert_pending_terminalization_with_revision, entry
+        )
+        result = await self._send_terminalize_entry(entry)
+        await asyncio.to_thread(
+            self._apply_terminalize_batch_results,
+            [(key, revision, result, self._now())],
+        )
+        if result.outcome == "ack":
+            if await asyncio.to_thread(self._has_retryable_terminalizations):
                 self._schedule_terminalize_retry()
             return True
-        entry["attempts"] = 1
-        entry["last_attempt_at"] = time.time()
-        entry["last_error"] = error_code
-        self._upsert_pending_terminalization(entry)
-        self._schedule_terminalize_retry()
+        if result.outcome == "retry" or await asyncio.to_thread(
+            self._has_retryable_terminalizations
+        ):
+            self._schedule_terminalize_retry()
         return False
 
     async def authorize_read(
@@ -1046,6 +1400,8 @@ class ControlProjectDocumentContentTransport:
         service_token: str = "",
         data_dir: Path | str | None = None,
         terminalize_retry_delay_seconds: float = _DEFAULT_TERMINALIZE_RETRY_DELAY_SECONDS,
+        clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
         self._timeout_seconds = timeout_seconds
@@ -1053,8 +1409,40 @@ class ControlProjectDocumentContentTransport:
         self._service_token = service_token.strip()
         self._data_dir = Path(data_dir) if data_dir is not None and str(data_dir).strip() else None
         self._terminalize_retry_delay_seconds = max(0.01, float(terminalize_retry_delay_seconds))
+        self._clock: Callable[[], float] = clock or time.time
+        self._rng: random.Random = rng or random.Random()
         self._memory_pending_terminalizations: dict[str, dict[str, Any]] = {}
         self._terminalize_retry_task: asyncio.Task[None] | None = None
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _get_flush_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        path = self._terminalization_store_path()
+        scope = str(path.resolve(strict=False)) if path is not None else f"memory:{id(self)}"
+        key = (id(loop), scope)
+        with _WORKSPACE_FLUSH_LOCKS_GUARD:
+            lock = _WORKSPACE_FLUSH_LOCKS.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                _WORKSPACE_FLUSH_LOCKS[key] = lock
+            return lock
+
+    def _compute_terminalize_backoff(
+        self, attempts: int, retry_after_seconds: float | None = None
+    ) -> float:
+        n = max(1, int(attempts))
+        base = (
+            self._terminalize_retry_delay_seconds * 2.0
+            if self._terminalize_retry_delay_seconds < 1.0
+            else 2.0
+        )
+        cap = min(_MAX_TERMINALIZE_RETRY_DELAY_SECONDS, base * (2 ** min(n - 1, 8)))
+        delay = float(self._rng.uniform(cap / 2.0, cap))
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            delay = max(delay, float(retry_after_seconds))
+        return delay
 
     @classmethod
     def from_policy_client(
