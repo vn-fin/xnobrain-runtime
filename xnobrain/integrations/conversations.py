@@ -44,8 +44,14 @@ def _tool_describe_target(raw_args: Any) -> str:
     return ""
 
 
-def _enrich_tool_connectors(row_dict: dict[str, Any], profile_dir: Path) -> dict[str, Any]:
-    """Attach readable ``connector`` names to persisted ``mcp__xnb...`` tool records."""
+def _enrich_tool_connectors(
+    row_dict: dict[str, Any], profile_dir: Path, names: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Attach readable ``connector`` names to persisted ``mcp__xnb...`` tool records.
+
+    ``names`` remembers each server for one read, so a long conversation does
+    not load the profile's configuration again for every tool call.
+    """
     tool_name = row_dict.get("tool_name")
     raw_calls = row_dict.get("tool_calls")
     needs_tool_name = isinstance(tool_name, str) and tool_name.lower().startswith("mcp__xnb")
@@ -59,8 +65,16 @@ def _enrich_tool_connectors(row_dict: dict[str, Any], profile_dir: Path) -> dict
 
     from .managed_mcp import connector_name
 
+    known = {} if names is None else names
+
+    def resolve(name: str) -> str:
+        server = name.lower().split("__")[1]
+        if server not in known:
+            known[server] = connector_name(name, profile=profile_dir)
+        return known[server]
+
     if needs_tool_name:
-        connector = connector_name(tool_name, profile=profile_dir)
+        connector = resolve(tool_name)
         if connector:
             row_dict["connector"] = connector
 
@@ -93,7 +107,7 @@ def _enrich_tool_connectors(row_dict: dict[str, Any], profile_dir: Path) -> dict
                     candidate = _tool_describe_target(raw_args)
                     if candidate.lower().startswith("mcp__xnb"):
                         target = candidate
-                connector = connector_name(target, profile=profile_dir) if target else ""
+                connector = resolve(target) if target else ""
                 if connector and not item.get("connector"):
                     copied = dict(item)
                     copied["connector"] = connector
@@ -1274,6 +1288,7 @@ class ConversationsMixin:
             from ..chat_images import display_message
 
             result: list[dict[str, Any]] = []
+            names: dict[str, str] = {}
             for row in rows:
                 row_dict = self._row_dict(row)
                 if row_dict.get("id") in hidden:
@@ -1281,7 +1296,9 @@ class ConversationsMixin:
                 row_dict.update(patches.get(row_dict.get("id"), {}))
                 if row_dict.get("id") in questions:
                     row_dict["question_id"] = questions[row_dict["id"]]
-                result.append(_enrich_tool_connectors(display_message(row_dict), profile_dir))
+                result.append(
+                    _enrich_tool_connectors(display_message(row_dict), profile_dir, names)
+                )
             return result
         except sqlite3.Error:
             return []
@@ -1439,8 +1456,9 @@ class ConversationsMixin:
 
             from ..chat_images import display_message
 
+            names: dict[str, str] = {}
             messages = [
-                _enrich_tool_connectors(display_message(row_dict), profile_dir)
+                _enrich_tool_connectors(display_message(row_dict), profile_dir, names)
                 for _, row_dict in reversed(collected_desc)
             ]
             next_cursor: str | None = None
