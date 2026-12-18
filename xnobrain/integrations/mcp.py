@@ -307,7 +307,13 @@ class MCPIntegrationMixin:
             cleaned.update((name, existing[name]) for name in managed_names if name in existing)
         return self._save_mcp_config(raw_name, profile_dir, config, cleaned)
 
-    def mutate_mcp(self, raw_name: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+    def mutate_mcp(
+        self,
+        raw_name: Any,
+        body: Mapping[str, Any],
+        *,
+        create_binding: tuple[str, int | None, str] | None = None,
+    ) -> dict[str, Any]:
         profile_dir = self._require_profile(self._agent_name(raw_name))
         config = self._read_config(profile_dir)
         servers = config.get("mcp_servers")
@@ -347,7 +353,9 @@ class MCPIntegrationMixin:
             return self.get_mcp(raw_name)
         else:
             del servers[name]
-        return self._save_mcp_config(raw_name, profile_dir, config, servers)
+        return self._save_mcp_config(
+            raw_name, profile_dir, config, servers, create_binding=create_binding
+        )
 
     @staticmethod
     def _catalog_mcp_names(profile_dir: Path) -> set[str]:
@@ -360,7 +368,13 @@ class MCPIntegrationMixin:
         }
 
     def _save_mcp_config(
-        self, raw_name: Any, profile_dir: Path, config: dict[str, Any], servers: dict[str, Any]
+        self,
+        raw_name: Any,
+        profile_dir: Path,
+        config: dict[str, Any],
+        servers: dict[str, Any],
+        *,
+        create_binding: tuple[str, int | None, str] | None = None,
     ) -> dict[str, Any]:
         from .extension_policy import load_state, save_state, update_config
 
@@ -388,10 +402,31 @@ class MCPIntegrationMixin:
             ):
                 continue
             if old_entry != new_entry:
+                # Credential revisions belong to a single ID. A legacy edit or
+                # removal must not lend its pin to a new server with this name.
+                pins = state.get("custom_mcp_connection_revisions")
+                if isinstance(pins, dict) and (
+                    not isinstance(old_entry, dict)
+                    or not isinstance(new_entry, dict)
+                    or old_entry.get("xnobrain_connection_id")
+                    != new_entry.get("xnobrain_connection_id")
+                ):
+                    pins.pop(server_name, None)
                 revs[server_name] = int(revs.get(server_name, 0)) + 1
                 changed = True
                 if new_entry is None and isinstance(approvals, dict):
                     approvals.pop(server_name, None)
+        if create_binding is not None:
+            # Save the resource counter, credential pin and journal witness in
+            # the same atomic state write after publishing the configuration.
+            name, revision, request_digest = create_binding
+            if name not in staged or name in previous_servers:
+                raise AgentAPIError(
+                    "MCP server was not created", status=409, code="mcp_server_conflict"
+                )
+            if revision is not None:
+                state.setdefault("custom_mcp_connection_revisions", {})[name] = revision
+            state.setdefault("custom_mcp_last_operation", {})[name] = request_digest
         if changed:
             state["revision"] = int(state.get("revision", 1)) + 1
             save_state(profile_dir, state)

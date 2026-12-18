@@ -700,6 +700,8 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             "catalog_id": "render",
             "recipe_revision": 1,
             "connection_id": connection_id,
+            "connection_revision": 5,
+            "expected_revision": 0,
             "fields": {},
         }
         with patch.object(extension_engine, "mcp_profile_isolation_supported", return_value=True):
@@ -713,6 +715,19 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                 json=body,
             )
             self.assertEqual(response.status_code, 200, response.text)
+            saved = extension_policy.load_state(self.profile)["mcp"]["render"]
+            self.assertEqual(saved["connection_revision"], 5)
+            legacy = {"catalog_id": "render", "recipe_revision": 1, "connection_id": connection_id}
+            for fields, status in [
+                ({}, 409),
+                ({"connection_revision": True}, 422),
+                ({"connection_revision": "6"}, 422),
+            ]:
+                rejected = await self.client.post(
+                    path, headers=self.headers(recipe=recipe), json={**legacy, **fields}
+                )
+                self.assertEqual(rejected.status_code, status)
+            self.assertEqual(extension_policy.load_state(self.profile)["mcp"]["render"], saved)
             config = (self.profile / "config.yaml").read_text(encoding="utf-8")
             self.assertIn(
                 "http://control.internal/xnobrain/api/control/internal/v1/mcp/" + connection_id,
@@ -1397,6 +1412,59 @@ class ExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ServiceError) as raised:
                 await asyncio.to_thread(self.extensions.worker._process, operation)
         self.assertEqual(raised.exception.code, "plugin_id_mismatch")
+
+    async def test_plugin_mcp_reconnect_accepts_optional_connection_binding_body(self):
+        from xnobrain.integrations import control_grants, managed_mcp
+
+        state = extension_policy.load_state(self.profile)
+        state["mcp"]["notion"] = {
+            "server_name": "xnobrain-notion",
+            "state": "enabled",
+            "enabled": True,
+            "revision": 1,
+            "connection_id": "11111111-1111-4111-8111-111111111111",
+            "connection_revision": 1,
+        }
+        extension_policy.save_state(self.profile, state)
+        conn_id = state["mcp"]["notion"]["connection_id"]
+        extension_policy.update_config(
+            self.profile,
+            lambda config: config.update(
+                {
+                    extension_policy.MANAGED_MCP_KEY: {
+                        "xnobrain-notion": {
+                            "xnobrain_connection_id": conn_id,
+                            "url": "https://control.example/xnobrain/api/control/internal/v1/mcp/"
+                            + conn_id,
+                        },
+                    }
+                }
+            ),
+            preserve_mcp=False,
+            normalize_router=False,
+        )
+        with (
+            patch.object(control_grants, "set"),
+            patch.object(managed_mcp, "reconnect_profile_mcp", return_value="reconnected"),
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            res = await self.client.post(
+                f"{API_PREFIX}/agents-plugins/research/mcp/reconnect?catalog_id=notion",
+                headers=self.headers(),
+                json={"connection_id": conn_id, "connection_revision": 3},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        saved = extension_policy.load_state(self.profile)["mcp"]["notion"]
+        self.assertEqual(saved["connection_id"], conn_id)
+        self.assertEqual(saved["connection_revision"], 3)
+        self.assertEqual(saved["revision"], 2)
+
+        invalid = await self.client.post(
+            f"{API_PREFIX}/agents-plugins/research/mcp/reconnect?catalog_id=notion",
+            headers=self.headers(),
+            json={"connection_id": "not-a-uuid", "connection_revision": 3},
+        )
+        self.assertEqual(invalid.status_code, 422, invalid.text)
 
 
 if __name__ == "__main__":

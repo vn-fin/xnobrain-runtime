@@ -3097,11 +3097,12 @@ an explicit bundled source.
 ### Managed native provider mapping
 
 `PUT /xnobrain/api/runtime/v1/agents-plugins/{agent_id}/plugins/{plugin_id}/provider-connection`
-accepts exactly `{"connection_id":"<uuid>"}` for an installed Control-defined
-native provider. Runtime requires a matching installed `provider.json` and its
+accepts `connection_id` (UUID) and optional positive integer `connection_revision`
+for an installed Control-defined native provider. The [binding contract](contracts/integration-bindings-v1.md)
+defines compare-and-set fields, catalog installs, and custom MCP receipt recovery. Runtime requires a matching installed `provider.json` and its
 recorded `native_package` metadata; there is no hard-coded provider allowlist.
 `DELETE` removes that mapping. Both use existing trusted profile ownership and
-lifecycle guards; organization connections are unsupported. No provider
+lifecycle guards. Organization management requires a signed agent grant. No provider
 credentials are accepted or persisted by Runtime. Completed plugin removal clears
 its mapping; disabling preserves it. The Discover uninstall flow revokes the
 Control credential before queueing package removal, so a failed removal can leave

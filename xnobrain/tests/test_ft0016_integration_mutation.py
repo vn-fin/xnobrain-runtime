@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
@@ -91,15 +92,17 @@ class _MockMCPAgents:
 
         return MCPIntegrationMixin.update_mcp(self, raw_name, servers)
 
-    def mutate_mcp(self, raw_name, body):
+    def mutate_mcp(self, raw_name, body, **kwargs):
         from xnobrain.integrations.mcp import MCPIntegrationMixin
 
-        return MCPIntegrationMixin.mutate_mcp(self, raw_name, body)
+        return MCPIntegrationMixin.mutate_mcp(self, raw_name, body, **kwargs)
 
-    def _save_mcp_config(self, raw_name, profile_dir, config, servers):
+    def _save_mcp_config(self, raw_name, profile_dir, config, servers, **kwargs):
         from xnobrain.integrations.mcp import MCPIntegrationMixin
 
-        return MCPIntegrationMixin._save_mcp_config(self, raw_name, profile_dir, config, servers)
+        return MCPIntegrationMixin._save_mcp_config(
+            self, raw_name, profile_dir, config, servers, **kwargs
+        )
 
 
 class FT0016ContractTests(unittest.TestCase):
@@ -401,13 +404,13 @@ class FT0016ContractTests(unittest.TestCase):
         self.assertIn("docs", extension_engine.effective_mcp_servers(self.profile))
 
     def test_item6_and_7_operations_ledger_revisions_and_gateway(self):
-        # Inventory reports integration_ops_version: 2.
+        # Inventory reports integration_ops_version: 3.
         with (
             patch.object(extension_engine, "plugin_inventory", return_value=[]),
             patch.object(extension_engine, "mcp_status", return_value=[]),
         ):
             inv = self.ext_service.list_plugins("research", self.trusted)
-        self.assertEqual(inv["integration_ops_version"], 2)
+        self.assertEqual(inv["integration_ops_version"], 3)
 
         # Unknown op_id -> 404 integration_op_unknown.
         with self.assertRaises(ServiceError) as unknown_err:
@@ -899,6 +902,678 @@ class FT0016ContractTests(unittest.TestCase):
         for idx in range(10):
             self.assertNotIn(f"op-old-{idx}", kept_ids)
         self.assertEqual(len(pruned), 521)
+
+    def test_binding_version_lock_blocks_stale_plugin_and_catalog_disconnects(self):
+        # Set up an installed native plugin with provider.json at revision 1.
+        plugin_dir = self.profile / "plugins" / "sepay"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "provider.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "sepay",
+                    "revision": 1,
+                    "version": "1.0.0",
+                    "name": {"en": "SePay"},
+                    "description": {"en": "Bank webhook"},
+                    "tools": [
+                        {
+                            "name": "list_tx",
+                            "mode": "read",
+                            "description": "List transactions",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"id": {"type": "string"}},
+                            },
+                        }
+                    ],
+                    "connection_fields": [
+                        {
+                            "name": "api_token",
+                            "kind": "text",
+                            "secret": True,
+                            "required": True,
+                            "max_length": 128,
+                            "label": {"en": "API token"},
+                        }
+                    ],
+                    "skill": {
+                        "name": "sepay",
+                        "path": "skills/sepay/SKILL.md",
+                        "description": "Bank webhook",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        digest = extension_policy.tree_digest(plugin_dir)
+        state = extension_policy.load_state(self.profile)
+        state["plugins"]["sepay"] = {
+            "revision": 1,
+            "artifact_digest": digest,
+            "scan": {"status": "COMPLETED", "verdict": "clean", "artifact_digest": digest},
+            "approval": {"approved": True, "artifact_digest": digest},
+            "native_package": {
+                "schema_version": 1,
+                "definition_revision": 1,
+                "package_sha256": "a" * 64,
+            },
+        }
+        extension_policy.save_state(self.profile, state)
+        extension_engine.plugin_set_enabled(self.profile, "sepay", True)
+
+        conn_r2 = "22222222-2222-4222-8222-222222222222"
+        conn_r3 = "33333333-3333-4333-8333-333333333333"
+        with (
+            patch.object(extension_engine, "plugin_inventory") as mock_inv,
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            mock_inv.return_value = [{"id": "sepay", "name": "SePay", "enabled": True}]
+            bind_r2 = self.ext_service.set_provider_connection(
+                "research",
+                "sepay",
+                {"connection_id": conn_r2, "connection_revision": 2},
+                self.trusted,
+            )
+            self.assertEqual(bind_r2["revision"], 2)
+            self.assertEqual(bind_r2["connection_revision"], 2)
+
+            inv2 = self.ext_service.list_plugins("research", self.trusted)
+            sepay_row = next(p for p in inv2["plugins"] if p["id"] == "sepay")
+            self.assertEqual(sepay_row["revision"], 2)
+            self.assertEqual(
+                sepay_row["provider_connection"],
+                {"connection_id": conn_r2, "connection_revision": 2},
+            )
+
+            for invalid, status in [
+                ({"connection_id": conn_r2}, 409),
+                ({"connection_id": conn_r2, "connection_revision": True}, 422),
+                ({"connection_id": conn_r2, "connection_revision": 2.5}, 422),
+                ({"connection_id": conn_r3, "connection_revision": 3}, 409),
+            ]:
+                with self.assertRaises(ServiceError) as rejected:
+                    self.ext_service.set_provider_connection(
+                        "research", "sepay", invalid, self.trusted
+                    )
+                self.assertEqual(rejected.exception.status, status)
+            replay = self.ext_service.set_provider_connection(
+                "research",
+                "sepay",
+                {"connection_id": conn_r2, "connection_revision": 2},
+                self.trusted,
+            )
+            self.assertEqual(replay, bind_r2)
+            # Replacing the ID requires an explicit resource and old binding pin.
+            bind_r3 = self.ext_service.set_provider_connection(
+                "research",
+                "sepay",
+                {
+                    "connection_id": conn_r3,
+                    "connection_revision": 3,
+                    "expected_revision": 2,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                self.trusted,
+            )
+            self.assertEqual(bind_r3["revision"], 3)
+
+            # Stale same-connection downgrade on r3 -> r2 fails with 409 runtime_binding_conflict.
+            with self.assertRaises(ServiceError) as stale_put:
+                self.ext_service.set_provider_connection(
+                    "research",
+                    "sepay",
+                    {"connection_id": conn_r3, "connection_revision": 2},
+                    self.trusted,
+                )
+            self.assertEqual(stale_put.exception.status, 409)
+            self.assertEqual(stale_put.exception.code, "runtime_binding_conflict")
+
+        # Freezing native plugin detach with expected_revision -1 is rejected.
+        with self.assertRaises(ServiceError) as neg_detach:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-native-neg:research",
+                    "kind": "plugin",
+                    "target_id": "sepay",
+                    "action": "detach",
+                    "expected_revision": -1,
+                },
+                self.trusted,
+            )
+        self.assertEqual(neg_detach.exception.status, 409)
+        self.assertEqual(neg_detach.exception.code, "runtime_revision_conflict")
+
+        # Stale disconnect for r2 with expected plugin revision 2 (while active is 3) fails with 409.
+        with self.assertRaises(ServiceError) as stale_rev_rm:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-native-r2-rev:research",
+                    "kind": "plugin",
+                    "target_id": "sepay",
+                    "action": "remove",
+                    "expected_revision": 2,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                self.trusted,
+            )
+        self.assertEqual(stale_rev_rm.exception.status, 409)
+        self.assertEqual(stale_rev_rm.exception.code, "runtime_revision_conflict")
+
+        # Even if caller saw plugin revision 3, mismatched expected_connection_id/revision for r2 fails 409.
+        with self.assertRaises(ServiceError) as stale_bind_rm:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-native-r2-bind:research",
+                    "kind": "plugin",
+                    "target_id": "sepay",
+                    "action": "remove",
+                    "expected_revision": 3,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                self.trusted,
+            )
+        self.assertEqual(stale_bind_rm.exception.status, 409)
+        self.assertEqual(stale_bind_rm.exception.code, "runtime_binding_conflict")
+
+        # Verify r3 stays bound and enabled on Runtime.
+        current_state = extension_policy.load_state(self.profile)
+        self.assertEqual(
+            current_state["provider_connections"]["sepay"],
+            {"connection_id": conn_r3, "connection_revision": 3},
+        )
+        self.assertTrue(self.ext_service._plugin_enabled(self.profile, "sepay"))
+
+        # Catalog MCP: enable r2 -> enable/reconnect r3 -> stale remove for r2 fails 409 and keeps r3.
+        notion_recipe = {
+            "id": "notion",
+            "installability": "installable",
+            "recipe_revision": 1,
+            "mcp": {
+                "transport": "http",
+                "endpoint_mode": "static",
+                "auth": {"kind": "oauth"},
+            },
+        }
+        cat_trusted = SimpleNamespace(
+            subject="user-1",
+            tenant_id="tenant-1",
+            organization_id="org-1",
+            channel_manage_agent_id="research",
+            ownership_context={"owner_kind": "organization", "owner_id": "org-1"},
+            catalog_recipe=notion_recipe,
+        )
+        with patch.dict("os.environ", {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            en_r2 = self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-cat-r2:research",
+                    "kind": "catalog_mcp",
+                    "target_id": "notion",
+                    "action": "enable",
+                    "expected_revision": 0,
+                    "connection_id": conn_r2,
+                    "connection_revision": 2,
+                },
+                cat_trusted,
+            )
+            self.assertEqual(en_r2["revision"], 1)
+            with (
+                patch(
+                    "xnobrain.integrations.managed_mcp.reconnect_profile_mcp",
+                    return_value="reconnected",
+                ),
+                patch.object(extension_engine, "mcp_status", return_value=[]),
+            ):
+                with self.assertRaises(ServiceError) as changed:
+                    self.ext_service.reconnect_plugin_mcp(
+                        "research",
+                        cat_trusted,
+                        {
+                            "catalog_id": "notion",
+                            "connection_id": conn_r3,
+                            "connection_revision": 3,
+                        },
+                    )
+                self.assertEqual(changed.exception.code, "runtime_binding_conflict")
+                self.ext_service.apply_integration_operation(
+                    "research",
+                    {
+                        "op_id": "op-cat-r3:research",
+                        "kind": "catalog_mcp",
+                        "target_id": "notion",
+                        "action": "enable",
+                        "expected_revision": 1,
+                        "connection_id": conn_r3,
+                        "connection_revision": 3,
+                        "expected_connection_id": conn_r2,
+                        "expected_connection_revision": 2,
+                    },
+                    cat_trusted,
+                )
+                config = extension_policy.read_config(self.profile)
+                applied = config[extension_policy.MANAGED_MCP_KEY]["xnobrain-notion"]
+                self.assertEqual(applied["xnobrain_connection_id"], conn_r3)
+                self.assertTrue(applied["url"].endswith("/" + conn_r3))
+        after_reconnect = extension_policy.load_state(self.profile)["mcp"]["notion"]
+        self.assertEqual(after_reconnect["revision"], 2)
+        self.assertEqual(after_reconnect["connection_id"], conn_r3)
+        self.assertEqual(after_reconnect["connection_revision"], 3)
+
+        # Offline-style stale remove (expected_revision -1 or stale revision 2 with r2 binding) fails 409!
+        with self.assertRaises(ServiceError) as cat_stale_bind:
+            self.ext_service.apply_integration_operation(
+                "research",
+                {
+                    "op_id": "op-cat-rm-r2:research",
+                    "kind": "catalog_mcp",
+                    "target_id": "notion",
+                    "action": "remove",
+                    "expected_revision": 2,
+                    "expected_connection_id": conn_r2,
+                    "expected_connection_revision": 2,
+                },
+                cat_trusted,
+            )
+        self.assertEqual(cat_stale_bind.exception.status, 409)
+        self.assertEqual(cat_stale_bind.exception.code, "runtime_binding_conflict")
+        self.assertEqual(
+            extension_policy.load_state(self.profile)["mcp"]["notion"]["connection_id"],
+            conn_r3,
+        )
+
+    def test_explicit_disable_fences_a_delayed_enable_even_if_already_off(self):
+        state = extension_policy.load_state(self.profile)
+        state["plugins"]["reports"] = {"revision": 7}
+        state["mcp"]["reports-mcp"] = {
+            "revision": 7,
+            "server_name": "xnobrain-reports-mcp",
+            "state": "disabled",
+            "enabled": False,
+        }
+        extension_policy.save_state(self.profile, state)
+        for kind, target in (("plugin", "reports"), ("catalog_mcp", "reports-mcp")):
+            request = {
+                "kind": kind,
+                "target_id": target,
+                "action": "disable",
+                "op_id": "disable-" + target,
+                "expected_revision": 7,
+            }
+            self.assertEqual(self._apply(request)["revision"], 8)
+            self.assertEqual(self._apply(request)["revision"], 8)
+            with self.assertRaises(ServiceError) as stale:
+                self._apply({**request, "op_id": "delayed-" + target, "action": "enable"})
+            self.assertEqual(stale.exception.code, "runtime_revision_conflict")
+
+    def _custom_request(self, action="create", revision=0, **kwargs):
+        request = {
+            "op_id": f"binding-{action}-{revision}",
+            "kind": "custom_mcp",
+            "target_id": "reports",
+            "action": action,
+            "expected_revision": revision,
+            "custom_mcp_binding_version": 1,
+        }
+        if action == "create":
+            request["server"] = {
+                "url": "https://reports.example.com/mcp",
+                "xnobrain_connection_id": "11111111-2222-3333-4444-555555555555",
+                "xnobrain_connection_revision": 4,
+            }
+        return {**request, **kwargs}
+
+    def _apply(self, request):
+        return self.ext_service.apply_integration_operation("research", request, self.trusted)
+
+    def test_custom_pins_validate_before_mutation_and_disable_is_always_available(self):
+        create = self._custom_request()
+        server = create["server"]
+        cid = server["xnobrain_connection_id"]
+        for invalid in (
+            {**server, "xnobrain_connection_revision": None},
+            {**server, "xnobrain_connection_revision": True},
+            {**server, "xnobrain_connection_id": None},
+        ):
+            with self.assertRaises(ServiceError) as rejected:
+                self._apply(self._custom_request(server=invalid))
+            self.assertEqual(rejected.exception.status, 422)
+        self.assertEqual(self.ext_service._load_integration_ops(self.profile), [])
+        self.assertEqual(self._apply(create)["revision"], 1)
+        with (
+            patch.object(extension_engine, "plugin_inventory", return_value=[]),
+            patch.object(extension_engine, "mcp_status", return_value=[]),
+        ):
+            inventory = self.ext_service.list_plugins("research", self.trusted)
+        self.assertEqual(inventory["custom_mcp_binding_version"], 1)
+        self.assertEqual(inventory["binding_cas_version"], 1)
+        row = inventory["custom_mcp_servers"][0]
+        self.assertEqual((row["connection_id"], row["connection_revision"]), (cid, 4))
+        stale = {"expected_connection_id": cid, "expected_connection_revision": 3}
+        self.assertEqual(self._apply(self._custom_request("disable", 1, **stale))["revision"], 2)
+        before = extension_policy.load_state(self.profile)
+        for action in ("enable", "detach", "remove"):
+            for pins in (
+                stale,
+                {},
+                {"expected_connection_id": ""},
+                {"expected_connection_id": cid},
+            ):
+                with self.assertRaises(ServiceError) as rejected:
+                    self._apply(self._custom_request(action, 2, **pins))
+                self.assertEqual(rejected.exception.code, "runtime_binding_conflict")
+        self.assertEqual(extension_policy.load_state(self.profile), before)
+        self.assertEqual(len(self.ext_service._load_integration_ops(self.profile)), 2)
+        pins = {"expected_connection_id": cid, "expected_connection_revision": 4}
+        for index, action in enumerate(("enable", "detach", "remove"), start=2):
+            request = self._custom_request(action, index, **pins)
+            result = self._apply(request)
+            self.assertEqual(result["revision"], index + 1)
+            self.assertEqual(self._apply(request), result)
+            state = extension_policy.load_state(self.profile)
+            self.assertEqual(
+                state["custom_mcp_connection_revisions"].get("reports"),
+                None if action == "remove" else 4,
+            )
+        self.assertNotIn(
+            "reports", extension_policy.read_config(self.profile).get("mcp_servers", {})
+        )
+
+    def test_custom_legacy_unversioned_does_not_match_positive_pin(self):
+        create = self._custom_request()
+        del create["custom_mcp_binding_version"]
+        del create["server"]["xnobrain_connection_revision"]
+        self._apply(create)
+        cid = create["server"]["xnobrain_connection_id"]
+        with self.assertRaises(ServiceError) as mismatch:
+            self._apply(
+                self._custom_request(
+                    "remove", 1, expected_connection_id=cid, expected_connection_revision=1
+                )
+            )
+        self.assertEqual(mismatch.exception.code, "runtime_binding_conflict")
+        self.assertEqual(self._apply(self._custom_request("disable", 1))["revision"], 2)
+
+    def test_custom_explicit_empty_requires_proven_unbound_server(self):
+        self._apply(self._custom_request(server={"url": "https://reports.example.com/mcp"}))
+        self._apply(self._custom_request("disable", 1))
+        self._apply(self._custom_request("enable", 2, expected_connection_id=""))
+        self._apply(self._custom_request("remove", 3, expected_connection_id=""))
+        with self.assertRaises(ServiceError) as absent:
+            self._apply(self._custom_request("detach", -1, expected_connection_id=""))
+        self.assertEqual(absent.exception.code, "runtime_binding_conflict")
+
+    def test_custom_crash_after_config_without_pin_retains_pending_on_restart(self):
+        create = self._custom_request()
+        with patch.object(extension_policy, "save_state", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self._apply(create)
+        self.assertIn("reports", extension_policy.read_config(self.profile)["mcp_servers"])
+        self.ext_service = ExtensionsService(self.repository, self.agents)
+        with patch.object(self.agents, "mutate_mcp") as mutate:
+            for attempt in (
+                lambda: self.ext_service.get_integration_operation(
+                    "research", create["op_id"], self.trusted
+                ),
+                lambda: self._apply(create),
+            ):
+                with self.assertRaises(ServiceError) as pending:
+                    attempt()
+                self.assertEqual(pending.exception.code, "integration_operation_pending")
+            mutate.assert_not_called()
+        self.assertEqual(
+            self.ext_service._load_integration_ops(self.profile)[0]["state"], "applying"
+        )
+
+    def test_custom_receipt_recovery_requires_exact_pin_and_config(self):
+        create = self._custom_request()
+        original = self.ext_service._save_integration_ops
+
+        def fail_receipt(profile, entries):
+            if entries[-1]["state"] == "done":
+                raise OSError("interrupted")
+            original(profile, entries)
+
+        with patch.object(self.ext_service, "_save_integration_ops", side_effect=fail_receipt):
+            with self.assertRaises(OSError):
+                self._apply(create)
+        state = extension_policy.load_state(self.profile)
+        state["custom_mcp_connection_revisions"]["reports"] = 5
+        extension_policy.save_state(self.profile, state)
+        self.ext_service = ExtensionsService(self.repository, self.agents)
+        with self.assertRaises(ServiceError) as pending:
+            self._apply(create)
+        self.assertEqual(pending.exception.code, "integration_operation_pending")
+        state["custom_mcp_connection_revisions"]["reports"] = 4
+        extension_policy.save_state(self.profile, state)
+
+        def update_url(url):
+            extension_policy.update_config(
+                self.profile,
+                lambda cfg: cfg["mcp_servers"]["reports"].update(url=url),
+                preserve_mcp=False,
+                normalize_router=False,
+            )
+
+        update_url("https://changed.example.com/mcp")
+        with self.assertRaises(ServiceError):
+            self._apply(create)
+        update_url(create["server"]["url"])
+        with patch.object(self.agents, "mutate_mcp") as mutate:
+            self.assertEqual(self._apply(create)["revision"], 1)
+            mutate.assert_not_called()
+        self.assertEqual(len(self.ext_service._load_integration_ops(self.profile)), 1)
+
+    def test_catalog_monotonic_replay_recipe_change_and_marker_recovery(self):
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = SimpleNamespace(subject="user-1", tenant_id="tenant-1", catalog_recipe=recipe)
+        cid = "11111111-2222-3333-4444-555555555555"
+        body = {
+            "catalog_id": "notion",
+            "recipe_revision": 1,
+            "connection_id": cid,
+            "connection_revision": 5,
+        }
+
+        def install(**kwargs):
+            return self.ext_service.install_catalog("research", {**body, **kwargs}, trusted)
+
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            original = install()
+            state = extension_policy.load_state(self.profile)
+            config = (self.profile / "config.yaml").read_bytes()
+            self.assertEqual(install(), original)
+            for revision, status in [
+                (None, 409),
+                (4, 409),
+                (0, 422),
+                (True, 422),
+                (1.2, 422),
+                ("5", 422),
+            ]:
+                with self.assertRaises(ServiceError) as rejected:
+                    install(connection_revision=revision)
+                self.assertEqual(rejected.exception.status, status)
+            for revision in (None, 4):
+                with self.assertRaises(ServiceError) as rejected:
+                    self.ext_service.apply_integration_operation(
+                        "research",
+                        {
+                            "kind": "catalog_mcp",
+                            "action": "enable",
+                            "target_id": "notion",
+                            "expected_revision": 1,
+                            "op_id": "stale",
+                            "connection_id": cid,
+                            "connection_revision": revision,
+                        },
+                        trusted,
+                    )
+                self.assertEqual(rejected.exception.code, "runtime_binding_conflict")
+            self.assertEqual(self.ext_service._load_integration_ops(self.profile), [])
+            self.assertEqual(extension_policy.load_state(self.profile), state)
+            self.assertEqual((self.profile / "config.yaml").read_bytes(), config)
+            recipe["recipe_revision"] = 2
+            self.assertEqual(install(recipe_revision=2)["revision"], 2)
+            with patch.object(self.ext_service, "_save", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    install(recipe_revision=2, connection_revision=6)
+            marker = extension_policy.state_root(self.profile) / "mcp-recovery.json"
+            intent = marker.read_bytes()
+            self.ext_service._recover_mcp_mirror(self.profile)
+            self.assertEqual(install(recipe_revision=2, connection_revision=6)["revision"], 3)
+            self.assertEqual(install(recipe_revision=2, connection_revision=7)["revision"], 4)
+            marker.write_bytes(intent)
+            self.ext_service._recover_mcp_mirror(self.profile)
+            after = extension_policy.load_state(self.profile)["mcp"]["notion"]
+            self.assertEqual((after["revision"], after["connection_revision"]), (4, 7))
+
+    def test_catalog_install_noop_tolerates_legacy_record_without_revision(self):
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = SimpleNamespace(subject="user-1", tenant_id="tenant-1", catalog_recipe=recipe)
+        cid = "11111111-2222-3333-4444-555555555555"
+        body = {"catalog_id": "notion", "recipe_revision": 1, "connection_id": cid}
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            self.ext_service.install_catalog("research", body, trusted)
+            state = extension_policy.load_state(self.profile)
+            state["mcp"]["notion"].pop("revision", None)
+            extension_policy.save_state(self.profile, state)
+            replay = self.ext_service.install_catalog("research", body, trusted)
+            self.assertEqual(replay["revision"], 1)
+            self.assertTrue(replay["configured"])
+
+    def test_custom_disable_receipt_recovery_tolerates_malformed_pin(self):
+        self._apply(self._custom_request())
+        state = extension_policy.load_state(self.profile)
+        state["custom_mcp_connection_revisions"]["reports"] = "corrupt"
+        extension_policy.save_state(self.profile, state)
+
+        original = self.ext_service._save_integration_ops
+
+        def fail_receipt(profile, entries):
+            if entries[-1]["state"] == "done":
+                raise OSError("interrupted")
+            original(profile, entries)
+
+        disable_req = self._custom_request("disable", 1)
+        with patch.object(self.ext_service, "_save_integration_ops", side_effect=fail_receipt):
+            with self.assertRaises(OSError):
+                self._apply(disable_req)
+        self.ext_service = ExtensionsService(self.repository, self.agents)
+        got = self.ext_service.get_integration_operation(
+            "research", disable_req["op_id"], self.trusted
+        )
+        self.assertEqual((got["outcome"], got["revision"]), ("applied", 2))
+        self.assertEqual(self._apply(disable_req), got)
+
+    def test_catalog_recovery_handles_legacy_record_without_revision(self):
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = SimpleNamespace(subject="user-1", tenant_id="tenant-1", catalog_recipe=recipe)
+        old_cid = "11111111-2222-3333-4444-555555555555"
+        new_cid = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            self.ext_service.install_catalog(
+                "research",
+                {"catalog_id": "notion", "recipe_revision": 1, "connection_id": old_cid},
+                trusted,
+            )
+            state = extension_policy.load_state(self.profile)
+            state["mcp"]["notion"].pop("revision", None)
+            extension_policy.save_state(self.profile, state)
+            with patch.object(self.ext_service, "_save", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    self.ext_service.install_catalog(
+                        "research",
+                        {
+                            "catalog_id": "notion",
+                            "recipe_revision": 1,
+                            "connection_id": new_cid,
+                            "connection_revision": 1,
+                            "expected_revision": 1,
+                            "expected_connection_id": old_cid,
+                        },
+                        trusted,
+                    )
+            self.ext_service._recover_mcp_mirror(self.profile)
+            recovered = extension_policy.load_state(self.profile)["mcp"]["notion"]
+            self.assertEqual(
+                (
+                    recovered["revision"],
+                    recovered["connection_id"],
+                    recovered["connection_revision"],
+                ),
+                (2, new_cid, 1),
+            )
+
+    def test_list_plugins_degrades_corrupt_custom_binding_and_reads_legacy_catalog_id(self):
+        self._apply(self._custom_request())
+        state = extension_policy.load_state(self.profile)
+        state["custom_mcp_connection_revisions"]["reports"] = None
+        extension_policy.save_state(self.profile, state)
+
+        recipe = {
+            "id": "notion",
+            "recipe_revision": 1,
+            "installability": "installable",
+            "mcp": {"transport": "http", "endpoint_mode": "static", "auth": {"kind": "oauth"}},
+        }
+        trusted = TrustedRequestContext(
+            subject=self.trusted.subject,
+            tenant_id=self.trusted.tenant_id,
+            organization_id=self.trusted.organization_id,
+            channel_manage_agent_id=self.trusted.channel_manage_agent_id,
+            catalog_recipe=recipe,
+        )
+        legacy_cid = "11111111-2222-3333-4444-555555555555"
+        with patch.dict(os.environ, {"RUNTIME_CONTROL_URL": "https://control.example.com"}):
+            self.ext_service.install_catalog(
+                "research",
+                {"catalog_id": "notion", "recipe_revision": 1, "connection_id": legacy_cid},
+                trusted,
+            )
+        state = extension_policy.load_state(self.profile)
+        state["mcp"]["notion"].pop("connection_id", None)
+        extension_policy.save_state(self.profile, state)
+
+        listing = self.ext_service.list_plugins("research", self.trusted)
+        custom_rows = {row["name"]: row for row in listing["custom_mcp_servers"]}
+        self.assertTrue(custom_rows["reports"]["binding_invalid"])
+        self.assertIsNone(custom_rows["reports"]["connection_id"])
+        mcp_rows = {row["catalog_id"]: row for row in listing["mcp_servers"]}
+        self.assertEqual(mcp_rows["notion"]["connection_id"], legacy_cid)
+        # Disabling the corrupted custom server still works even with invalid pin.
+        disabled = self._apply(self._custom_request("disable", 1))
+        self.assertEqual((disabled["outcome"], disabled["revision"]), ("applied", 2))
+
+    def test_custom_disable_fences_already_disabled_server(self):
+        self._apply(self._custom_request(server={"url": "https://reports.example.com/mcp"}))
+        self.assertEqual(self._apply(self._custom_request("disable", 1))["revision"], 2)
+        fenced = self._apply(self._custom_request("disable", 2))
+        self.assertEqual((fenced["outcome"], fenced["revision"]), ("applied", 3))
+        with self.assertRaises(ServiceError) as stale:
+            self._apply(self._custom_request("enable", 2, expected_connection_id=""))
+        self.assertEqual(stale.exception.code, "runtime_revision_conflict")
 
 
 if __name__ == "__main__":

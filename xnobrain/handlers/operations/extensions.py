@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable
 
+from pydantic import ValidationError
+
+from ...models.extensions import PluginMcpReconnect
+from ...services.base import ServiceError
 from ...trusted_context import from_request
 
 Operation = tuple[Callable[[], Any], str, int]
@@ -73,9 +77,7 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             200,
         ),
         "extensions_plugin_mcp_reconnect": (
-            lambda: service.reconnect_plugin_mcp(
-                path["agent_id"], context(), dict(request.query_params)
-            ),
+            lambda: _reconnect_plugin_mcp(),
             "plugin MCP reconnect requested",
             200,
         ),
@@ -206,7 +208,32 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
     async def in_worker_thread(operation: Callable[[], Any]) -> Any:
         return await asyncio.to_thread(operation)
 
-    return {
-        name: (lambda operation=operation: in_worker_thread(operation), message, status)
-        for name, (operation, message, status) in entries.items()
-    }
+    async def _reconnect_plugin_mcp() -> Any:
+        params: dict[str, Any] = dict(request.query_params)
+        raw = await request.body()
+        if raw and raw.strip():
+            try:
+                parsed = PluginMcpReconnect.model_validate_json(raw)
+            except (ValidationError, ValueError) as error:
+                raise ServiceError(
+                    "Extension input is invalid", status=422, code="invalid_request"
+                ) from error
+            params.update(parsed.model_dump(exclude_unset=True))
+        return await asyncio.to_thread(
+            service.reconnect_plugin_mcp,
+            path["agent_id"],
+            context(),
+            params,
+        )
+
+    wrapped: dict[str, Operation] = {}
+    for name, (operation, message, status) in entries.items():
+        if name == "extensions_plugin_mcp_reconnect":
+            wrapped[name] = (operation, message, status)
+        else:
+            wrapped[name] = (
+                lambda operation=operation: in_worker_thread(operation),
+                message,
+                status,
+            )
+    return wrapped
