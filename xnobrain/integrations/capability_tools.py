@@ -19,7 +19,13 @@ from ..services.base import ServiceError
 from ..services.skill_files import skill_path
 from ..services.storage_budget import require_storage_growth
 from .brain_skill_approval import PLACEHOLDER_NAME
-from .capability_sources import mcp_readme, resolve_mcp, resolve_skill, search_sources
+from .capability_sources import (
+    mcp_readme,
+    resolve_mcp,
+    resolve_mcp_spec,
+    resolve_skill,
+    search_sources,
+)
 
 TOOL_NAME = "xnobrain_capability"
 MAX_LIST = 16
@@ -379,13 +385,28 @@ def execute(req, platform, trusted, approve, active):
         return {"untrusted_candidates": search_sources(req.kind, req.query)}
     if req.action == "inspect":
         if req.kind == "mcp":
-            source = resolve_mcp(req.source)
-            return {
-                "source": source,
-                "transport": "stdio",
-                "sandboxed": False,
-                "untrusted_readme": mcp_readme(source),
-            }
+            try:
+                source = resolve_mcp(req.source)
+                return {
+                    "source": source,
+                    "transport": "stdio",
+                    "sandboxed": False,
+                    "untrusted_readme": mcp_readme(source),
+                }
+            except ValueError:
+                spec = resolve_mcp_spec(req.source)
+                resolved = spec["package"] or spec["url"]
+                return {
+                    "source": resolved,
+                    "transport": spec["transport"],
+                    "sandboxed": False,
+                    "detected_from": spec["detected_from"],
+                    **({"suggested_args": spec["args"]} if spec["args"] else {}),
+                    **({"suggested_env": spec["env"]} if spec["env"] else {}),
+                    **(
+                        {"untrusted_readme": mcp_readme(spec["package"])} if spec["package"] else {}
+                    ),
+                }
         source, content = resolve_skill(req.source)
         name, description, _ = _skill_document(content)
         return {"source": source, "name": name, "untrusted_description": description}

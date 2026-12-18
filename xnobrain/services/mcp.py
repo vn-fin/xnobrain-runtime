@@ -236,8 +236,14 @@ class MCPService:
 
     @staticmethod
     def _derive_package_server_name(package: str, existing: Mapping[str, Any]) -> str:
-        """Derive a readable lowercase server name from a pinned npm or GitHub package."""
-        if package.startswith("github:"):
+        """Derive a readable lowercase server name from a pinned npm, GitHub, or URL target."""
+        if package.startswith("https://"):
+            from urllib.parse import urlsplit
+
+            host = (urlsplit(package).hostname or "").lower()
+            parts = [p for p in host.split(".") if p not in {"www", "mcp", "api", "server"}]
+            raw = "-".join(parts[:-1] if len(parts) > 1 else parts) or "mcp"
+        elif package.startswith("github:"):
             raw = package.removeprefix("github:").partition("#")[0].rsplit("/", 1)[-1]
         else:
             spec = package.rsplit("@", 1)[0]
@@ -264,6 +270,85 @@ class MCPService:
             candidate = f"{base[: 64 - len(suffix)]}{suffix}"
             index += 1
         return candidate
+
+    def resolve_package(
+        self, agent_id: str, body: Mapping[str, Any], trusted: Any = None
+    ) -> dict[str, Any]:
+        """Resolve an npm or GitHub MCP source into a preview spec without mutating config."""
+        from ..feature_flags import FEATURE_AGENT_EXTENSIONS, enabled
+        from ..integrations import capability_sources, capability_tools
+
+        if not enabled(FEATURE_AGENT_EXTENSIONS) or str(
+            getattr(trusted, "organization_id", "") or ""
+        ):
+            raise ServiceError(
+                "MCP package installation is only available in personal workspaces",
+                status=403,
+                code="capability_unavailable",
+            )
+        self._require_organization_grant(agent_id, trusted)
+        if self.agents._agent_name(agent_id) != agent_id:
+            raise ServiceError("Agent not found", status=404, code="agent_not_found")
+
+        source = str(body.get("source") or "").strip()
+        if not source:
+            raise ServiceError("MCP package source is required", status=422, code="invalid_source")
+        raw_args = body.get("args") or []
+        if not isinstance(raw_args, list):
+            raise ServiceError("Invalid MCP arguments", status=422, code="invalid_mcp_args")
+        user_args = [str(item) for item in raw_args]
+        capability_tools._validate_mcp_extras(
+            capability_tools.CapabilityRequest(
+                action="install", kind="mcp", name="check", source=source, args=user_args
+            )
+        )
+
+        try:
+            spec = capability_sources.resolve_mcp_spec(source)
+        except ValueError as exc:
+            raise ServiceError(str(exc), status=422, code="invalid_or_unavailable_source") from exc
+
+        if spec["transport"] == "stdio" and not shutil.which("npx"):
+            raise ServiceError("npx is unavailable", status=409, code="npx_unavailable")
+
+        merged_args = [*spec.get("args", []), *user_args]
+        if len(merged_args) > 16:
+            raise ServiceError("Too many MCP arguments", status=422, code="invalid_mcp_args")
+
+        profile = self.profile_path(agent_id)
+        existing_servers = read_config(profile).get("mcp_servers") or {}
+        explicit_name = str(body.get("name") or "").strip()
+        if explicit_name:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", explicit_name):
+                raise ServiceError("Invalid server name", status=422, code="invalid_server_name")
+            if explicit_name in existing_servers:
+                raise ServiceError(
+                    "MCP server already exists", status=409, code="mcp_server_exists"
+                )
+            name = explicit_name
+        else:
+            basis = spec["package"] or (
+                f"github:{spec['repository'].removeprefix('https://github.com/')}"
+                if spec.get("repository")
+                else spec["url"]
+            )
+            name = self._derive_package_server_name(basis, existing_servers)
+
+        return {
+            "source": source,
+            "transport": spec["transport"],
+            "name": name,
+            "package": spec["package"],
+            "url": spec["url"],
+            "header": spec["header"],
+            "args": merged_args,
+            "env": spec["env"],
+            "detected_from": spec["detected_from"],
+            "title": spec["title"],
+            "description": spec["description"],
+            "repository": spec["repository"],
+            "commit": spec["commit"],
+        }
 
     def install_package(
         self, agent_id: str, body: Mapping[str, Any], trusted: Any = None

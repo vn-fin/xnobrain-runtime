@@ -586,6 +586,139 @@ class BrainCapabilityApprovalTests(BrainCapabilityMCPTests):
             self.assertEqual(bad_src.exception.code, "invalid_or_unavailable_source")
             self.assertIn("@scope/pkg", str(bad_src.exception))
 
+    def test_resolve_mcp_spec_server_json_readme_and_git_info_refs(self):
+        sha = "c" * 40
+        pkt = f"001e# service=git-upload-pack\n0000015b{sha} HEAD\x00multi_ack\n0000"
+        with patch.object(capability_sources, "_read", return_value=pkt):
+            self.assertEqual(capability_sources._commit("org/repo", "HEAD"), sha)
+
+        server_json = json.dumps(
+            {
+                "title": "Demo MCP",
+                "description": "Demo server",
+                "packages": [
+                    {
+                        "registryType": "npm",
+                        "identifier": "@demo/mcp",
+                        "version": "1.2.3",
+                        "transport": {"type": "stdio"},
+                        "environmentVariables": [
+                            {"name": "DEMO_API_KEY"},
+                            {"name": "PATH"},
+                            {"name": "NODE_OPTIONS"},
+                        ],
+                    }
+                ],
+            }
+        )
+
+        def read_server_json(url, **_opts):
+            if url.endswith("/server.json"):
+                return server_json
+            raise ValueError("HTTP 404")
+
+        with (
+            patch.object(capability_sources, "_commit", return_value=sha),
+            patch.object(capability_sources, "_read", side_effect=read_server_json),
+            patch.object(
+                capability_sources,
+                "_npm_package",
+                return_value={"name": "@demo/mcp", "version": "1.2.3", "bin": "cli.js"},
+            ),
+        ):
+            spec = capability_sources.resolve_mcp_spec("https://github.com/org/repo")
+        self.assertEqual(spec["transport"], "stdio")
+        self.assertEqual(spec["package"], "@demo/mcp@1.2.3")
+        self.assertEqual(spec["env"], ["DEMO_API_KEY"])
+        self.assertEqual(spec["detected_from"], "github_server_json")
+
+        readme = (
+            'Setup:\n```jsonc\n{\n  // comment\n  "mcpServers": {\n'
+            '    "notion": {\n'
+            '      "command": "npx",\n'
+            '      "args": ["-y", "@notionhq/notion-mcp-server", "--read-only", "<YOUR_DIR>"],\n'
+            '      "env": {"NOTION_TOKEN": "secret-placeholder", "LD_PRELOAD": "bad"},\n'
+            "    }\n  }\n}\n```\n"
+        )
+
+        def read_readme(url, **_opts):
+            if url.endswith("/README.md"):
+                return readme
+            raise ValueError("HTTP 404")
+
+        with (
+            patch.object(capability_sources, "_commit", return_value=sha),
+            patch.object(capability_sources, "_read", side_effect=read_readme),
+            patch.object(
+                capability_sources,
+                "_npm_package",
+                return_value={
+                    "name": "@notionhq/notion-mcp-server",
+                    "version": "2.6.2",
+                    "bin": "bin/cli.mjs",
+                },
+            ),
+        ):
+            spec = capability_sources.resolve_mcp_spec(
+                "https://github.com/makenotion/notion-mcp-server"
+            )
+        self.assertEqual(spec["transport"], "stdio")
+        self.assertEqual(spec["package"], "@notionhq/notion-mcp-server@2.6.2")
+        self.assertEqual(spec["args"], ["--read-only"])
+        self.assertEqual(spec["env"], ["NOTION_TOKEN"])
+        self.assertEqual(spec["detected_from"], "github_readme")
+
+        remote_server_json = json.dumps(
+            {
+                "title": "GitHub",
+                "packages": [{"registryType": "oci", "identifier": "ghcr.io/github/mcp"}],
+                "remotes": [
+                    {
+                        "type": "streamable-http",
+                        "url": "https://api.githubcopilot.com/mcp/",
+                        "headers": [{"name": "Authorization"}],
+                    }
+                ],
+            }
+        )
+        with (
+            patch.object(capability_sources, "_commit", return_value=sha),
+            patch.object(
+                capability_sources,
+                "_read",
+                side_effect=lambda url, **_o: (
+                    remote_server_json
+                    if url.endswith("/server.json")
+                    else (_ for _ in ()).throw(ValueError("404"))
+                ),
+            ),
+        ):
+            remote_spec = capability_sources.resolve_mcp_spec(
+                "https://github.com/github/github-mcp-server"
+            )
+        self.assertEqual(remote_spec["transport"], "http")
+        self.assertEqual(remote_spec["url"], "https://api.githubcopilot.com/mcp/")
+        self.assertEqual(remote_spec["header"], "Authorization")
+
+        with (
+            patch("xnobrain.feature_flags.enabled", return_value=True),
+            patch("xnobrain.services.mcp.shutil.which", return_value="/usr/bin/npx"),
+            patch.object(
+                capability_sources,
+                "resolve_mcp_spec",
+                return_value={**spec, "source": "https://github.com/makenotion/notion-mcp-server"},
+            ),
+        ):
+            resolved = self.service.resolve_package(
+                "brain",
+                {"source": "https://github.com/makenotion/notion-mcp-server", "args": ["--extra"]},
+                self.trusted,
+            )
+        self.assertEqual(resolved["name"], "notion")
+        self.assertEqual(resolved["package"], "@notionhq/notion-mcp-server@2.6.2")
+        self.assertEqual(resolved["args"], ["--read-only", "--extra"])
+        self.assertEqual(resolved["env"], ["NOTION_TOKEN"])
+
 
 if __name__ == "__main__":
     unittest.main()

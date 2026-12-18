@@ -1,13 +1,16 @@
 """Read public package metadata and single-file skills without running repository code."""
 
+import ipaddress
 import json
 import re
 from time import monotonic
-from urllib.parse import quote, urlencode
+from typing import Any
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
 _GITHUB = "https://api.github.com"
+_RAW_GITHUB = "https://raw.githubusercontent.com"
 _NPM = "https://registry.npmjs.org"
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}"
 _PART = r"[A-Za-z0-9_.-]{1,128}"
@@ -17,13 +20,47 @@ _VERSION = rf"{_VERSION}\.{_VERSION}\.{_VERSION}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z
 _SHA = r"[0-9a-f]{40}"
 _LIMIT = 8
 README_LIMIT = 6000
+_SAFE_NPX_FLAGS = {"-y", "--yes", "-q", "--quiet", "--ignore-scripts", "--no-install"}
+_SHELL_META = re.compile(r"[;&|`<>]|\$\(|[\x00-\x1f\x7f]")
+_PLACEHOLDER_ARG = re.compile(r"<[^>]+>|\{[^}]+\}|\$\{|/path/to/|YOUR_", re.IGNORECASE)
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+_FORBIDDEN_ENV = {
+    "PATH", "HOME", "SHELL", "USER", "LOGNAME", "PWD", "OLDPWD", "IFS", "ENV", "BASH_ENV",
+    "TMPDIR", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+}  # fmt: skip
+_FORBIDDEN_ENV_PREFIXES = (
+    "LD_",
+    "DYLD_",
+    "NPM_CONFIG_",
+    "NODE_",
+    "XNOBRAIN_",
+    "RUNTIME_",
+    "HERMES_",
+)
 
 
-def _read(url: str, *, accept: str = "application/json", limit: int = 1024 * 1024) -> str:
+def safe_env_name(name: str) -> bool:
+    """True when an env var name is safe to expose for MCP configuration."""
+    if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
+        return False
+    upper = name.upper()
+    return upper not in _FORBIDDEN_ENV and not any(
+        upper.startswith(prefix) for prefix in _FORBIDDEN_ENV_PREFIXES
+    )
+
+
+def _read(
+    url: str,
+    *,
+    accept: str = "application/json",
+    limit: int = 1024 * 1024,
+    method: str = "GET",
+) -> str:
     # Use a one-shot transport to avoid credentials, cookies, URL logging and redirects.
     deadline = monotonic() + 10
     request = httpx.Request(
-        "GET",
+        method,
         url,
         headers={"Accept": accept, "Accept-Encoding": "identity", "User-Agent": "XNOBrain"},
         extensions={"timeout": httpx.Timeout(5).as_dict()},
@@ -33,7 +70,14 @@ def _read(url: str, *, accept: str = "application/json", limit: int = 1024 * 102
             response = transport.handle_request(request)
             try:
                 if response.status_code != 200:
+                    if response.status_code == 403 and url.startswith(_GITHUB):
+                        raise ValueError(
+                            "GitHub API rate limit reached (HTTP 403). "
+                            "Try again later or install the npm package directly."
+                        )
                     raise ValueError(f"Public source returned HTTP {response.status_code}.")
+                if method == "HEAD":
+                    return ""
                 data = bytearray()
                 for chunk in response.iter_raw():
                     if monotonic() > deadline or len(data) + len(chunk) > limit:
@@ -86,9 +130,35 @@ def _repository(source: str) -> tuple[str, str, str]:
     return repo, ref, path
 
 
+def _git_info_refs_sha(repo: str, ref: str) -> str | None:
+    """Resolve HEAD or a branch/tag via Git smart HTTP without consuming GitHub REST quota."""
+    try:
+        body = _read(
+            f"https://github.com/{repo}.git/info/refs?service=git-upload-pack",
+            accept="*/*",
+            limit=512 * 1024,
+        )
+    except ValueError:
+        return None
+    if ref == "HEAD":
+        match = re.search(rf"(?:^|\n)(?:0000)?[0-9a-f]{{4}}({_SHA}) HEAD(?:\x00|\n)", body)
+        return match.group(1) if match else None
+    escaped = re.escape(ref)
+    for prefix in ("refs/heads/", "refs/tags/"):
+        match = re.search(
+            rf"(?:^|\n)(?:0000)?[0-9a-f]{{4}}({_SHA}) {prefix}{escaped}(?:\x00|\n)", body
+        )
+        if match:
+            return match.group(1)
+    return None
+
+
 def _commit(repo: str, ref: str) -> str:
     if re.fullmatch(_SHA, ref):
         return ref
+    sha = _git_info_refs_sha(repo, ref)
+    if sha and re.fullmatch(_SHA, sha):
+        return sha
     sha = _read(
         f"{_GITHUB}/repos/{repo}/commits/{ref}", accept="application/vnd.github.sha"
     ).strip()
@@ -221,6 +291,29 @@ def pinned_mcp_package(value: str) -> bool:
     return bool(re.fullmatch(rf"{_PACKAGE}@{_VERSION}|github:{_REPO}#{_SHA}", value))
 
 
+def _github_raw(repo: str, sha: str, path: str, *, limit: int = 1024 * 1024) -> str:
+    return _read(f"{_RAW_GITHUB}/{repo}/{sha}/{path}", accept="text/plain", limit=limit)
+
+
+def _github_file_exists(repo: str, sha: str, path: str) -> bool:
+    try:
+        _read(f"{_RAW_GITHUB}/{repo}/{sha}/{path}", accept="*/*", method="HEAD")
+        return True
+    except ValueError:
+        return False
+
+
+def _repo_matches_npm(repo: str, published: dict[str, Any]) -> bool:
+    repository = published.get("repository")
+    if isinstance(repository, dict):
+        repository = repository.get("url")
+    return (
+        isinstance(repository, str)
+        and repository.removeprefix("git+").removesuffix(".git").rstrip("/").lower()
+        == f"https://github.com/{repo}".lower()
+    )
+
+
 def resolve_mcp(source: str) -> str:
     """Pin one executable npm package or repository root."""
     if not isinstance(source, str) or len(source) > 512:
@@ -234,8 +327,7 @@ def resolve_mcp(source: str) -> str:
     if path:
         raise ValueError("Select a repository root.")
     sha = _commit(repo, ref)
-    base = f"{_GITHUB}/repos/{repo}/contents"
-    package = _metadata(f"{base}/package.json?ref={sha}", accept="application/vnd.github.raw+json")
+    package = _metadata(f"{_RAW_GITHUB}/{repo}/{sha}/package.json", accept="text/plain")
     executable = _bin(package)
     name, version = package.get("name"), package.get("version")
     if not isinstance(name, str) or not re.fullmatch(_PACKAGE, name):
@@ -250,23 +342,13 @@ def resolve_mcp(source: str) -> str:
             published = _npm_package(name, version)
         except ValueError:
             published = {}
-        repository = published.get("repository")
-        if isinstance(repository, dict):
-            repository = repository.get("url")
         if (
-            isinstance(repository, str)
-            and repository.removeprefix("git+").removesuffix(".git").lower()
-            == f"https://github.com/{repo}".lower()
+            _repo_matches_npm(repo, published)
             and published.get("gitHead") == sha
             and _bin(published) == executable
         ):
             return f"{name}@{version}"
-    try:
-        entry = _metadata(f"{base}/{executable}?ref={sha}")
-        built = entry.get("type") == "file" and entry.get("path") == executable
-    except ValueError:
-        built = False
-    if not built:
+    if not _github_file_exists(repo, sha, executable):
         hint = f" {name}" if re.fullmatch(_PACKAGE, name) else ""
         raise ValueError(
             "The repository does not contain a built executable. "
@@ -275,16 +357,468 @@ def resolve_mcp(source: str) -> str:
     return f"github:{repo}#{sha}"
 
 
+def _safe_https_url(raw: str) -> str:
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    if not value or len(value) > 512 or _PLACEHOLDER_ARG.search(value):
+        return ""
+    parts = urlsplit(value)
+    if (
+        parts.scheme.lower() != "https"
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        return ""
+    host = parts.hostname.lower().rstrip(".")
+    if host in {"localhost", "0.0.0.0"} or host.endswith((".local", ".internal")):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return ""
+    except ValueError:
+        if "." not in host:
+            return ""
+    return value
+
+
+def _strip_json_comments(text: str) -> str:
+    """Strip // line comments outside strings and trailing commas for README JSONC blocks."""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _pin_npm_verified(name: str, version: str | None = None) -> str:
+    ver = version if version and re.fullmatch(_VERSION, version) else "latest"
+    try:
+        pkg = _npm_package(name, ver)
+    except ValueError:
+        if ver == "latest":
+            raise
+        pkg = _npm_package(name, "latest")
+    return f"{name}@{pkg['version']}"
+
+
+def _collect_safe_env_names(items: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(items, dict):
+        keys = list(items.keys())
+    elif isinstance(items, list):
+        keys = [item.get("name") if isinstance(item, dict) else item for item in items]
+    else:
+        return names
+    for key in keys:
+        if isinstance(key, str) and safe_env_name(key) and key not in names:
+            names.append(key)
+            if len(names) >= 16:
+                break
+    return names
+
+
+def _parse_server_json(repo: str, sha: str, raw: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """Resolve an Official MCP Registry server.json into a verified stdio or remote spec."""
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError):
+        return None, []
+    if not isinstance(doc, dict):
+        return None, []
+    title = str(doc.get("title") or "").strip()[:120]
+    desc = str(doc.get("description") or "").strip()[:200]
+    unsupported: list[str] = []
+
+    packages = doc.get("packages")
+    if isinstance(packages, list):
+        for entry in packages:
+            if not isinstance(entry, dict):
+                continue
+            reg = str(entry.get("registryType") or entry.get("registry_type") or "").lower()
+            transport = entry.get("transport")
+            ttype = (
+                str(transport.get("type") or "").lower()
+                if isinstance(transport, dict)
+                else str(transport or "stdio").lower()
+            )
+            if reg != "npm" or (ttype and ttype != "stdio"):
+                if reg:
+                    unsupported.append(reg)
+                continue
+            ident = str(entry.get("identifier") or entry.get("name") or "").strip()
+            if not re.fullmatch(_PACKAGE, ident):
+                continue
+            ver = str(entry.get("version") or doc.get("version") or "").strip()
+            try:
+                pinned = _pin_npm_verified(ident, ver)
+            except ValueError:
+                continue
+            args: list[str] = []
+            for arg_spec in entry.get("packageArguments") or []:
+                if not isinstance(arg_spec, dict):
+                    continue
+                val = arg_spec.get("value")
+                if (
+                    isinstance(val, str)
+                    and val
+                    and len(val) <= 512
+                    and not _SHELL_META.search(val)
+                    and not _PLACEHOLDER_ARG.search(val)
+                ):
+                    if arg_spec.get("type") == "named" and isinstance(arg_spec.get("name"), str):
+                        flag = arg_spec["name"].strip()
+                        if flag and not _SHELL_META.search(flag) and len(args) + 2 <= 16:
+                            args.extend([flag, val])
+                    elif len(args) < 16:
+                        args.append(val)
+            env_names = _collect_safe_env_names(entry.get("environmentVariables"))
+            return (
+                {
+                    "transport": "stdio",
+                    "package": pinned,
+                    "url": "",
+                    "header": "",
+                    "args": args,
+                    "env": env_names,
+                    "detected_from": "github_server_json",
+                    "title": title,
+                    "description": desc,
+                    "repository": f"https://github.com/{repo}",
+                    "commit": sha,
+                },
+                unsupported,
+            )
+
+    remotes = doc.get("remotes")
+    if isinstance(remotes, list):
+        for remote in remotes:
+            if not isinstance(remote, dict):
+                continue
+            url = _safe_https_url(str(remote.get("url") or ""))
+            if not url:
+                continue
+            header = ""
+            for hdr in remote.get("headers") or []:
+                if isinstance(hdr, dict):
+                    hname = str(hdr.get("name") or "").strip()
+                    if _HEADER_NAME.fullmatch(hname):
+                        header = hname
+                        break
+            return (
+                {
+                    "transport": "http",
+                    "package": "",
+                    "url": url,
+                    "header": header or "Authorization",
+                    "args": [],
+                    "env": [],
+                    "detected_from": "github_server_json",
+                    "title": title,
+                    "description": desc,
+                    "repository": f"https://github.com/{repo}",
+                    "commit": sha,
+                },
+                unsupported,
+            )
+    return None, unsupported
+
+
+def _parse_npx_args(raw_args: Any) -> tuple[str, list[str]] | None:
+    if not isinstance(raw_args, list) or not raw_args:
+        return None
+    tokens = [str(item) for item in raw_args if isinstance(item, str) and item.strip()]
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _SAFE_NPX_FLAGS:
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        break
+    if idx >= len(tokens):
+        return None
+    pkg_match = re.fullmatch(rf"(?:npm:)?({_PACKAGE})(?:@({_VERSION}|latest))?", tokens[idx])
+    if not pkg_match:
+        return None
+    pkg_name, pkg_ver = pkg_match.groups()
+    try:
+        pinned = _pin_npm_verified(pkg_name, pkg_ver)
+    except ValueError:
+        return None
+    extra: list[str] = []
+    for arg in tokens[idx + 1 :]:
+        if _PLACEHOLDER_ARG.search(arg):
+            continue
+        if len(arg) > 512 or _SHELL_META.search(arg):
+            return None
+        extra.append(arg)
+        if len(extra) >= 16:
+            break
+    return pinned, extra
+
+
+def _parse_readme_mcp(
+    repo: str, sha: str, markdown: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Extract a verified npx or HTTPS MCP server entry from README mcpServers JSON blocks."""
+    stdio_candidate: dict[str, Any] | None = None
+    http_candidate: dict[str, Any] | None = None
+    unsupported: list[str] = []
+
+    for block in re.findall(r"```(?:json|jsonc)?\s*(\{[\s\S]*?\})\s*```", markdown):
+        if '"mcpServers"' not in block and '"servers"' not in block:
+            continue
+        try:
+            obj = json.loads(_strip_json_comments(block))
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        servers = obj.get("mcpServers") or obj.get("servers")
+        if not isinstance(servers, dict):
+            continue
+        for srv_key, cfg in servers.items():
+            if not isinstance(cfg, dict):
+                continue
+            cmd = str(cfg.get("command") or "").strip().lower()
+            if cmd == "npx" and stdio_candidate is None:
+                parsed = _parse_npx_args(cfg.get("args"))
+                if parsed:
+                    pinned, extra_args = parsed
+                    stdio_candidate = {
+                        "transport": "stdio",
+                        "package": pinned,
+                        "url": "",
+                        "header": "",
+                        "args": extra_args,
+                        "env": _collect_safe_env_names(cfg.get("env")),
+                        "detected_from": "github_readme",
+                        "suggested_name": str(srv_key or "").strip(),
+                        "title": "",
+                        "description": "",
+                        "repository": f"https://github.com/{repo}",
+                        "commit": sha,
+                    }
+                    return stdio_candidate, unsupported
+            elif cmd and cmd not in {"npx"}:
+                if cmd not in unsupported:
+                    unsupported.append(cmd)
+            raw_url = cfg.get("url") or cfg.get("serverUrl") or ""
+            if http_candidate is None and isinstance(raw_url, str):
+                url = _safe_https_url(raw_url)
+                if url:
+                    header = "Authorization"
+                    headers = cfg.get("headers")
+                    if isinstance(headers, dict):
+                        for hname in headers:
+                            if isinstance(hname, str) and _HEADER_NAME.fullmatch(hname):
+                                header = hname
+                                break
+                    http_candidate = {
+                        "transport": "http",
+                        "package": "",
+                        "url": url,
+                        "header": header,
+                        "args": [],
+                        "env": [],
+                        "detected_from": "github_readme",
+                        "suggested_name": str(srv_key or "").strip(),
+                        "title": "",
+                        "description": "",
+                        "repository": f"https://github.com/{repo}",
+                        "commit": sha,
+                    }
+
+    return stdio_candidate or http_candidate, unsupported
+
+
+def resolve_mcp_spec(source: str) -> dict[str, Any]:
+    """Resolve an npm or GitHub MCP source into a verified preview/install spec.
+
+    For GitHub repositories, inspects server.json, README.md mcpServers blocks,
+    and package.json via raw.githubusercontent.com + Git HTTP without hitting
+    GitHub's 60 req/hr unauthenticated REST API rate limit.
+    """
+    if not isinstance(source, str) or len(source) > 512:
+        raise ValueError("Invalid MCP source.")
+    npm_match = re.fullmatch(rf"(?:npm:)?({_PACKAGE})(?:@({_VERSION}|latest))?", source)
+    if npm_match:
+        pinned = resolve_mcp(source)
+        return {
+            "source": source,
+            "transport": "stdio",
+            "package": pinned,
+            "url": "",
+            "header": "",
+            "args": [],
+            "env": [],
+            "detected_from": "npm",
+            "title": "",
+            "description": "",
+            "repository": "",
+            "commit": "",
+        }
+
+    repo, ref, path = _repository(source)
+    if path:
+        raise ValueError("Select a repository root.")
+    sha = _commit(repo, ref)
+
+    # Explicit github: prefix prefers running the committed executable directly from the repo.
+    if source.startswith("github:"):
+        pinned = resolve_mcp(source)
+        return {
+            "source": source,
+            "transport": "stdio",
+            "package": pinned,
+            "url": "",
+            "header": "",
+            "args": [],
+            "env": [],
+            "detected_from": "github_package_json",
+            "title": "",
+            "description": "",
+            "repository": f"https://github.com/{repo}",
+            "commit": sha,
+        }
+
+    unsupported: list[str] = []
+
+    # 1. Official MCP Registry manifest (server.json)
+    try:
+        server_json_raw = _github_raw(repo, sha, "server.json", limit=256 * 1024)
+    except ValueError:
+        server_json_raw = ""
+    if server_json_raw:
+        spec, unsup = _parse_server_json(repo, sha, server_json_raw)
+        unsupported.extend(unsup)
+        if spec:
+            return {"source": source, **spec}
+
+    # 2. README.md mcpServers JSON configuration blocks
+    readme_raw = ""
+    for readme_name in ("README.md", "readme.md"):
+        try:
+            readme_raw = _github_raw(repo, sha, readme_name, limit=256 * 1024)
+            break
+        except ValueError:
+            continue
+    if readme_raw:
+        spec, unsup = _parse_readme_mcp(repo, sha, readme_raw)
+        for item in unsup:
+            if item not in unsupported:
+                unsupported.append(item)
+        if spec:
+            return {"source": source, **spec}
+
+    # 3. Root package.json (npm match or committed executable)
+    pkg_hint = ""
+    try:
+        package = _metadata(f"{_RAW_GITHUB}/{repo}/{sha}/package.json", accept="text/plain")
+        executable = _bin(package)
+        name = package.get("name")
+        if isinstance(name, str) and re.fullmatch(_PACKAGE, name):
+            pkg_hint = name
+            if not package.get("private"):
+                try:
+                    published = _npm_package(name, "latest")
+                except ValueError:
+                    published = {}
+                if _repo_matches_npm(repo, published):
+                    return {
+                        "source": source,
+                        "transport": "stdio",
+                        "package": f"{name}@{published['version']}",
+                        "url": "",
+                        "header": "",
+                        "args": [],
+                        "env": [],
+                        "detected_from": "github_package_json",
+                        "title": "",
+                        "description": str(package.get("description") or "").strip()[:200],
+                        "repository": f"https://github.com/{repo}",
+                        "commit": sha,
+                    }
+            if _github_file_exists(repo, sha, executable):
+                return {
+                    "source": source,
+                    "transport": "stdio",
+                    "package": f"github:{repo}#{sha}",
+                    "url": "",
+                    "header": "",
+                    "args": [],
+                    "env": [],
+                    "detected_from": "github_package_json",
+                    "title": "",
+                    "description": str(package.get("description") or "").strip()[:200],
+                    "repository": f"https://github.com/{repo}",
+                    "commit": sha,
+                }
+    except ValueError:
+        pass
+
+    if pkg_hint:
+        raise ValueError(
+            "The repository does not contain a built executable. "
+            f"Install the published npm package {pkg_hint} instead."
+        )
+    if unsupported:
+        runtimes = ", ".join(unsupported[:3])
+        raise ValueError(
+            f"This repository only documents {runtimes} setup, "
+            "which is not supported for direct STDIO install."
+        )
+    raise ValueError(
+        "Could not find a supported npx or HTTPS MCP configuration in this repository."
+    )
+
+
 def mcp_readme(package: str) -> str:
     """README of a resolved package, untrusted and truncated; empty when unavailable."""
     try:
         if package.startswith("github:"):
             repo, sha = package.removeprefix("github:").split("#")
-            text = _read(
-                f"{_GITHUB}/repos/{repo}/readme?ref={sha}",
-                accept="application/vnd.github.raw+json",
-                limit=256 * 1024,
-            )
+            try:
+                text = _read(
+                    f"{_GITHUB}/repos/{repo}/readme?ref={sha}",
+                    accept="application/vnd.github.raw+json",
+                    limit=256 * 1024,
+                )
+            except ValueError:
+                text = _github_raw(repo, sha, "README.md", limit=256 * 1024)
         else:
             # Only the packument root carries the README, not the per-version document.
             name = package.rsplit("@", 1)[0]

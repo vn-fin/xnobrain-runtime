@@ -28,6 +28,11 @@ def operations(handler: Any, request: Any, body: dict[str, Any]) -> dict[str, Op
             "MCP server updated successfully",
             200,
         ),
+        "mcp_resolve_package": (
+            lambda: asyncio.to_thread(service.resolve_package, path["agent_id"], body, context),
+            "MCP package resolved successfully",
+            200,
+        ),
         "mcp_install_package": (
             lambda: asyncio.to_thread(service.install_package, path["agent_id"], body, context),
             "MCP package installed successfully",
