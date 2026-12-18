@@ -307,17 +307,32 @@ def _unmanaged_servers(mcp_service, target: str, trusted) -> list[dict]:
     servers = payload.get("servers") if isinstance(payload, dict) else None
     chat = payload.get("chat_status") if isinstance(payload, dict) else None
     chat = chat if isinstance(chat, dict) else {}
+    missing = payload.get("missing_env") if isinstance(payload, dict) else None
+    missing = missing if isinstance(missing, dict) else {}
+    # Servers Brain installed through xnobrain_capability: it may remove or update
+    # them itself, so they must not read as "unmanaged" (that sends it to the card).
+    try:
+        installed = getattr(mcp_service, "brain_package_info", lambda *_: {})(target, trusted)
+    except Exception:  # noqa: BLE001 - provenance is advisory; never fail the status read
+        installed = {}
+    installed = installed if isinstance(installed, dict) else {}
     rows = []
     for name, server in sorted((servers or {}).items(), key=lambda item: str(item[0])):
         if not isinstance(server, dict):
             continue
         row = {
             "name": str(name)[:200],
-            "unmanaged": True,
+            "unmanaged": name not in installed,
             "enabled": _server_enabled(server),
             "transport": "stdio" if server.get("command") else "url",
             "chat_status": str(chat.get(name) or "unknown")[:40],
         }
+        if name in installed:
+            # Remove or update it with xnobrain_capability, not with a card.
+            row["brain_installed"] = True
+        if isinstance(missing.get(name), list) and missing[name]:
+            # Names only: a server missing these values is not usable yet.
+            row["missing_env"] = [str(key)[:128] for key in missing[name][:16]]
         url = _public_url(server.get("url"))
         if url:
             row["url"] = url

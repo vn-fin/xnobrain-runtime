@@ -103,7 +103,13 @@ def _commit_resolved_write_result(agent, tool_name, pending_id, applied) -> bool
     return False
 
 
-def _persist_cancelled_terminal(agent, output: str = "") -> bool:
+APPROVAL_EXPIRED_MARKER = (
+    "The approval request expired because the page was closed or reloaded. "
+    "It was not approved, so nothing was changed."
+)
+
+
+def _persist_cancelled_terminal(agent, output: str = "", marker: str | None = None) -> bool:
     """Persist a visible terminal marker so a stopped run survives reload."""
     if agent is None:
         return False
@@ -112,7 +118,10 @@ def _persist_cancelled_terminal(agent, output: str = "") -> bool:
     if session_db is None or not session_id:
         return False
     partial = str(output or "").strip()
-    marker = "Response stopped by user. Active and queued work was cancelled; completed and partial output is retained above."
+    marker = marker or (
+        "Response stopped by user. Active and queued work was cancelled; "
+        "completed and partial output is retained above."
+    )
     content = f"{partial}\n\n---\n\n{marker}" if partial else marker
     message = {
         "role": "assistant",
@@ -658,7 +667,9 @@ class ConversationStreamMixin:
             }
             subsystem = str(approval_data.get("subsystem") or "")
             pending_id = str(approval_data.get("pending_id") or "")
-            if subsystem in {"memory", "skills"}:
+            if approval_data.get("allow_session") is False and not allow_permanent:
+                event["choices"] = ["once", "deny"]
+            if subsystem in {"memory", "skills", "capability"}:
                 event["subsystem"] = subsystem
             if pending_id:
                 event["pending_id"] = pending_id
@@ -691,6 +702,10 @@ class ConversationStreamMixin:
             from tools import write_approval
             from tools.approval import _await_gateway_decision
 
+            # Brain approves native writes before dispatch. Never replay a
+            # staged payload from another tool or an older profile here.
+            if subsystem == "skills" and state["agent"] == BRAIN_AGENT_ID:
+                return "failed"
             record = write_approval.get_pending(subsystem, pending_id)
             if record is None:
                 enqueue_event(
@@ -802,9 +817,11 @@ class ConversationStreamMixin:
                     agent_ref=agent_ref,
                 )
                 # Skills created or downloaded during chat are opt-in for the
-                # next turn, regardless of which Hermes install path created them.
+                # next turn, unless the user explicitly approved creating/enabling
+                # them in this run.
                 if skill_ids_before_run is not None:
-                    self._disable_new_skills(profile_dir, skill_ids_before_run)
+                    keep = skill_ids_before_run | set(state.get("approved_skills") or ())
+                    self._disable_new_skills(profile_dir, keep)
                 # Flush callbacks already scheduled from the worker thread
                 # before placing the terminal event behind them.
                 await asyncio.sleep(0)
@@ -812,7 +829,8 @@ class ConversationStreamMixin:
             except Exception as exc:
                 try:
                     if skill_ids_before_run is not None:
-                        self._disable_new_skills(profile_dir, skill_ids_before_run)
+                        keep = skill_ids_before_run | set(state.get("approved_skills") or ())
+                        self._disable_new_skills(profile_dir, keep)
                 except Exception:
                     pass
                 await queue.put(("failed", exc))
@@ -963,6 +981,7 @@ class ConversationStreamMixin:
         except asyncio.CancelledError:
             self._stopped_runs.add(run_id)
             state["stop_requested"] = True
+            approval_pending = bool(state.get("brain_write_session"))
             agent = agent_ref[0]
             if agent is not None:
                 agent.interrupt("client disconnected")
@@ -970,6 +989,8 @@ class ConversationStreamMixin:
                 from tools.approval import unregister_gateway_notify
 
                 unregister_gateway_notify(run_id)
+                if key := state.get("brain_write_session"):
+                    unregister_gateway_notify(key)
             except ImportError:
                 pass
             if not task.done():
@@ -977,6 +998,12 @@ class ConversationStreamMixin:
                     await asyncio.wait_for(asyncio.shield(task), timeout=5)
                 except asyncio.TimeoutError:
                     pass
+            if approval_pending:
+                # A reload while a Brain change awaits approval must not make the
+                # turn vanish: the interrupted request counts as denied.
+                _persist_cancelled_terminal(
+                    agent_ref[0], "".join(output_chunks), APPROVAL_EXPIRED_MARKER
+                )
             raise
         except asyncio.TimeoutError:
             state["stop_requested"] = True
@@ -987,6 +1014,8 @@ class ConversationStreamMixin:
                 from tools.approval import unregister_gateway_notify
 
                 unregister_gateway_notify(run_id)
+                if key := state.get("brain_write_session"):
+                    unregister_gateway_notify(key)
             except ImportError:
                 pass
             yield self._sse_data(
@@ -1035,6 +1064,8 @@ class ConversationStreamMixin:
             from tools.approval import unregister_gateway_notify
 
             unregister_gateway_notify(run_id)
+            if key := state.get("brain_write_session"):
+                unregister_gateway_notify(key)
         except ImportError:
             pass
         return {"run_id": run_id, "stopped": True, "status": "stopping"}
@@ -1071,6 +1102,13 @@ class ConversationStreamMixin:
             approval_session = (
                 str(state.get("approval_session") or run_id) if state is not None else run_id
             )
+            pending_id = str(body.get("pending_id") or "")
+            if pending_id.startswith("brain_"):
+                if choice not in {"once", "deny"} or body.get("resolve_all"):
+                    raise AgentAPIError("invalid approval choice", code="invalid_approval_choice")
+                approval_session = f"{run_id}:{pending_id}"
+                if not state or state.get("brain_write_session") != approval_session:
+                    raise AgentAPIError("approval expired", code="approval_not_pending", status=409)
             resolved = resolve_gateway_approval(
                 approval_session,
                 choice,
@@ -1094,6 +1132,7 @@ class ConversationStreamMixin:
                         "event",
                         {
                             "event": "approval.responded",
+                            **({"pending_id": pending_id} if pending_id else {}),
                             "run_id": run_id,
                             "timestamp": time.time(),
                             "choice": choice,

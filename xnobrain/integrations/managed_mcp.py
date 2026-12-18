@@ -30,6 +30,7 @@ from tools.mcp_tool import MCPServerTask
 
 from .control_mcp import is_control_proxy, proxy_url
 from .extension_engine import profile_context, public_https
+from .extension_imports import missing_env_names
 from .extension_policy import load_state, profile_lifecycle_gate, save_state
 from .hermes_support import AgentAPIError
 
@@ -1203,6 +1204,9 @@ def native_mcp_status(profile: Path, servers: dict[str, Any]) -> dict[str, str]:
             continue
         if not mcp_tool._parse_boolish(config.get("enabled", True), default=True):
             result[name] = "disabled"
+        elif missing_env_names(config):
+            # It may start, but it cannot do its work without the values.
+            result[name] = "needs_configuration"
         elif _unsupported_in_chat(config):
             result[name] = "needs_sign_in" if is_control_proxy(config) else "rejected"
         elif (

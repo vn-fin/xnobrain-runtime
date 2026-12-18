@@ -329,6 +329,16 @@ class IntegrationStatusToolTests(unittest.TestCase):
         self.assertEqual(row["url"], "https://mcp.example.com/mcp")
         self.assertEqual(row["transport"], "url")
 
+    def test_brain_installed_server_is_not_reported_unmanaged(self):
+        self.mcp.payload["servers"]["pkg"] = {"command": "npx", "args": ["--", "x@1"]}
+        self.mcp.brain_package_info = lambda _agent, _trusted: {"pkg": {"args": [], "env": {}}}
+        listed = self._call({"sections": ["mcp"]})["status"]["mcp"]["unmanaged"]
+        rows = {row["name"]: row for row in listed}
+        self.assertFalse(rows["pkg"]["unmanaged"])
+        self.assertTrue(rows["pkg"]["brain_installed"])
+        self.assertTrue(rows["raw"]["unmanaged"])
+        self.assertNotIn("brain_installed", rows["raw"])
+
     def test_catalog_unavailable_without_grant(self):
         result = self._call({"sections": ["catalog"]}, mcp_grant="")
         self.assertEqual(result["status"]["catalog"], {"status": "unavailable", "count": 0})

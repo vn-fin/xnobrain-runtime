@@ -35,6 +35,29 @@ def mcp_server_digest(config: Mapping[str, Any]) -> str:
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+def missing_env_names(config: Any) -> list[str]:
+    """Names of env variables a stdio server declares but the user has not filled in.
+
+    Only names are returned, never values. An empty string is the "not yet set" form.
+    """
+    env = config.get("env") if isinstance(config, dict) else None
+    if not isinstance(env, dict):
+        return []
+    return sorted(str(key) for key, value in env.items() if isinstance(value, str) and not value)
+
+
+def brain_package_digest(config: Mapping[str, Any]) -> str:
+    """Digest of a Brain-installed stdio package: env NAMES count, env values do not.
+
+    Filling a secret in Settings must not change provenance. Without env this
+    equals mcp_server_digest, so earlier records stay valid.
+    """
+    env = config.get("env")
+    if isinstance(env, Mapping):
+        config = {**config, "env": sorted(str(key) for key in env)}
+    return mcp_server_digest(config)
+
+
 def _quarantine_path(profile: Path) -> Path:
     # Plain path: reading or discarding the quarantine must never create the
     # extension state directory for a profile that has no quarantined server.

@@ -26,7 +26,8 @@ class MCPIntegrationMixin:
                 server[field] = {
                     str(key): (
                         str(value)
-                        if re.fullmatch(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", str(value))
+                        if str(value) == ""
+                        or re.fullmatch(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", str(value))
                         else "***"
                     )
                     for key, value in values.items()
@@ -93,6 +94,11 @@ class MCPIntegrationMixin:
                 {name: entry for name, entry in visible.items() if name not in pending}
             ),
             "chat_status": self._native_mcp_status(profile_dir, config),
+            "missing_env": {
+                name: missing
+                for name, entry in visible.items()
+                if name not in pending and (missing := extension_imports.missing_env_names(entry))
+            },
         }
 
     @staticmethod
@@ -360,12 +366,30 @@ class MCPIntegrationMixin:
         }
 
     def _save_mcp_config(
-        self, raw_name: Any, profile_dir: Path, config: dict[str, Any], servers: dict[str, Any]
+        self,
+        raw_name: Any,
+        profile_dir: Path,
+        config: dict[str, Any],
+        servers: dict[str, Any],
+        *,
+        approved_chat_target: str | None = None,
     ) -> dict[str, Any]:
-        from .extension_policy import load_state, save_state, update_config
+        from .extension_policy import _write_config_atomic, load_state, save_state, update_config
 
         previous_servers = copy.deepcopy(config.get("mcp_servers") or {})
-        staged = extension_imports.stage_imports(profile_dir, servers)
+        if approved_chat_target:
+            changed_names = {
+                key
+                for key in previous_servers.keys() | servers.keys()
+                if previous_servers.get(key) != servers.get(key)
+            }
+            if changed_names - {approved_chat_target} or (
+                extension_imports.filter_imported_mcp_servers(profile_dir, servers) != servers
+            ):
+                raise AgentAPIError("MCP config changed", status=409, code="mcp_server_changed")
+            staged = servers
+        else:
+            staged = extension_imports.stage_imports(profile_dir, servers)
 
         def _mutate(current: dict[str, Any]) -> None:
             if staged:
@@ -373,7 +397,14 @@ class MCPIntegrationMixin:
             else:
                 current.pop("mcp_servers", None)
 
-        update_config(profile_dir, _mutate, preserve_mcp=False, normalize_router=False)
+        if approved_chat_target:
+            # The chat holds a shared execution lease. The caller already holds
+            # config_gate and has checked the exact revision of one non-imported target.
+            draft = copy.deepcopy(config)
+            _mutate(draft)
+            _write_config_atomic(profile_dir, draft, normalize_router=False)
+        else:
+            update_config(profile_dir, _mutate, preserve_mcp=False, normalize_router=False)
         catalog_names = self._catalog_mcp_names(profile_dir)
         state = load_state(profile_dir)
         revs = state.setdefault("custom_mcp_revisions", {})
@@ -390,6 +421,16 @@ class MCPIntegrationMixin:
             if old_entry != new_entry:
                 revs[server_name] = int(revs.get(server_name, 0)) + 1
                 changed = True
+                installed = state.get("brain_mcp_packages")
+                if server_name == approved_chat_target and new_entry is not None:
+                    state.setdefault("brain_mcp_packages", {})[server_name] = (
+                        extension_imports.brain_package_digest(new_entry)
+                    )
+                elif isinstance(installed, dict) and server_name in installed:
+                    if not isinstance(new_entry, dict) or installed[
+                        server_name
+                    ] != extension_imports.brain_package_digest(new_entry):
+                        installed.pop(server_name, None)
                 if new_entry is None and isinstance(approvals, dict):
                     approvals.pop(server_name, None)
         if changed:
