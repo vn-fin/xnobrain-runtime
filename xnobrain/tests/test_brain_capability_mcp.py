@@ -719,6 +719,131 @@ class BrainCapabilityApprovalTests(BrainCapabilityMCPTests):
         self.assertEqual(resolved["args"], ["--read-only", "--extra"])
         self.assertEqual(resolved["env"], ["NOTION_TOKEN"])
 
+    def test_pypi_and_uvx_resolution_and_install(self):
+        sha = "d" * 40
+        pypi_json = json.dumps(
+            {
+                "info": {"name": "serena_agent", "version": "2.1.0", "description": "Serena docs"},
+                "urls": [{"packagetype": "bdist_wheel"}],
+            }
+        )
+        with patch.object(capability_sources, "_read", return_value=pypi_json):
+            self.assertEqual(
+                capability_sources.resolve_mcp("pypi:serena-agent"), "pypi:serena-agent==2.1.0"
+            )
+            self.assertEqual(
+                capability_sources.mcp_readme("pypi:serena-agent==2.1.0"), "Serena docs"
+            )
+
+        # sdist-only PyPI package must be refused.
+        sdist_only = json.dumps(
+            {
+                "info": {"name": "bad-pkg", "version": "1.0.0"},
+                "urls": [{"packagetype": "sdist"}],
+            }
+        )
+        with patch.object(capability_sources, "_read", return_value=sdist_only):
+            with self.assertRaises(ValueError) as no_wheel:
+                capability_sources.resolve_mcp("pypi:bad-pkg")
+        self.assertIn("pre-built wheel", str(no_wheel.exception))
+
+        # GitHub server.json with pypi registryType resolves cleanly, skipping optional args.
+        serena_server_json = json.dumps(
+            {
+                "title": "Serena MCP",
+                "packages": [
+                    {
+                        "registryType": "pypi",
+                        "identifier": "serena-agent",
+                        "version": "2.1.0",
+                        "transport": {"type": "stdio"},
+                        "packageArguments": [
+                            {"type": "positional", "value": "start-mcp-server"},
+                            {
+                                "type": "positional",
+                                "value": "--project-from-cwd",
+                                "isRequired": False,
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        with (
+            patch.object(capability_sources, "_commit", return_value=sha),
+            patch.object(
+                capability_sources,
+                "_read",
+                side_effect=lambda url, **_o: (
+                    serena_server_json
+                    if url.endswith("/server.json")
+                    else pypi_json
+                    if "pypi.org" in url
+                    else (_ for _ in ()).throw(ValueError("404"))
+                ),
+            ),
+        ):
+            spec = capability_sources.resolve_mcp_spec("https://github.com/oraios/serena")
+        self.assertEqual(spec["package"], "pypi:serena-agent==2.1.0")
+        self.assertEqual(spec["args"], ["start-mcp-server"])
+
+        # README uvx command resolves and strips unsafe/placeholder tokens.
+        uvx_readme = (
+            '```json\n{"mcpServers":{"git":{"command":"uvx",'
+            '"args":["--from","serena-agent==2.1.0","serena","start-mcp-server","<DIR>"]}}}\n```'
+        )
+        with (
+            patch.object(capability_sources, "_commit", return_value=sha),
+            patch.object(
+                capability_sources,
+                "_read",
+                side_effect=lambda url, **_o: (
+                    uvx_readme
+                    if url.endswith("/README.md")
+                    else pypi_json
+                    if "pypi.org" in url
+                    else (_ for _ in ()).throw(ValueError("404"))
+                ),
+            ),
+        ):
+            spec2 = capability_sources.resolve_mcp_spec("https://github.com/oraios/serena")
+        self.assertEqual(spec2["package"], "pypi:serena-agent==2.1.0")
+        self.assertEqual(spec2["args"], ["start-mcp-server"])
+
+        # Direct install writes uvx command with --no-config --no-build-package and stays managed.
+        with (
+            patch("xnobrain.feature_flags.enabled", return_value=True),
+            patch("xnobrain.services.storage_budget.require_storage_growth", lambda: None),
+            patch("xnobrain.services.mcp.shutil.which", return_value="/usr/local/bin/uvx"),
+            patch.object(
+                capability_sources, "resolve_mcp", return_value="pypi:serena-agent==2.1.0"
+            ),
+        ):
+            installed = self.service.install_package(
+                "brain",
+                {"source": "pypi:serena-agent", "args": ["start-mcp-server"]},
+                self.trusted,
+            )
+        self.assertEqual(installed["name"], "serena-agent")
+        saved = extension_policy.read_config(self.profile)["mcp_servers"]["serena-agent"]
+        self.assertEqual(
+            saved,
+            {
+                "command": "uvx",
+                "args": [
+                    "--no-config",
+                    "--no-build-package",
+                    "serena-agent",
+                    "--",
+                    "serena-agent==2.1.0",
+                    "start-mcp-server",
+                ],
+            },
+        )
+        self.assertTrue(self.managed("serena-agent"))
+        info = self.service.brain_package_info("brain", self.trusted)["serena-agent"]
+        self.assertEqual(info["args"], ["start-mcp-server"])
+
 
 if __name__ == "__main__":
     unittest.main()

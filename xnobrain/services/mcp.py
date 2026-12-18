@@ -137,6 +137,50 @@ class MCPService:
         with self._brain_package_target(agent_id, name, trusted) as (_, _, _, revision):
             return revision
 
+    @staticmethod
+    def _managed_package_prefix(entry: Mapping[str, Any]) -> int | None:
+        """Return prefix arg count when entry is a Brain-managed npx or uvx MCP server."""
+        from ..integrations.capability_sources import pinned_mcp_package
+
+        cmd = entry.get("command")
+        args = entry.get("args")
+        if not isinstance(args, list):
+            return None
+        if (
+            cmd == "npx"
+            and len(args) >= 4
+            and args[:3] == ["--yes", "--ignore-scripts", "--"]
+            and isinstance(args[3], str)
+            and pinned_mcp_package(args[3])
+        ):
+            return 4
+        if (
+            cmd == "uvx"
+            and len(args) >= 5
+            and args[:2] == ["--no-config", "--no-build-package"]
+            and isinstance(args[2], str)
+            and args[3] == "--"
+            and isinstance(args[4], str)
+            and pinned_mcp_package(f"pypi:{args[4]}")
+            and args[4].partition("==")[0] == args[2]
+        ):
+            return 5
+        return None
+
+    @staticmethod
+    def _package_entry(package: str, args: list[str] | None = None) -> dict[str, Any]:
+        if package.startswith("pypi:"):
+            spec = package.removeprefix("pypi:")
+            pkg_name = spec.partition("==")[0]
+            return {
+                "command": "uvx",
+                "args": ["--no-config", "--no-build-package", pkg_name, "--", spec, *(args or [])],
+            }
+        return {
+            "command": "npx",
+            "args": ["--yes", "--ignore-scripts", "--", package, *(args or [])],
+        }
+
     def brain_package_info(self, agent_id: str, trusted: Any) -> dict[str, dict[str, Any]]:
         """Args and env name status (never values) of servers Brain still manages."""
         from ..integrations.extension_imports import brain_package_digest
@@ -150,9 +194,10 @@ class MCPService:
         for name, entry in servers.items():
             args = entry.get("args") if isinstance(entry, dict) else None
             if isinstance(installed, dict) and installed.get(name) == brain_package_digest(entry):
+                prefix = self._managed_package_prefix(entry) or 4
                 env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
                 info[name] = {
-                    "args": list(args[4:]) if isinstance(args, list) else [],
+                    "args": list(args[prefix:]) if isinstance(args, list) else [],
                     "env": {key: "set" if value else "missing" for key, value in env.items()},
                 }
         return info
@@ -190,15 +235,8 @@ class MCPService:
                     )
                 installed = load_state(profile).get("brain_mcp_packages", {})
                 previous = servers.get(name, {})
-                old_args = previous.get("args")
-                flags = ["--yes", "--ignore-scripts", "--"]
                 if revision and (
-                    previous.get("command") != "npx"
-                    or not isinstance(old_args, list)
-                    or len(old_args) < 4
-                    or old_args[:3] != flags
-                    or not isinstance(old_args[3], str)
-                    or not pinned_mcp_package(old_args[3])
+                    self._managed_package_prefix(previous) is None
                     or installed.get(name) != brain_package_digest(previous)
                 ):
                     raise ServiceError(
@@ -206,7 +244,7 @@ class MCPService:
                         status=409,
                         code="mcp_server_managed",
                     )
-                entry = {"command": "npx", "args": [*flags, package, *(args or [])]}
+                entry = self._package_entry(package, args)
                 if env_names:
                     # Values stay with the user: keep what Settings holds, or explicit form values.
                     kept = previous.get("env") if revision else None
@@ -243,6 +281,8 @@ class MCPService:
             host = (urlsplit(package).hostname or "").lower()
             parts = [p for p in host.split(".") if p not in {"www", "mcp", "api", "server"}]
             raw = "-".join(parts[:-1] if len(parts) > 1 else parts) or "mcp"
+        elif package.startswith("pypi:"):
+            raw = package.removeprefix("pypi:").partition("==")[0]
         elif package.startswith("github:"):
             raw = package.removeprefix("github:").partition("#")[0].rsplit("/", 1)[-1]
         else:
@@ -308,8 +348,12 @@ class MCPService:
         except ValueError as exc:
             raise ServiceError(str(exc), status=422, code="invalid_or_unavailable_source") from exc
 
-        if spec["transport"] == "stdio" and not shutil.which("npx"):
-            raise ServiceError("npx is unavailable", status=409, code="npx_unavailable")
+        if spec["transport"] == "stdio":
+            runner = "uvx" if spec["package"].startswith("pypi:") else "npx"
+            if not shutil.which(runner):
+                raise ServiceError(
+                    f"{runner} is unavailable", status=409, code=f"{runner}_unavailable"
+                )
 
         merged_args = [*spec.get("args", []), *user_args]
         if len(merged_args) > 16:
@@ -369,8 +413,6 @@ class MCPService:
         self._require_organization_grant(agent_id, trusted)
         if self.agents._agent_name(agent_id) != agent_id:
             raise ServiceError("Agent not found", status=404, code="agent_not_found")
-        if not shutil.which("npx"):
-            raise ServiceError("npx is unavailable", status=409, code="npx_unavailable")
 
         source = str(body.get("source") or "").strip()
         if not source:
@@ -401,6 +443,10 @@ class MCPService:
             package = capability_sources.resolve_mcp(source)
         except ValueError as exc:
             raise ServiceError(str(exc), status=422, code="invalid_or_unavailable_source") from exc
+
+        runner = "uvx" if package.startswith("pypi:") else "npx"
+        if not shutil.which(runner):
+            raise ServiceError(f"{runner} is unavailable", status=409, code=f"{runner}_unavailable")
 
         profile = self.profile_path(agent_id)
         existing_servers = read_config(profile).get("mcp_servers") or {}

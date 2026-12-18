@@ -12,15 +12,20 @@ import httpx
 _GITHUB = "https://api.github.com"
 _RAW_GITHUB = "https://raw.githubusercontent.com"
 _NPM = "https://registry.npmjs.org"
+_PYPI = "https://pypi.org/pypi"
 _REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}"
 _PART = r"[A-Za-z0-9_.-]{1,128}"
 _PACKAGE = r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*"
 _VERSION = r"(?:0|[1-9][0-9]*)"
 _VERSION = rf"{_VERSION}\.{_VERSION}\.{_VERSION}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+_PYPI_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?"
+_PYPI_VERSION = r"[0-9][0-9A-Za-z.+-]{0,63}"
 _SHA = r"[0-9a-f]{40}"
 _LIMIT = 8
 README_LIMIT = 6000
 _SAFE_NPX_FLAGS = {"-y", "--yes", "-q", "--quiet", "--ignore-scripts", "--no-install"}
+_SAFE_UVX_FLAGS = {"--isolated", "--no-config", "--refresh", "--offline", "-q", "--quiet"}
+_PY_VER = re.compile(r"3\.\d{1,2}")
 _SHELL_META = re.compile(r"[;&|`<>]|\$\(|[\x00-\x1f\x7f]")
 _PLACEHOLDER_ARG = re.compile(r"<[^>]+>|\{[^}]+\}|\$\{|/path/to/|YOUR_", re.IGNORECASE)
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -286,9 +291,60 @@ def _npm_package(name: str, version: str) -> dict:
     return package
 
 
+def _normalize_pypi_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _pypi_package(name: str, version: str | None = None) -> tuple[str, str]:
+    """Verify a PyPI package exists, has a pre-built wheel, and return canonical (name, version)."""
+    norm = _normalize_pypi_name(name)
+    if not re.fullmatch(_PYPI_NAME, norm):
+        raise ValueError("Invalid PyPI package name.")
+    ver = version.strip() if isinstance(version, str) and version.strip() else ""
+    if ver and not re.fullmatch(_PYPI_VERSION, ver):
+        raise ValueError("Invalid PyPI package version.")
+    url = f"{_PYPI}/{quote(norm)}/{quote(ver)}/json" if ver else f"{_PYPI}/{quote(norm)}/json"
+    data = _metadata(url, limit=2 * 1024 * 1024)
+    info = data.get("info")
+    if not isinstance(info, dict):
+        raise ValueError("Could not verify PyPI package.")
+    actual_name = info.get("name")
+    actual_ver = info.get("version")
+    if (
+        not isinstance(actual_name, str)
+        or _normalize_pypi_name(actual_name) != norm
+        or not isinstance(actual_ver, str)
+        or not re.fullmatch(_PYPI_VERSION, actual_ver)
+        or (ver and actual_ver != ver)
+    ):
+        raise ValueError("Could not verify PyPI package version.")
+    urls = data.get("urls")
+    if not isinstance(urls, list) or not any(
+        isinstance(item, dict) and item.get("packagetype") == "bdist_wheel" for item in urls
+    ):
+        raise ValueError(f"PyPI package {norm}=={actual_ver} does not publish a pre-built wheel.")
+    return norm, actual_ver
+
+
+def _pin_pypi_verified(name: str, version: str | None = None) -> str:
+    ver = version if version and re.fullmatch(_PYPI_VERSION, version) else None
+    try:
+        norm, actual = _pypi_package(name, ver)
+    except ValueError:
+        if not ver:
+            raise
+        norm, actual = _pypi_package(name, None)
+    return f"pypi:{norm}=={actual}"
+
+
 def pinned_mcp_package(value: str) -> bool:
-    """Only canonical registry versions and full GitHub commits may reach npx."""
-    return bool(re.fullmatch(rf"{_PACKAGE}@{_VERSION}|github:{_REPO}#{_SHA}", value))
+    """Only canonical npm versions, PyPI wheel versions, and full GitHub commits may run."""
+    return bool(
+        re.fullmatch(
+            rf"{_PACKAGE}@{_VERSION}|github:{_REPO}#{_SHA}|pypi:[a-z0-9](?:[a-z0-9-]{{0,98}}[a-z0-9])?=={_PYPI_VERSION}",
+            value,
+        )
+    )
 
 
 def _github_raw(repo: str, sha: str, path: str, *, limit: int = 1024 * 1024) -> str:
@@ -315,9 +371,14 @@ def _repo_matches_npm(repo: str, published: dict[str, Any]) -> bool:
 
 
 def resolve_mcp(source: str) -> str:
-    """Pin one executable npm package or repository root."""
+    """Pin one executable npm package, PyPI wheel package, or repository root."""
     if not isinstance(source, str) or len(source) > 512:
         raise ValueError("Invalid MCP source.")
+    pypi_match = re.fullmatch(rf"pypi:({_PYPI_NAME})(?:==({_PYPI_VERSION}))?", source)
+    if pypi_match:
+        name, version = pypi_match.groups()
+        norm, actual = _pypi_package(name, version)
+        return f"pypi:{norm}=={actual}"
     match = re.fullmatch(rf"(?:npm:)?({_PACKAGE})(?:@({_VERSION}|latest))?", source)
     if match:
         name, version = match.groups()
@@ -446,8 +507,30 @@ def _collect_safe_env_names(items: Any) -> list[str]:
     return names
 
 
+def _extract_server_json_args(entry: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    for arg_spec in entry.get("packageArguments") or []:
+        if not isinstance(arg_spec, dict) or arg_spec.get("isRequired") is False:
+            continue
+        val = arg_spec.get("value")
+        if (
+            isinstance(val, str)
+            and val
+            and len(val) <= 512
+            and not _SHELL_META.search(val)
+            and not _PLACEHOLDER_ARG.search(val)
+        ):
+            if arg_spec.get("type") == "named" and isinstance(arg_spec.get("name"), str):
+                flag = arg_spec["name"].strip()
+                if flag and not _SHELL_META.search(flag) and len(args) + 2 <= 16:
+                    args.extend([flag, val])
+            elif len(args) < 16:
+                args.append(val)
+    return args
+
+
 def _parse_server_json(repo: str, sha: str, raw: str) -> tuple[dict[str, Any] | None, list[str]]:
-    """Resolve an Official MCP Registry server.json into a verified stdio or remote spec."""
+    """Resolve an Official MCP Registry server.json into a verified stdio (npm/pypi) or remote spec."""
     try:
         doc = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
@@ -457,6 +540,7 @@ def _parse_server_json(repo: str, sha: str, raw: str) -> tuple[dict[str, Any] | 
     title = str(doc.get("title") or "").strip()[:120]
     desc = str(doc.get("description") or "").strip()[:200]
     unsupported: list[str] = []
+    pypi_spec: dict[str, Any] | None = None
 
     packages = doc.get("packages")
     if isinstance(packages, list):
@@ -470,53 +554,59 @@ def _parse_server_json(repo: str, sha: str, raw: str) -> tuple[dict[str, Any] | 
                 if isinstance(transport, dict)
                 else str(transport or "stdio").lower()
             )
-            if reg != "npm" or (ttype and ttype != "stdio"):
-                if reg:
-                    unsupported.append(reg)
+            if ttype and ttype != "stdio":
                 continue
             ident = str(entry.get("identifier") or entry.get("name") or "").strip()
-            if not re.fullmatch(_PACKAGE, ident):
-                continue
             ver = str(entry.get("version") or doc.get("version") or "").strip()
-            try:
-                pinned = _pin_npm_verified(ident, ver)
-            except ValueError:
-                continue
-            args: list[str] = []
-            for arg_spec in entry.get("packageArguments") or []:
-                if not isinstance(arg_spec, dict):
+            if reg == "npm":
+                if not re.fullmatch(_PACKAGE, ident):
                     continue
-                val = arg_spec.get("value")
-                if (
-                    isinstance(val, str)
-                    and val
-                    and len(val) <= 512
-                    and not _SHELL_META.search(val)
-                    and not _PLACEHOLDER_ARG.search(val)
-                ):
-                    if arg_spec.get("type") == "named" and isinstance(arg_spec.get("name"), str):
-                        flag = arg_spec["name"].strip()
-                        if flag and not _SHELL_META.search(flag) and len(args) + 2 <= 16:
-                            args.extend([flag, val])
-                    elif len(args) < 16:
-                        args.append(val)
-            env_names = _collect_safe_env_names(entry.get("environmentVariables"))
-            return (
-                {
+                try:
+                    pinned = _pin_npm_verified(ident, ver)
+                except ValueError:
+                    continue
+                return (
+                    {
+                        "transport": "stdio",
+                        "package": pinned,
+                        "url": "",
+                        "header": "",
+                        "args": _extract_server_json_args(entry),
+                        "env": _collect_safe_env_names(entry.get("environmentVariables")),
+                        "detected_from": "github_server_json",
+                        "title": title,
+                        "description": desc,
+                        "repository": f"https://github.com/{repo}",
+                        "commit": sha,
+                    },
+                    unsupported,
+                )
+            if reg == "pypi" and pypi_spec is None:
+                if not re.fullmatch(_PYPI_NAME, ident):
+                    continue
+                try:
+                    pinned = _pin_pypi_verified(ident, ver)
+                except ValueError:
+                    continue
+                pypi_spec = {
                     "transport": "stdio",
                     "package": pinned,
                     "url": "",
                     "header": "",
-                    "args": args,
-                    "env": env_names,
+                    "args": _extract_server_json_args(entry),
+                    "env": _collect_safe_env_names(entry.get("environmentVariables")),
                     "detected_from": "github_server_json",
                     "title": title,
                     "description": desc,
                     "repository": f"https://github.com/{repo}",
                     "commit": sha,
-                },
-                unsupported,
-            )
+                }
+                continue
+            if reg and reg not in unsupported:
+                unsupported.append(reg)
+
+    if pypi_spec is not None:
+        return pypi_spec, unsupported
 
     remotes = doc.get("remotes")
     if isinstance(remotes, list):
@@ -590,11 +680,69 @@ def _parse_npx_args(raw_args: Any) -> tuple[str, list[str]] | None:
     return pinned, extra
 
 
+def _parse_uvx_args(raw_args: Any) -> tuple[str, list[str]] | None:
+    if not isinstance(raw_args, list) or not raw_args:
+        return None
+    tokens = [str(item) for item in raw_args if isinstance(item, str) and item.strip()]
+    idx = 0
+    from_spec = ""
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _SAFE_UVX_FLAGS:
+            idx += 1
+            continue
+        if (
+            tok in {"-p", "--python"}
+            and idx + 1 < len(tokens)
+            and _PY_VER.fullmatch(tokens[idx + 1])
+        ):
+            idx += 2
+            continue
+        if tok == "--from" and idx + 1 < len(tokens) and not from_spec:
+            from_spec = tokens[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            return None
+        break
+    pkg_token = from_spec or (tokens[idx] if idx < len(tokens) else "")
+    if not pkg_token:
+        return None
+    pkg_match = re.fullmatch(rf"({_PYPI_NAME})(?:==({_PYPI_VERSION}))?", pkg_token)
+    if not pkg_match:
+        return None
+    pkg_name, pkg_ver = pkg_match.groups()
+    try:
+        pinned = _pin_pypi_verified(pkg_name, pkg_ver)
+    except ValueError:
+        return None
+    rest_start = idx + 1 if not from_spec else idx
+    if from_spec and rest_start < len(tokens):
+        cand = _normalize_pypi_name(tokens[rest_start])
+        norm = _normalize_pypi_name(pkg_name)
+        if cand == norm or norm.startswith(f"{cand}-"):
+            rest_start += 1
+    extra: list[str] = []
+    for arg in tokens[rest_start:]:
+        if _PLACEHOLDER_ARG.search(arg):
+            continue
+        if len(arg) > 512 or _SHELL_META.search(arg):
+            return None
+        extra.append(arg)
+        if len(extra) >= 16:
+            break
+    return pinned, extra
+
+
 def _parse_readme_mcp(
     repo: str, sha: str, markdown: str
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Extract a verified npx or HTTPS MCP server entry from README mcpServers JSON blocks."""
+    """Extract a verified npx, uvx, or HTTPS MCP server entry from README mcpServers blocks."""
     stdio_candidate: dict[str, Any] | None = None
+    uvx_candidate: dict[str, Any] | None = None
     http_candidate: dict[str, Any] | None = None
     unsupported: list[str] = []
 
@@ -633,7 +781,25 @@ def _parse_readme_mcp(
                         "commit": sha,
                     }
                     return stdio_candidate, unsupported
-            elif cmd and cmd not in {"npx"}:
+            elif cmd == "uvx" and uvx_candidate is None:
+                parsed = _parse_uvx_args(cfg.get("args"))
+                if parsed:
+                    pinned, extra_args = parsed
+                    uvx_candidate = {
+                        "transport": "stdio",
+                        "package": pinned,
+                        "url": "",
+                        "header": "",
+                        "args": extra_args,
+                        "env": _collect_safe_env_names(cfg.get("env")),
+                        "detected_from": "github_readme",
+                        "suggested_name": str(srv_key or "").strip(),
+                        "title": "",
+                        "description": "",
+                        "repository": f"https://github.com/{repo}",
+                        "commit": sha,
+                    }
+            elif cmd and cmd not in {"npx", "uvx"}:
                 if cmd not in unsupported:
                     unsupported.append(cmd)
             raw_url = cfg.get("url") or cfg.get("serverUrl") or ""
@@ -662,11 +828,11 @@ def _parse_readme_mcp(
                         "commit": sha,
                     }
 
-    return stdio_candidate or http_candidate, unsupported
+    return stdio_candidate or uvx_candidate or http_candidate, unsupported
 
 
 def resolve_mcp_spec(source: str) -> dict[str, Any]:
-    """Resolve an npm or GitHub MCP source into a verified preview/install spec.
+    """Resolve an npm, PyPI, or GitHub MCP source into a verified preview/install spec.
 
     For GitHub repositories, inspects server.json, README.md mcpServers blocks,
     and package.json via raw.githubusercontent.com + Git HTTP without hitting
@@ -674,6 +840,22 @@ def resolve_mcp_spec(source: str) -> dict[str, Any]:
     """
     if not isinstance(source, str) or len(source) > 512:
         raise ValueError("Invalid MCP source.")
+    if source.startswith("pypi:"):
+        pinned = resolve_mcp(source)
+        return {
+            "source": source,
+            "transport": "stdio",
+            "package": pinned,
+            "url": "",
+            "header": "",
+            "args": [],
+            "env": [],
+            "detected_from": "pypi",
+            "title": "",
+            "description": "",
+            "repository": "",
+            "commit": "",
+        }
     npm_match = re.fullmatch(rf"(?:npm:)?({_PACKAGE})(?:@({_VERSION}|latest))?", source)
     if npm_match:
         pinned = resolve_mcp(source)
@@ -809,7 +991,11 @@ def resolve_mcp_spec(source: str) -> dict[str, Any]:
 def mcp_readme(package: str) -> str:
     """README of a resolved package, untrusted and truncated; empty when unavailable."""
     try:
-        if package.startswith("github:"):
+        if package.startswith("pypi:"):
+            name = package.removeprefix("pypi:").partition("==")[0]
+            info = _metadata(f"{_PYPI}/{quote(name)}/json", limit=2 * 1024 * 1024).get("info")
+            text = info.get("description") if isinstance(info, dict) else ""
+        elif package.startswith("github:"):
             repo, sha = package.removeprefix("github:").split("#")
             try:
                 text = _read(

@@ -323,9 +323,10 @@ def _change_mcp(platform, trusted, target, req, confirm):
     package = None
     warning = "Remove MCP configuration"
     if req.action != "remove":
-        if not shutil.which("npx"):
-            _reject("npx_unavailable")
         package = resolve_mcp(req.source)
+        runner = "uvx" if package.startswith("pypi:") else "npx"
+        if not shutil.which(runner):
+            _reject(f"{runner}_unavailable")
         warning = "External code runs with the Runtime user's permissions, without a sandbox"
     command = f"{req.action} MCP {req.name} · {target} · {package or 'disconnect'}"
     if package and req.args:
