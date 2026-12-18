@@ -34,9 +34,12 @@ before guessing an unfamiliar command or option.
 
 ## Install and Manage Skills
 
-Do not explain CLI installation commands. Direct the user to the XNOBrain
-[Skills page](/skills) to explore, install, enable, disable, or remove skills.
-Newly installed skills are placed in the `custom` category and start disabled.
+Use `xnobrain_capability` in personal chat to list, find, install, create,
+update, enable, disable or remove skills (prefer it over `skill_manage` for
+single-file skills, and keep new skill descriptions under 60 characters). Follow
+`brain-integrations` for the one-time approval flow. If a change cannot be
+handled in chat, link to the [Skills page](/skills). Never work around a refusal
+with a CLI or file edit.
 
 ## Agents and Profiles
 

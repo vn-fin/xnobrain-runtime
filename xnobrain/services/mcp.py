@@ -1,6 +1,10 @@
 """MCP server configuration service."""
 
 import copy
+import hashlib
+import json
+import re
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -10,7 +14,7 @@ import yaml
 from ..integrations import AgentAPIError, AgentManager
 from ..integrations.extension_policy import read_config
 from ..repositories import FileRepository, StoreError
-from ..repositories.custom_page_locks import lifecycle_gate
+from ..repositories.custom_page_locks import config_gate, lifecycle_gate
 from ..trusted_context import TrustedRequestContext
 from .base import ServiceError
 
@@ -69,6 +73,282 @@ class MCPService:
             profile = self.profile_path(agent_id)
             self._snapshot_config(agent_id, profile)
             return self.agents.mutate_mcp(agent_id, body)
+
+    @contextmanager
+    def _brain_package_target(self, agent_id: str, name: str, trusted: Any):
+        """Serialize one personal MCP edit during the approving chat's execution lease."""
+        from ..integrations.extension_imports import APPROVAL_KEY, approvable_name, pending_imports
+        from ..integrations.extension_policy import (
+            MANAGED_MCP_KEY,
+            load_state,
+            plugin_recovery_pending,
+            safe_child,
+        )
+
+        ownership = getattr(trusted, "ownership_context", None) or {}
+        if (
+            not getattr(trusted, "subject", "")
+            or not getattr(trusted, "tenant_id", "")
+            or getattr(trusted, "organization_id", "")
+            or ownership.get("owner_kind") == "organization"
+            or ownership.get("state", "active") != "active"
+        ):
+            raise ServiceError("Personal workspace required", status=403, code="permission_denied")
+        if not isinstance(name, str) or not approvable_name(name):
+            raise ServiceError("Invalid MCP name", status=422, code="invalid_mcp_config")
+        try:
+            if self.agents._agent_name(agent_id) != agent_id:
+                raise ServiceError("Agent not found", status=404, code="agent_not_found")
+            with config_gate(self.repository.data_dir, agent_id):
+                profile = self.profile_path(agent_id)
+                safe_child(profile, "mcp.json")
+                if self.agents._require_profile(agent_id).resolve() != profile.resolve():
+                    raise ServiceError("Agent profile changed", status=409, code="invalid_profile")
+                config = read_config(profile)
+                servers = config.get("mcp_servers", {})
+                if not isinstance(servers, dict) or (
+                    name in servers and not isinstance(servers[name], dict)
+                ):
+                    raise ServiceError("Invalid MCP config", status=409, code="invalid_mcp_config")
+                entry = servers.get(name, {})
+                state = load_state(profile)
+                if not isinstance(state.get("brain_mcp_packages", {}), dict):
+                    raise ServiceError("Invalid MCP state", status=409, code="invalid_mcp_config")
+                if (
+                    plugin_recovery_pending(profile)
+                    or name in self.agents._catalog_mcp_names(profile)
+                    or name in (config.get(MANAGED_MCP_KEY) or {})
+                    or name in (state.get(APPROVAL_KEY) or {})
+                    or name in pending_imports(profile, servers)
+                    or any(str(key).startswith("xnobrain_") for key in entry)
+                ):
+                    raise ServiceError(
+                        "Managed or imported MCP server", status=409, code="mcp_server_managed"
+                    )
+                revision = ""
+                if name in servers:
+                    raw = json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str)
+                    revision = hashlib.sha256(raw.encode()).hexdigest()
+                yield profile, config, dict(servers), revision
+        except AgentAPIError as exc:
+            raise ServiceError(str(exc), status=exc.status, code=exc.code) from exc
+
+    def brain_package_revision(self, agent_id: str, name: str, trusted: Any) -> str:
+        with self._brain_package_target(agent_id, name, trusted) as (_, _, _, revision):
+            return revision
+
+    def brain_package_info(self, agent_id: str, trusted: Any) -> dict[str, dict[str, Any]]:
+        """Args and env name status (never values) of servers Brain still manages."""
+        from ..integrations.extension_imports import brain_package_digest
+        from ..integrations.extension_policy import load_state
+
+        self._require_organization_grant(agent_id, trusted)
+        profile = self.profile_path(agent_id)
+        servers = read_config(profile).get("mcp_servers") or {}
+        installed = load_state(profile).get("brain_mcp_packages") or {}
+        info: dict[str, dict[str, Any]] = {}
+        for name, entry in servers.items():
+            args = entry.get("args") if isinstance(entry, dict) else None
+            if isinstance(installed, dict) and installed.get(name) == brain_package_digest(entry):
+                env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+                info[name] = {
+                    "args": list(args[4:]) if isinstance(args, list) else [],
+                    "env": {key: "set" if value else "missing" for key, value in env.items()},
+                }
+        return info
+
+    def apply_brain_package(
+        self,
+        agent_id: str,
+        name: str,
+        package: str | None,
+        expected: str,
+        trusted: Any,
+        args: list[str] | None = None,
+        env_names: list[str] | None = None,
+        env_values: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Apply an approved, resolved package without inheriting the old server's secrets."""
+        with self._brain_package_target(agent_id, name, trusted) as (
+            profile,
+            config,
+            servers,
+            revision,
+        ):
+            if revision != expected or (package is None and not revision):
+                raise ServiceError("MCP server changed", status=409, code="mcp_server_changed")
+            if package is None:
+                del servers[name]
+            else:
+                from ..integrations.capability_sources import pinned_mcp_package
+                from ..integrations.extension_imports import brain_package_digest
+                from ..integrations.extension_policy import load_state
+
+                if not pinned_mcp_package(package):
+                    raise ServiceError(
+                        "Unpinned MCP package", status=422, code="invalid_mcp_config"
+                    )
+                installed = load_state(profile).get("brain_mcp_packages", {})
+                previous = servers.get(name, {})
+                old_args = previous.get("args")
+                flags = ["--yes", "--ignore-scripts", "--"]
+                if revision and (
+                    previous.get("command") != "npx"
+                    or not isinstance(old_args, list)
+                    or len(old_args) < 4
+                    or old_args[:3] != flags
+                    or not isinstance(old_args[3], str)
+                    or not pinned_mcp_package(old_args[3])
+                    or installed.get(name) != brain_package_digest(previous)
+                ):
+                    raise ServiceError(
+                        "Only packages installed through Brain can be updated",
+                        status=409,
+                        code="mcp_server_managed",
+                    )
+                entry = {"command": "npx", "args": [*flags, package, *(args or [])]}
+                if env_names:
+                    # Values stay with the user: keep what Settings holds, or explicit form values.
+                    kept = previous.get("env") if revision else None
+                    kept = kept if isinstance(kept, dict) else {}
+                    supplied = env_values if isinstance(env_values, Mapping) else {}
+                    entry["env"] = {
+                        key: supplied[key]
+                        if isinstance(supplied.get(key), str)
+                        else (kept[key] if isinstance(kept.get(key), str) else "")
+                        for key in env_names
+                    }
+                if revision and "enabled" in servers[name]:
+                    entry["enabled"] = servers[name]["enabled"]
+                servers.update(self.agents._validated_mcp_servers({name: entry}))
+            self._snapshot_config(agent_id, profile)
+            result = self.agents._save_mcp_config(
+                agent_id, profile, config, servers, approved_chat_target=name
+            )
+            self.repository.atomic_json(profile / "mcp.json", {"servers": servers})
+            if package is None:
+                return {"status": "removed", "chat_status": "removed"}
+            return {
+                "status": "configured",
+                "chat_status": result["chat_status"].get(name, "pending"),
+                "missing_env": [key for key, value in entry.get("env", {}).items() if not value],
+            }
+
+    @staticmethod
+    def _derive_package_server_name(package: str, existing: Mapping[str, Any]) -> str:
+        """Derive a readable lowercase server name from a pinned npm or GitHub package."""
+        if package.startswith("github:"):
+            raw = package.removeprefix("github:").partition("#")[0].rsplit("/", 1)[-1]
+        else:
+            spec = package.rsplit("@", 1)[0]
+            if spec.startswith("@") and "/" in spec:
+                scope, pkg = spec[1:].split("/", 1)
+                raw = scope if pkg in {"mcp", "mcp-server", "server"} else pkg
+            else:
+                raw = spec
+        for prefix in ("mcp-server-", "server-mcp-", "server-", "mcp-"):
+            if raw.lower().startswith(prefix) and len(raw) > len(prefix):
+                raw = raw[len(prefix) :]
+                break
+        for suffix in ("-mcp-server", "-server-mcp", "-mcp", "-server"):
+            if raw.lower().endswith(suffix) and len(raw) > len(suffix):
+                raw = raw[: -len(suffix)]
+                break
+        base = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-_")[:58] or "mcp"
+        if not base[0].isalnum():
+            base = "mcp-" + base
+        candidate = base[:64]
+        index = 2
+        while candidate in existing:
+            suffix = f"-{index}"
+            candidate = f"{base[: 64 - len(suffix)]}{suffix}"
+            index += 1
+        return candidate
+
+    def install_package(
+        self, agent_id: str, body: Mapping[str, Any], trusted: Any = None
+    ) -> dict[str, Any]:
+        """Directly resolve and install an npm or GitHub MCP package requested by the user."""
+        from ..feature_flags import FEATURE_AGENT_EXTENSIONS, enabled
+        from ..integrations import capability_sources, capability_tools
+        from .storage_budget import require_storage_growth
+
+        if not enabled(FEATURE_AGENT_EXTENSIONS) or str(
+            getattr(trusted, "organization_id", "") or ""
+        ):
+            raise ServiceError(
+                "MCP package installation is only available in personal workspaces",
+                status=403,
+                code="capability_unavailable",
+            )
+        self._require_organization_grant(agent_id, trusted)
+        if self.agents._agent_name(agent_id) != agent_id:
+            raise ServiceError("Agent not found", status=404, code="agent_not_found")
+        if not shutil.which("npx"):
+            raise ServiceError("npx is unavailable", status=409, code="npx_unavailable")
+
+        source = str(body.get("source") or "").strip()
+        if not source:
+            raise ServiceError("MCP package source is required", status=422, code="invalid_source")
+        raw_args = body.get("args") or []
+        raw_env = body.get("env") or {}
+        if not isinstance(raw_args, list) or not isinstance(raw_env, Mapping):
+            raise ServiceError("Invalid MCP arguments or env", status=422, code="invalid_mcp_args")
+        args = [str(item) for item in raw_args]
+        env_values: dict[str, str] = {}
+        for key, value in raw_env.items():
+            key_str = str(key)
+            val_str = str(value) if value is not None else ""
+            if len(val_str) > 4096 or "\x00" in val_str or "\n" in val_str or "\r" in val_str:
+                raise ServiceError("Invalid MCP env value", status=422, code="invalid_mcp_env")
+            env_values[key_str] = val_str
+        req_check = capability_tools.CapabilityRequest(
+            action="install",
+            kind="mcp",
+            name="check",
+            source=source,
+            args=args,
+            env=list(env_values.keys()),
+        )
+        capability_tools._validate_mcp_extras(req_check)
+
+        try:
+            package = capability_sources.resolve_mcp(source)
+        except ValueError as exc:
+            raise ServiceError(str(exc), status=422, code="invalid_or_unavailable_source") from exc
+
+        profile = self.profile_path(agent_id)
+        existing_servers = read_config(profile).get("mcp_servers") or {}
+        explicit_name = str(body.get("name") or "").strip()
+        if explicit_name:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", explicit_name):
+                raise ServiceError("Invalid server name", status=422, code="invalid_server_name")
+            if explicit_name in existing_servers:
+                raise ServiceError(
+                    "MCP server already exists", status=409, code="mcp_server_exists"
+                )
+            name = explicit_name
+        else:
+            name = self._derive_package_server_name(package, existing_servers)
+
+        require_storage_growth()
+        result = self.apply_brain_package(
+            agent_id,
+            name,
+            package,
+            "",
+            trusted,
+            args=args,
+            env_names=list(env_values.keys()),
+            env_values=env_values,
+        )
+        return {
+            "name": name,
+            "package": package,
+            "status": result["status"],
+            "chat_status": result["chat_status"],
+            "missing_env": result["missing_env"],
+        }
 
     def approve_imported(
         self, agent_id: str, name: str, body: Mapping[str, Any], trusted: Any = None

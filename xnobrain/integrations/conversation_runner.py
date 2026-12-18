@@ -20,6 +20,7 @@ from xnobrain.runtime_limits import max_parallel_agents, session_timeout_seconds
 from ..feature_flags import (
     FEATURE_AGENT_CHANNELS,
     FEATURE_AGENT_CUSTOM_PAGE,
+    FEATURE_AGENT_EXTENSIONS,
     FEATURE_UI_CUSTOMIZATION,
 )
 from ..feature_flags import (
@@ -1330,6 +1331,10 @@ class ConversationRunnerMixin:
                         agent = super()._create_agent(*args, **kwargs)
                 else:
                     agent = super()._create_agent(*args, **kwargs)
+                if name == BRAIN_AGENT_ID:
+                    from .brain_skill_approval import install_guard
+
+                    install_guard(profile_dir)
                 # Stage per-run channel bot instructions on the current user
                 # message; Hermes consumes and clears this one-shot note.
                 agent._gateway_turn_context_notes = channel_bot_turn_notes
@@ -2128,6 +2133,82 @@ class ConversationRunnerMixin:
                     conversation_id,
                 )
             )
+        interactive_brain = (
+            name == BRAIN_AGENT_ID
+            and not room_isolated
+            and not prepared.get("_team_execution")
+            and prepared.get("run_mode", "interactive") in {"interactive", "auto"}
+        )
+        write_lock = threading.Lock()
+
+        def _approved_skill_name(command: str, subsystem: str) -> str:
+            if subsystem == "capability":
+                match = re.match(
+                    r"^(?:create|install|update|enable) skill ([A-Za-z0-9][A-Za-z0-9._-]{0,127})\b",
+                    command,
+                )
+                return match.group(1) if match else ""
+            if subsystem == "skills":
+                try:
+                    parsed = json.loads(command)
+                except ValueError:
+                    return ""
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("action") == "create"
+                    and isinstance(parsed.get("name"), str)
+                ):
+                    return parsed["name"]
+            return ""
+
+        def approve_brain_write(command: str, description: str, subsystem: str) -> bool:
+            from tools.approval import _await_gateway_decision
+
+            if threading.get_ident() == runtime_loop_thread_id or not callable(
+                approval_notify_callback
+            ):
+                return False
+            # Keep these decisions out of the shared FIFO and resolve_all.
+            # A stale response must never approve another pending operation.
+            with write_lock:
+                state = manager._active_runs.get(run_id)
+                if not interactive_brain or not state or state.get("stop_requested"):
+                    return False
+                pending_id = "brain_" + uuid.uuid4().hex
+                key = f"{run_id}:{pending_id}"
+                state["brain_write_session"] = key
+                try:
+                    decision = _await_gateway_decision(
+                        key,
+                        approval_notify_callback,
+                        {
+                            "command": command,
+                            "description": description,
+                            "pattern_key": f"{subsystem}.write_approval",
+                            "pattern_keys": [f"{subsystem}.write_approval"],
+                            "subsystem": subsystem,
+                            "pending_id": pending_id,
+                            "allow_permanent": False,
+                            "allow_session": False,
+                        },
+                        surface="api_server",
+                    )
+                    approved = (
+                        decision.get("resolved") is True
+                        and decision.get("choice") == "once"
+                        and manager._active_runs.get(run_id) is state
+                        and not state.get("stop_requested")
+                    )
+                    if approved and (skill_name := _approved_skill_name(command, subsystem)):
+                        state.setdefault("approved_skills", set()).add(skill_name)
+                    return approved
+                finally:
+                    state.pop("brain_write_session", None)
+
+        if interactive_brain:
+            from .brain_skill_approval import bind_approval
+
+            page_scope.enter_context(bind_approval(conversation_id, approve_brain_write))
         if integration_connect and getattr(manager, "extensions", None):
             from .integration_connect_tools import bind_run as bind_connect_run
 
@@ -2136,6 +2217,10 @@ class ConversationRunnerMixin:
                     manager.extensions,
                     conversation_id,
                     connect_principal,
+                    approve_write=approve_brain_write
+                    if interactive_brain and not organization_connect
+                    else None,
+                    agents_service=getattr(manager, "workflow_platform", None),
                     channels_service=getattr(manager, "channels_service", None),
                     host_authority=connect_host,
                     mcp_grant=prepared.get("_mcp_grant") or "",
@@ -2236,6 +2321,18 @@ class ConversationRunnerMixin:
 
                 connect_guidance = (
                     ORGANIZATION_CONNECT_GUIDANCE if organization_connect else CONNECT_GUIDANCE
+                )
+            if (
+                interactive_brain
+                and integration_connect
+                and connect_principal
+                and not organization_connect
+                and feature_enabled(FEATURE_AGENT_EXTENSIONS)
+            ):
+                from .capability_tools import GUIDANCE
+
+                connect_guidance = (
+                    f"{GUIDANCE}\n\nFor other integrations, follow these rules. {connect_guidance}"
                 )
             if channel_bots:
                 from .channel_bot_tools import CHANNEL_BOTS_GUIDANCE

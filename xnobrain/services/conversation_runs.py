@@ -492,7 +492,7 @@ class ConversationRunService:
             require_current_binding()
             if dispatch_guard is not None:
                 dispatch_guard()
-            mode = self._mode(body)
+            mode = self._mode(body, str(agent_id))
             timeout_seconds = session_timeout_seconds(body.get("timeout_seconds"))
             now = time.time()
             run_id = execution_id or "run_" + uuid.uuid4().hex
@@ -1184,10 +1184,16 @@ class ConversationRunService:
         return self._active.get(run_id)
 
     @staticmethod
-    def _mode(body: Mapping[str, Any]) -> str:
+    def _mode(body: Mapping[str, Any], agent_id: str = "") -> str:
         requested = str(body.get("run_mode") or "auto").strip().lower()
         if requested in {"interactive", "background"}:
             return requested
+        if agent_id == BRAIN_AGENT_ID:
+            # The word guess below must not turn a person's own Brain chat into a
+            # background run: only an interactive run can show an approval card
+            # (a skill called "weekly-report" matched "report"). Only an explicit
+            # run_mode="background" detaches Brain.
+            return "interactive"
         message = str(body.get("input") or body.get("message") or "")
         return "background" if BACKGROUND_HINT.search(message) else "interactive"
 

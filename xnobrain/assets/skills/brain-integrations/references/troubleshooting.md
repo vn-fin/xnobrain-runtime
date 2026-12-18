@@ -35,7 +35,8 @@ user can run install, scan, review, approve, enable; each step needs their click
 ## A raw MCP server conflicts with a managed one
 
 Raw `mcp_servers` entries appear under `status.mcp.unmanaged` with
-`unmanaged: true`. Offer to reconnect through a card. Only when the user agrees,
+`unmanaged: true`. A row with `brain_installed: true` is not raw: use
+`xnobrain_capability` to remove or update it. Offer to reconnect other rows through a card. Only when the user agrees,
 disconnect the raw entry. Never edit it with the terminal or config files.
 
 ## Never

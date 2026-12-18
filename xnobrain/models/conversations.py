@@ -177,7 +177,17 @@ class SubgoalCreate(BaseModel):
 class RunApproval(BaseModel):
     choice: Literal["once", "session", "always", "deny"]
     resolve_all: bool = False
-    subsystem: Literal["skills", "memory"] | None = None
+    subsystem: Literal["skills", "memory", "capability"] | None = None
+    pending_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def one_time_decision(self) -> "RunApproval":
+        brain_request = (self.pending_id or "").startswith("brain_")
+        if self.subsystem == "capability" and not brain_request:
+            raise ValueError("A pending Brain request is required")
+        if brain_request and (self.choice not in {"once", "deny"} or self.resolve_all):
+            raise ValueError("Brain changes require a single decision")
+        return self
 
 
 class ChildRunCancel(BaseModel):

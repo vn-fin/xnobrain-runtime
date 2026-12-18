@@ -22,6 +22,15 @@ class MCPServerConnection(BaseModel):
     xnobrain_connection_id: str = Field(default="", min_length=1)
 
 
+class MCPPackageInstall(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    source: str = Field(min_length=1, max_length=512)
+    name: str = Field(default="", max_length=64)
+    args: list[str] = Field(default_factory=list, max_length=16)
+    env: dict[str, str] = Field(default_factory=dict)
+
+
 class MCPServerMutation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

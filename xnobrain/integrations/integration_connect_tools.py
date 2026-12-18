@@ -1,4 +1,4 @@
-"""Read-only Brain tool that requests an integration connect card."""
+"""Brain connection cards and run-scoped, approval-gated capabilities."""
 
 import copy
 import ipaddress
@@ -14,14 +14,17 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..defaults import BRAIN_AGENT_ID
+from ..feature_flags import FEATURE_AGENT_EXTENSIONS
+from ..feature_flags import enabled as feature_enabled
 from ..services.base import ServiceError
 from ..services.conversation_authority import HostAuthority
 from ..trusted_context import TrustedRequestContext
-from . import control_mcp
+from . import capability_tools, control_mcp
 from .channel_platforms import PLATFORMS, ChannelPlatformId, get_platform, platform_ids
 
 _LOCK = threading.RLock()
 _BINDINGS = {}
+_CAPABILITIES = {}
 _SCHEMAS = {}
 
 TOOL_NAME = "xnobrain_integration_connect"
@@ -749,7 +752,21 @@ def _function_schema() -> dict:
     }
 
 
-def register_tools(profile_dir):
+def _capability_call(args, **kwargs):
+    session = str(kwargs.get("session_id") or "")
+    with _LOCK:
+        binding = _CAPABILITIES.get(session)
+    if binding is None:
+        return _error("capability_unavailable")
+
+    def active():
+        with _LOCK:
+            return _CAPABILITIES.get(session) is binding
+
+    return capability_tools.call(args, binding, active)
+
+
+def register_tools(profile_dir, *, capabilities=False):
     """Register the tool in the profile's registry scope.
 
     The engine rebuilds ``agent.tools`` from the registry between turns and drops
@@ -761,6 +778,16 @@ def register_tools(profile_dir):
 
     scope = hermes_home_key(profile_dir)
     with _LOCK:
+        if capabilities and registry.get_entry(capability_tools.TOOL_NAME, scope=scope) is None:
+            capability = capability_tools.schema()
+            registry.register(
+                name=capability_tools.TOOL_NAME,
+                toolset=TOOLSET,
+                schema=capability,
+                handler=_capability_call,
+                description=capability["description"],
+                scope=scope,
+            )
         function = _function_schema()
         _SCHEMAS[TOOL_NAME] = {"type": "function", "function": function}
         if registry.get_entry(TOOL_NAME, scope=scope) is not None:
@@ -785,6 +812,8 @@ def bind_run(
     host_authority=None,
     mcp_grant="",
     mcp_service=None,
+    approve_write=None,
+    agents_service=None,
 ):
     verified = (isinstance(trusted, TrustedRequestContext) and bool(trusted.subject)) or (
         isinstance(host_authority, HostAuthority) and bool(host_authority.subject)
@@ -805,27 +834,42 @@ def bind_run(
             trusted,
             host_authority,
             grant,
-            mcp_service,
+            mcp_service or getattr(agents_service, "mcp", None),
         )
+        if (
+            agents_service is not None
+            and callable(approve_write)
+            and isinstance(trusted, TrustedRequestContext)
+            and trusted.subject
+            and not trusted.organization_id
+            and feature_enabled(FEATURE_AGENT_EXTENSIONS)
+        ):
+            _CAPABILITIES[session] = (agents_service, trusted, approve_write)
     try:
         yield True
     finally:
         with _LOCK:
             _BINDINGS.pop(session, None)
+            _CAPABILITIES.pop(session, None)
 
 
 def install_tools(agent, session, profile_dir):
     with _LOCK:
         if session not in _BINDINGS or int(getattr(agent, "_delegate_depth", 0) or 0):
             return
-    register_tools(profile_dir)
+        capabilities = session in _CAPABILITIES
+    register_tools(profile_dir, capabilities=capabilities)
     with _LOCK:
         schemas = copy.deepcopy(list(_SCHEMAS.values()))
+    if capabilities:
+        schemas.append({"type": "function", "function": capability_tools.schema()})
     existing = {tool.get("function", {}).get("name") for tool in getattr(agent, "tools", [])}
     agent.tools = list(getattr(agent, "tools", []) or []) + [
         tool for tool in schemas if tool["function"]["name"] not in existing
     ]
-    agent.valid_tool_names = set(getattr(agent, "valid_tool_names", set())) | set(_SCHEMAS)
+    agent.valid_tool_names = set(getattr(agent, "valid_tool_names", set())) | {
+        tool["function"]["name"] for tool in schemas
+    }
     # Without the toolset the between-turns refresh filters the registry tool out.
     enabled = getattr(agent, "enabled_toolsets", None)
     if enabled is not None and TOOLSET not in enabled:

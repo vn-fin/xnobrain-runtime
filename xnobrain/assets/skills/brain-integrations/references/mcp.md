@@ -14,7 +14,9 @@
 ## Unmanaged
 
 `unmanaged` rows are raw profile `mcp_servers` entries. They are flagged
-`unmanaged: true`. The status tool removes headers, env, tokens, and URL query
+`unmanaged: true`, except servers Brain installed through `xnobrain_capability`
+(`unmanaged: false`, `brain_installed: true`): remove or update those with
+`xnobrain_capability`, never with a card. The status tool removes headers, env, tokens, and URL query
 strings before reporting them.
 
 - Do not edit them with the terminal or config files.
